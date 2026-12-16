@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 from typing import (
-    Union,
+    Any,
 )
 
 import torch
@@ -16,6 +16,9 @@ from deepmd.pt.utils import (
 from deepmd.utils.data import (
     DataRequirementItem,
 )
+from deepmd.utils.version import (
+    check_version_compatibility,
+)
 
 log = logging.getLogger(__name__)
 
@@ -23,15 +26,15 @@ log = logging.getLogger(__name__)
 class PropertyLoss(TaskLoss):
     def __init__(
         self,
-        task_dim,
+        task_dim: int,
         var_name: str,
         loss_func: str = "smooth_mae",
-        metric: list = ["mae"],
+        metric: list[str] = ["mae"],
         beta: float = 1.00,
-        out_bias: Union[list, None] = None,
-        out_std: Union[list, None] = None,
+        out_bias: list | None = None,
+        out_std: list | None = None,
         intensive: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         r"""Construct a layer to compute loss on property.
 
@@ -42,7 +45,7 @@ class PropertyLoss(TaskLoss):
         var_name : str
             The atomic property to fit, 'energy', 'dipole', and 'polar'.
         loss_func : str
-            The loss function, such as "smooth_mae", "mae", "rmse".
+            The loss function, such as "smooth_mae", "mae", "rmse", "mape".
         metric : list
             The metric such as mae, rmse which will be printed.
         beta : float
@@ -66,7 +69,15 @@ class PropertyLoss(TaskLoss):
         self.intensive = intensive
         self.var_name = var_name
 
-    def forward(self, input_dict, model, label, natoms, learning_rate=0.0, mae=False):
+    def forward(
+        self,
+        input_dict: dict[str, torch.Tensor],
+        model: torch.nn.Module,
+        label: dict[str, torch.Tensor],
+        natoms: int,
+        learning_rate: float = 0.0,
+        mae: bool = False,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
         """Return loss on properties .
 
         Parameters
@@ -89,14 +100,24 @@ class PropertyLoss(TaskLoss):
         more_loss: dict[str, torch.Tensor]
             Other losses for display.
         """
-        model_pred = model(**input_dict)
+        model_pred = self._inject_atom_mask(model(**input_dict), input_dict)
         var_name = self.var_name
         nbz = model_pred[var_name].shape[0]
         assert model_pred[var_name].shape == (nbz, self.task_dim)
         assert label[var_name].shape == (nbz, self.task_dim)
         if not self.intensive:
-            model_pred[var_name] = model_pred[var_name] / natoms
-            label[var_name] = label[var_name] / natoms
+            if "mask" in model_pred:
+                # Per-frame real atom count: shape [nf] → broadcast over [nf, task_dim].
+                real_natoms = (
+                    torch.sum(model_pred["mask"], dim=-1)
+                    .to(dtype=model_pred[var_name].dtype)
+                    .reshape(-1, 1)
+                )
+                model_pred[var_name] = model_pred[var_name] / real_natoms
+                label[var_name] = label[var_name] / real_natoms
+            else:
+                model_pred[var_name] = model_pred[var_name] / natoms
+                label[var_name] = label[var_name] / natoms
 
         if self.out_std is None:
             out_std = model.atomic_model.out_std[0][0]
@@ -151,6 +172,12 @@ class PropertyLoss(TaskLoss):
                     reduction="mean",
                 )
             )
+        elif self.loss_func == "mape":
+            loss += torch.mean(
+                torch.abs(
+                    (label[var_name] - model_pred[var_name]) / (label[var_name] + 1e-3)
+                )
+            )
         else:
             raise RuntimeError(f"Unknown loss function : {self.loss_func}")
 
@@ -182,8 +209,23 @@ class PropertyLoss(TaskLoss):
                     reduction="mean",
                 )
             ).detach()
+        if "mape" in self.metric:
+            more_loss["mape"] = torch.mean(
+                torch.abs(
+                    (label[var_name] - model_pred[var_name]) / (label[var_name] + 1e-3)
+                )
+            ).detach()
 
         return model_pred, loss, more_loss
+
+    @property
+    def training_metric_names(self) -> tuple[str, ...]:
+        """Return the selected property metrics."""
+        return tuple(
+            name
+            for name in ("smooth_mae", "mae", "mse", "rmse", "mape")
+            if name in self.metric
+        )
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:
@@ -199,3 +241,26 @@ class PropertyLoss(TaskLoss):
             )
         )
         return label_requirement
+
+    def serialize(self) -> dict:
+        """Serialize the loss module."""
+        return {
+            "@class": "PropertyLoss",
+            "@version": 1,
+            "task_dim": self.task_dim,
+            "var_name": self.var_name,
+            "loss_func": self.loss_func,
+            "metric": self.metric,
+            "beta": self.beta,
+            "out_bias": self.out_bias,
+            "out_std": self.out_std,
+            "intensive": self.intensive,
+        }
+
+    @classmethod
+    def deserialize(cls, data: dict) -> "PropertyLoss":
+        """Deserialize the loss module."""
+        data = data.copy()
+        check_version_compatibility(data.pop("@version"), 1, 1)
+        data.pop("@class")
+        return cls(**data)

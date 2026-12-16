@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from .denoise import (
-    DenoiseLoss,
+from .charge import (
+    GridDensityLoss,
+)
+from .dens import (
+    DeNSLoss,
 )
 from .dos import (
     DOSLoss,
@@ -15,6 +18,9 @@ from .ener_spin import (
 from .loss import (
     TaskLoss,
 )
+from .population import (
+    PopulationLoss,
+)
 from .property import (
     PropertyLoss,
 )
@@ -24,10 +30,12 @@ from .tensor import (
 
 __all__ = [
     "DOSLoss",
-    "DenoiseLoss",
+    "DeNSLoss",
     "EnergyHessianStdLoss",
     "EnergySpinLoss",
     "EnergyStdLoss",
+    "GridDensityLoss",
+    "PopulationLoss",
     "PropertyLoss",
     "TaskLoss",
     "TensorLoss",
