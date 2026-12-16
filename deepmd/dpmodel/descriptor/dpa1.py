@@ -217,6 +217,28 @@ def build_dpa1_degree_weights(
     return xp.concat(blocks)
 
 
+def build_apumd_gr2d_index(m1: int, m2: int) -> np.ndarray:
+    """Return APUMD's wrapped row-wise G^T G indices."""
+    return np.asarray(
+        [row * m1 + col % m1 for row in range(m1) for col in range(row, row + m2)],
+        dtype=np.int64,
+    )
+
+
+def apply_apumd_gr2d(gr: Array, axis_neuron: int) -> Array:
+    """Apply the APUMD wrapped-column contraction to a moment tensor."""
+    xp = array_api_compat.array_namespace(gr)
+    m1 = gr.shape[1]
+    index = xp.asarray(
+        build_apumd_gr2d_index(m1, axis_neuron),
+        dtype=xp.int64,
+        device=array_api_compat.device(gr),
+    )
+    full = xp.matmul(gr, xp.permute_dims(gr, (0, 2, 1)))
+    flat = xp.reshape(full, (-1, m1 * m1))
+    return xp.reshape(xp.take(flat, index, axis=1), (-1, m1, axis_neuron))
+
+
 @BaseDescriptor.register("se_atten")
 @BaseDescriptor.register("dpa1")
 class DescrptDPA1(NativeOP, BaseDescriptor):
@@ -412,6 +434,9 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         # consistent with argcheck, not used though
         seed: int | list[int] | None = None,
         lmax: int = 1,
+        # consistent with argcheck, not used though
+        apumd_enable: bool = False,
+        apumd_two_side_strip: bool = False,
     ) -> None:
         ## seed, uniform_seed, not included.
         # Ensure compatibility with the deprecated stripped_type_embedding option.
@@ -457,6 +482,8 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             seed=child_seed(seed, 0),
             trainable=trainable,
             lmax=lmax,
+            apumd_enable=apumd_enable,
+            apumd_two_side_strip=apumd_two_side_strip,
         )
         self.use_econf_tebd = use_econf_tebd
         self.use_tebd_bias = use_tebd_bias
@@ -1170,6 +1197,9 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             "trainable": self.trainable,
             "spin": None,
         }
+        if obj._apumd_enable or obj._apumd_force_two_side_strip:
+            data["apumd_enable"] = obj._apumd_enable
+            data["apumd_two_side_strip"] = obj._apumd_force_two_side_strip
         if obj.lmax != 1:
             data["lmax"] = obj.lmax
             data["@variables"]["degree_gain_raw"] = to_numpy_array(
@@ -1415,6 +1445,9 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         seed: int | list[int] | None = None,
         trainable: bool = True,
         lmax: int = 1,
+        # consistent with argcheck, not used though
+        apumd_enable: bool = False,
+        apumd_two_side_strip: bool = False,
     ) -> None:
         self.rcut = rcut
         self.rcut_smth = rcut_smth
@@ -1436,6 +1469,8 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         self.trainable_ln = trainable_ln
         self.ln_eps = ln_eps
         self.type_one_side = type_one_side
+        self._apumd_enable = bool(apumd_enable)
+        self._apumd_force_two_side_strip = bool(apumd_two_side_strip)
         self.attn = attn
         self.attn_layer = attn_layer
         self.attn_dotr = attn_dotr
@@ -1462,7 +1497,11 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         # order matters, placed after the assignment of self.ntypes
         self.reinit_exclude(exclude_types)
 
-        self.tebd_dim_input = self.tebd_dim if self.type_one_side else self.tebd_dim * 2
+        self.tebd_dim_input = (
+            self.tebd_dim
+            if self.type_one_side and not self._apumd_force_two_side_strip
+            else self.tebd_dim * 2
+        )
         if self.tebd_input_mode in ["concat"]:
             self.embd_input_dim = 1 + self.tebd_dim_input
         else:
@@ -1729,7 +1768,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         full_embd = type_embedding_net.call()
         xp = array_api_compat.array_namespace(full_embd)
         nt, t_dim = full_embd.shape
-        if self.type_one_side:
+        if self.type_one_side and not self._apumd_force_two_side_strip:
             embd_tensor = self.embeddings_strip[0].call(full_embd)
         else:
             type_embedding_nei = xp.tile(
@@ -1765,6 +1804,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             reference=em,
         )
         values = values * two_embed + values
+        values = xp.reshape(values, (*em.shape[:-1], values.shape[-1]))
         return xp.sum(em[:, :, :, None] * values[:, :, None, :], axis=1)
 
     def call(
@@ -1802,6 +1842,23 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         nlist_mask = nlist != -1
         # nfnl x nnei x 1
         sw = xp.where(nlist_mask[:, :, None], sw, xp.full_like(sw, 0.0))
+        if self._apumd_enable and self.smooth:
+            safe_atype = xp.astype(
+                xp.where(atype >= 0, atype, xp.zeros_like(atype)),
+                xp.int64,
+            )
+            avg = xp.take(self.mean[:, 0, 0], xp.reshape(safe_atype, (-1,)))
+            stddev = xp.take(self.stddev[:, 0, 0], xp.reshape(safe_atype, (-1,)))
+            recovered_r = (
+                dmatrix[:, :, 0:1] * stddev[:, None, None] + avg[:, None, None]
+            )
+            switch_arg = 1.0 - self.rcut_smth * recovered_r
+            recovered_switch = xp.clip(
+                -switch_arg * switch_arg * switch_arg + 1.0,
+                xp.asarray(0.0, dtype=sw.dtype, device=array_api_compat.device(sw)),
+                xp.asarray(1.0, dtype=sw.dtype, device=array_api_compat.device(sw)),
+            )
+            sw = recovered_switch * xp.astype(nlist_mask[:, :, None], sw.dtype)
         nlist_masked = xp.where(nlist_mask, nlist, xp.zeros_like(nlist))
         ng = self.neuron[-1]
         nt = self.tebd_dim
@@ -1813,7 +1870,8 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
 
         # nfnl x nnei x 4
         rr = xp.reshape(dmatrix, (nf * nloc, nnei, 4))
-        rr = rr * xp.astype(exclude_mask[:, :, None], rr.dtype)
+        valid_edge = exclude_mask & nlist_mask
+        rr = rr * xp.astype(valid_edge[:, :, None], rr.dtype)
         # nfnl x nnei x 1
         ss = rr[..., 0:1]
         moment_basis = rr
@@ -1870,7 +1928,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
             # (nf x nl x nnei) x ng
             nei_type_index = xp.tile(xp.reshape(nei_type, (-1, 1)), (1, ng))
-            if self.type_one_side:
+            if self.type_one_side and not self._apumd_force_two_side_strip:
                 if self.tebd_compress:
                     tt_full = xp.asarray(
                         self.type_embd_data[...],
@@ -1967,9 +2025,12 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
                 gr,
             )
             gr1 = gr1 * degree_weights[None, None, :]
-        # nfnl x ng x ng1
-        # grrg = xp.einsum("lid,ljd->lij", gr, gr1)
-        grrg = xp.sum(gr[:, :, None, :] * gr1[:, None, :, :], axis=3)
+        if self._apumd_enable:
+            grrg = apply_apumd_gr2d(gr, self.axis_neuron)
+        else:
+            # nfnl x ng x ng1
+            # grrg = xp.einsum("lid,ljd->lij", gr, gr1)
+            grrg = xp.sum(gr[:, :, None, :] * gr1[:, None, :, :], axis=3)
         # nf x nloc x (ng x ng1)
         grrg = xp.astype(
             xp.reshape(grrg, (nf, nloc, ng * self.axis_neuron)), coord_ext.dtype
@@ -2076,6 +2137,17 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             edge_mask=graph.edge_mask,
             return_sw=True,
         )  # (E, 4), (E, 1) sw zeroed on padding
+        if self._apumd_enable and self.smooth:
+            avg = xp.take(self.mean[:, 0, 0], center_type_for_stats, axis=0)
+            stddev = xp.take(self.stddev[:, 0, 0], center_type_for_stats, axis=0)
+            recovered_r = rr[:, 0:1] * stddev[:, None] + avg[:, None]
+            switch_arg = 1.0 - self.rcut_smth * recovered_r
+            sw_e = xp.clip(
+                -switch_arg * switch_arg * switch_arg + 1.0,
+                xp.asarray(0.0, dtype=sw_e.dtype, device=dev),
+                xp.asarray(1.0, dtype=sw_e.dtype, device=dev),
+            )
+            sw_e = sw_e * xp.astype(graph.edge_mask[:, None], sw_e.dtype)
         # radial channel
         ss = rr[:, 0:1]  # (E, 1)
         moment_basis = rr
@@ -2131,7 +2203,12 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             )
             gr1 = gr1 * degree_weights[None, None, :]
         # nf x nloc x (ng x ng1)
-        grrg = xp.sum(gr[:, :, None, :] * gr1[:, None, :, :], axis=3)  # (N, ng, ng1)
+        if self._apumd_enable:
+            grrg = apply_apumd_gr2d(gr, self.axis_neuron)
+        else:
+            grrg = xp.sum(
+                gr[:, :, None, :] * gr1[:, None, :, :], axis=3
+            )  # (N, ng, ng1)
         ng = self.neuron[-1]
         grrg = xp.astype(
             xp.reshape(grrg, (n_total, ng * self.axis_neuron)),
@@ -2187,7 +2264,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
         # geometric net on the radial channel only (dense: gg_s = cal_g(ss_scalar))
         gg_s = self.embeddings[0].call(ss)  # (E, ng)
-        if self.type_one_side:
+        if self.type_one_side and not self._apumd_force_two_side_strip:
             # one-side strip table indexed by NEIGHBOR type only
             tt_full = self.cal_g_strip(type_embedding, 0)  # (ntypes_pad, ng)
             gg_t = xp.take(tt_full, nei_type, axis=0)  # (E, ng)
@@ -2399,6 +2476,9 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
                 "dstd": to_numpy_array(obj["dstd"]),
             },
         }
+        if obj._apumd_enable or obj._apumd_force_two_side_strip:
+            data["apumd_enable"] = obj._apumd_enable
+            data["apumd_two_side_strip"] = obj._apumd_force_two_side_strip
         if obj.lmax != 1:
             data["lmax"] = obj.lmax
             data["@variables"]["degree_gain_raw"] = to_numpy_array(

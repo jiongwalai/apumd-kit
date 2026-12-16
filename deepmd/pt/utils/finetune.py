@@ -18,7 +18,78 @@ from deepmd.utils.finetune import (
     get_finetune_rules_from_model_params,
 )
 
-__all__ = ["get_finetune_rule_single", "get_finetune_rules"]
+__all__ = [
+    "get_finetune_rule_single",
+    "get_finetune_rules",
+    "migrate_apumd_concat_to_strip",
+]
+
+
+def migrate_apumd_concat_to_strip(
+    target_key: str,
+    source_key: str,
+    source_state: dict[str, Any],
+    target_value: torch.Tensor,
+    target_model_params: dict[str, Any],
+    source_model_params: dict[str, Any],
+) -> torch.Tensor | None:
+    """Migrate a vanilla concat DPA1 weight into an APUMD strip target.
+
+    APUMD uses a radial embedding and a two-side strip type-pair gate.  A
+    one-side vanilla DPA1 checkpoint stores the radial channel and neighbor
+    type embedding in one concatenated first layer.  The radial row and the
+    subsequent layers are directly reusable; one-side type rows initialize
+    the neighbor half of the APUMD pair gate and the missing center half starts
+    at zero.  A two-side vanilla source already contains both halves.
+    """
+    target_descriptor = target_model_params.get("descriptor") or {}
+    source_descriptor = source_model_params.get("descriptor") or {}
+    if not (
+        target_descriptor.get("apumd_enable")
+        and target_descriptor.get("apumd_two_side_strip")
+        and target_descriptor.get("tebd_input_mode") == "strip"
+        and source_descriptor.get("tebd_input_mode") == "concat"
+    ):
+        return None
+
+    tebd_dim = int(target_descriptor.get("tebd_dim", 8))
+    if target_key.endswith("type_embedding.embedding.embedding_net.layers.0.bias"):
+        if source_key not in source_state:
+            return target_value.detach().clone()
+
+    if ".filter_layers_strip." in target_key:
+        concat_key = source_key.replace(".filter_layers_strip.", ".filter_layers.")
+        source_value = source_state.get(concat_key)
+        if not torch.is_tensor(source_value):
+            return None
+        if ".layers.0.matrix" in target_key:
+            source_rows = int(source_value.shape[0]) - 1
+            if source_rows not in (tebd_dim, tebd_dim * 2):
+                raise ValueError(
+                    "Cannot migrate APUMD strip first layer from concat source "
+                    f"{source_key}: expected {tebd_dim + 1} or {tebd_dim * 2 + 1} "
+                    f"input rows, got {source_value.shape[0]}."
+                )
+            migrated = target_value.new_zeros(target_value.shape)
+            type_rows = source_value[1:, :].to(migrated)
+            migrated[: int(type_rows.shape[0]), :].copy_(type_rows)
+            return migrated
+        if source_value.shape == target_value.shape:
+            return source_value.detach().clone()
+        return None
+
+    if ".filter_layers." in target_key and ".layers.0.matrix" in target_key:
+        source_value = source_state.get(source_key)
+        if (
+            torch.is_tensor(source_value)
+            and source_value.ndim == 2
+            and target_value.ndim == 2
+            and source_value.shape[0] > target_value.shape[0]
+            and source_value.shape[1] == target_value.shape[1]
+        ):
+            return source_value[: target_value.shape[0], :].detach().clone()
+
+    return None
 
 
 def _learned_part_path(model: torch.nn.Module) -> str | None:

@@ -25,6 +25,9 @@ from deepmd.pt.utils.utils import (
 from deepmd.utils.finetune import (
     get_index_between_two_maps,
 )
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
+)
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -367,6 +370,20 @@ class TypeEmbedNetConsistent(nn.Module):
             self.seed,
             bias=self.use_tebd_bias,
         )
+        if apumd_cfg.enable and apumd_cfg.version == 1:
+            dp_weights = apumd_cfg.get_dp_init_weights()
+            if dp_weights is not None:
+                for ii, layer in enumerate(self.embedding_net.layers):
+                    key_w = f"type_embed_net.matrix_{ii}"
+                    key_b = f"type_embed_net.bias_{ii}"
+                    if key_w in dp_weights:
+                        layer.matrix.data.copy_(
+                            torch.tensor(dp_weights[key_w], dtype=self.prec)
+                        )
+                    if key_b in dp_weights:
+                        layer.bias.data.copy_(
+                            torch.tensor(dp_weights[key_b], dtype=self.prec)
+                        )
         for param in self.parameters():
             param.requires_grad = trainable
 

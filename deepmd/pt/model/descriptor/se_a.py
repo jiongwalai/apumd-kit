@@ -66,6 +66,14 @@ from deepmd.pt.utils.tabulate import (
 from deepmd.pt.utils.utils import (
     ActivationFn,
 )
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
+)
+from deepmd.pt.apumd.descriptor.se_a import (
+    descrpt2r4_pt,
+    filter_GR2D_pt,
+    filter_lower_R42GR_pt,
+)
 
 from .base_descriptor import (
     BaseDescriptor,
@@ -555,6 +563,10 @@ class DescrptBlockSeA(DescriptorBlock):
             )
         self.filter_layers = filter_layers
         self.stats = None
+        self._apumd_enable: bool = bool(apumd_cfg.enable)
+        self._apumd_quantize_descriptor: bool = bool(
+            getattr(apumd_cfg, "quantize_descriptor", False)
+        )
         # set trainable
         self.trainable = trainable
         for param in self.parameters():
@@ -781,6 +793,11 @@ class DescrptBlockSeA(DescriptorBlock):
             protection=self.env_protection,
             training=self.training,
         )
+        if self._apumd_enable and self._apumd_quantize_descriptor:
+            dmatrix = descrpt2r4_pt(
+                dmatrix.reshape(-1, self.nnei * 4),
+                nlist.new_tensor([nloc, nloc, *self.sel]),
+            ).reshape(dmatrix.shape[0], dmatrix.shape[1], dmatrix.shape[2], 4)
 
         dmatrix = dmatrix.view(-1, self.nnei, 4)
         nfnl = dmatrix.shape[0]
@@ -830,6 +847,8 @@ class DescrptBlockSeA(DescriptorBlock):
                     rr.contiguous(),
                     self.filter_neuron[-1],
                 )[0]
+            elif self._apumd_enable and self._apumd_quantize_descriptor:
+                gr = filter_lower_R42GR_pt(rr.reshape(rr.shape[0], -1), ii)
             else:
                 # nfnl x nt x ng
                 gg = ll.forward(ss)
@@ -842,14 +861,19 @@ class DescrptBlockSeA(DescriptorBlock):
                 xyz_scatter += gr
 
         xyz_scatter /= self.nnei
-        xyz_scatter_1 = xyz_scatter.permute(0, 2, 1)
-        rot_mat = xyz_scatter_1[:, :, 1:4]
-        xyz_scatter_2 = xyz_scatter[:, :, 0 : self.axis_neuron]
-        result = torch.matmul(
-            xyz_scatter_1, xyz_scatter_2
-        )  # shape is [nframes*nall, self.filter_neuron[-1], self.axis_neuron]
-        result = result.view(nf, nloc, self.filter_neuron[-1] * self.axis_neuron)
-        rot_mat = rot_mat.view([nf, nloc] + list(rot_mat.shape[1:]))  # noqa:RUF005
+        if self._apumd_enable:
+            result, qmat = filter_GR2D_pt(xyz_scatter)
+            result = result.view(nf, nloc, -1)
+            rot_mat = qmat.view([nf, nloc] + list(qmat.shape[1:]))  # noqa:RUF005
+        else:
+            xyz_scatter_1 = xyz_scatter.permute(0, 2, 1)
+            rot_mat = xyz_scatter_1[:, :, 1:4]
+            xyz_scatter_2 = xyz_scatter[:, :, 0 : self.axis_neuron]
+            result = torch.matmul(
+                xyz_scatter_1, xyz_scatter_2
+            )  # shape is [nframes*nall, self.filter_neuron[-1], self.axis_neuron]
+            result = result.view(nf, nloc, self.filter_neuron[-1] * self.axis_neuron)
+            rot_mat = rot_mat.view([nf, nloc] + list(rot_mat.shape[1:]))  # noqa:RUF005
         return (
             result,
             rot_mat,
