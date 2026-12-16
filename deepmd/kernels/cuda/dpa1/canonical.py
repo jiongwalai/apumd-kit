@@ -200,6 +200,33 @@ def single_op_available() -> bool:
     return isinstance(single, torch._ops.OpOverloadPacket)
 
 
+def pad_op_available() -> bool:
+    """Return whether the energy-force operator with the empty neighbor
+    slots of the TF backend is loaded.
+    """
+    single = getattr(torch.ops.deepmd, "dpa1_canonical_energy_force_pad", None)
+    return isinstance(single, torch._ops.OpOverloadPacket)
+
+
+def _apumd_pad_moment_table(desc: Any, width: int, ng: int, types: int) -> torch.Tensor:
+    """The empty-slot moment rows of a descriptor converted from the TF
+    backend, fp32 and zero-padded to the bucket ``width`` like the tables.
+
+    ``types`` is the row count of the gate table, one more than the real
+    types: the row of the padding type is zero. A constant of the program:
+    traced like the other tables of the operator, an expression of the
+    weights that the export keeps or evaluates.
+    """
+    se = desc.se_atten
+    with torch.no_grad():
+        row = torch.as_tensor(se.apumd_pad_moment()).to(torch.float32)
+    if row.shape[0] < types:
+        row = torch.nn.functional.pad(row, (0, 0, 0, 0, 0, types - int(row.shape[0])))
+    if width != ng:
+        row = torch.nn.functional.pad(row, (0, width - ng))
+    return row.contiguous()
+
+
 def op_available() -> bool:
     """Return whether both compact canonical descriptor operators are loaded."""
     forward = getattr(torch.ops.deepmd, "dpa1_canonical_compress", None)
@@ -732,7 +759,50 @@ def _energy_force_fake(
     )
 
 
-def _cpu_energy_force(*args: Any) -> tuple[torch.Tensor, ...]:
+def _energy_force_fake_pad(*args: Any) -> tuple[torch.Tensor, ...]:
+    """Meta kernel of the pad variant: the outputs do not read the pad rows."""
+    return _energy_force_fake(*args[:-1])
+
+
+def _cpu_pad_moment(
+    moment: torch.Tensor,
+    descriptor: torch.Tensor,
+    pad_moment: torch.Tensor,
+    destination_row_ptr: torch.Tensor,
+    atype: torch.Tensor,
+    neighbors: float,
+    type_one_side: int,
+    concatenate_type_embedding: int,
+    axis: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Add the empty neighbor slots to the CPU moment and rebuild the
+    descriptor row from it, as the CUDA forward does in its epilogue.
+    """
+    from deepmd.dpmodel.descriptor.dpa1 import apply_apumd_gr2d
+
+    n_pad = neighbors - (destination_row_ptr[1:] - destination_row_ptr[:-1]).to(
+        moment.dtype
+    )
+    moment = moment + pad_moment[atype.clamp_min(0)] * n_pad[:, None, None]
+    gr = moment.permute(0, 2, 1)
+    if int(type_one_side) == 2:
+        grrg = apply_apumd_gr2d(gr, int(axis))
+    else:
+        grrg = torch.matmul(gr, gr[:, : int(axis), :].transpose(1, 2))
+    grrg = grrg.reshape(gr.shape[0], -1)
+    if int(concatenate_type_embedding):
+        grrg = torch.cat([grrg, descriptor[:, moment.shape[2] * int(axis) :]], dim=-1)
+    return moment, grrg
+
+
+def _cpu_energy_force_pad(*args: Any) -> tuple[torch.Tensor, ...]:
+    """CPU reference of the pad variant: the chain, with the empty-slot rows
+    added to the moment between the forward and the fitting.
+    """
+    return _cpu_energy_force(*args[:-1], pad_moment=args[-1])
+
+
+def _cpu_energy_force(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, ...]:
     """CPU reference of the fused canonical operator: compose the CPU
     implementations of the compress forward, the tiled fitting and the
     fold's fp64 scatter, matching the CUDA operator's attribution.
@@ -776,6 +846,7 @@ def _cpu_energy_force(*args: Any) -> tuple[torch.Tensor, ...]:
         route_table,
     ) = args
     del route_table
+    pad_moment = kwargs.get("pad_moment")
     # Through the operators, not the python references: whatever owns the
     # CPU dispatch of the descriptor operators answers here.
     descriptor, _rotation, moment = torch.ops.deepmd.dpa1_canonical_compress(
@@ -805,6 +876,18 @@ def _cpu_energy_force(*args: Any) -> tuple[torch.Tensor, ...]:
         neighbors,
         basis_dim,
     )
+    if pad_moment is not None:
+        moment, descriptor = _cpu_pad_moment(
+            moment,
+            descriptor,
+            pad_moment,
+            destination_row_ptr,
+            atype,
+            neighbors,
+            type_one_side,
+            concatenate_type_embedding,
+            axis,
+        )
     from deepmd.kernels.cuda.graph_fitting import (
         _cpu_backward as fitting_cpu_backward,
         _cpu_forward as fitting_cpu_forward,
@@ -959,6 +1042,10 @@ def ensure_registered() -> None:
     torch.library.register_fake("deepmd::dpa1_canonical_energy_force")(
         _energy_force_fake
     )
+    if pad_op_available():
+        torch.library.register_fake("deepmd::dpa1_canonical_energy_force_pad")(
+            _energy_force_fake_pad
+        )
     # The python references own the CPU dispatch of the descriptor operators;
     # the fused single operator stays a python composite on CPU either way --
     # it routes through the descriptor operators registered above.
@@ -979,6 +1066,12 @@ def ensure_registered() -> None:
         _cpu_energy_force,
         "CPU",
     )
+    if pad_op_available():
+        _cpu_library.impl(
+            "dpa1_canonical_energy_force_pad",
+            _cpu_energy_force_pad,
+            "CPU",
+        )
 
 
 def dpa1_canonical_compress_energy_force(
@@ -1137,45 +1230,58 @@ def dpa1_canonical_compress_energy_force(
                     *list(network.weights[1:]),
                 ],
             )
-        energy, atom_energy, force, virial, atom_virial = (
-            torch.ops.deepmd.dpa1_canonical_energy_force(
-                graph.edge_vec,
-                source,
-                graph.destination_row_ptr,
-                atype,
-                type_embedding,
-                se.mean[:, 0, :].contiguous(),
-                inverse_stddev,
-                degree_gain,
-                compress_data,
-                gate_table,
-                _descriptor_type_mode(desc),
-                int(desc.concat_output_tebd),
-                int(se.smooth),
-                int(se.axis_neuron),
-                lower,
-                upper,
-                table_max,
-                stride0,
-                stride1,
-                float(se.rcut),
-                float(se.rcut_smth),
-                float(se.env_protection),
-                float(se.nnei),
-                (int(se.lmax) + 1) ** 2,
-                network.weights,
-                network.biases,
-                network.residuals,
-                network.head_weight,
-                network.head_bias,
-                atom_bias.to(torch.float64).contiguous(),
-                network.activation,
-                ownership.to(torch.float64).reshape(-1).contiguous(),
-                graph.n_node,
-                node_tile(),
-                do_atomic_virial,
-                _fitting_route_table(),
-            )
+        operator = torch.ops.deepmd.dpa1_canonical_energy_force
+        pad_moment: list = []
+        if getattr(se, "_apumd_pad_slots", False):
+            # The empty neighbor slots of the TF backend: the per-type row
+            # goes in as a constant of the frozen program. An operator of
+            # its own keeps every package frozen before it on the old one.
+            if not pad_op_available():
+                raise ValueError(
+                    "the empty neighbor slots of the TF backend need the "
+                    "dpa1_canonical_energy_force_pad operator: load a kernel "
+                    "library that carries it"
+                )
+            operator = torch.ops.deepmd.dpa1_canonical_energy_force_pad
+            pad_moment = [_apumd_pad_moment_table(desc, width, ng, gate_table.shape[0])]
+        energy, atom_energy, force, virial, atom_virial = operator(
+            graph.edge_vec,
+            source,
+            graph.destination_row_ptr,
+            atype,
+            type_embedding,
+            se.mean[:, 0, :].contiguous(),
+            inverse_stddev,
+            degree_gain,
+            compress_data,
+            gate_table,
+            _descriptor_type_mode(desc),
+            int(desc.concat_output_tebd),
+            int(se.smooth),
+            int(se.axis_neuron),
+            lower,
+            upper,
+            table_max,
+            stride0,
+            stride1,
+            float(se.rcut),
+            float(se.rcut_smth),
+            float(se.env_protection),
+            float(se.nnei),
+            (int(se.lmax) + 1) ** 2,
+            network.weights,
+            network.biases,
+            network.residuals,
+            network.head_weight,
+            network.head_bias,
+            atom_bias.to(torch.float64).contiguous(),
+            network.activation,
+            ownership.to(torch.float64).reshape(-1).contiguous(),
+            graph.n_node,
+            node_tile(),
+            do_atomic_virial,
+            _fitting_route_table(),
+            *pad_moment,
         )
         return energy, atom_energy, force, virial, atom_virial
 
