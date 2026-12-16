@@ -350,8 +350,9 @@ inline void copy_results(const std::vector<torch::Tensor>& targets,
  * kernels with the same arguments, so the evaluation is captured into a CUDA
  * graph on the second consecutive call with the same key -- every buffer
  * address, extent and host value that shapes its launches -- and relaunched
- * as a whole while the key stays the same. A call with another key releases
- * the graph and evaluates eagerly.
+ * as a whole while the device and key stay the same. A new layout first
+ * evaluates eagerly. Its next capture can reuse the old graph's private
+ * pool on the same device after the old replay has finished.
  *
  * The evaluation must be free of host synchronization, and every device
  * tensor it uses beyond the caller's buffers must either be allocated inside
@@ -384,21 +385,28 @@ class GraphReplay {
   template <class Evaluate>
   void run(const Key& key, const int device, Evaluate&& evaluate) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    if (graph_ && key == key_) {
+    const bool same_layout = device == device_ && key == key_;
+    if (graph_ && same_layout) {
       RECORD_USER_SCOPE("deepmd::canonical_graph_replay");
       graph_->replay();
       return;
     }
-    if (key != key_) {
+    if (!same_layout) {
       // The key is recorded once the evaluation has completed, so that a
       // capture always follows an eager evaluation under the same key, which
       // has run every one-time step of the program (such as the folding of
       // its constants) outside the graph.
-      release();
+      release(device == device_);
       key_.clear();
       failed_key_ = false;
-      evaluate();
-      key_ = key;
+      try {
+        evaluate();
+        key_ = key;
+        device_ = device;
+      } catch (...) {
+        invalidate();
+        throw;
+      }
       return;
     }
     if (!failed_key_ && !abandoned_ && capture(device, evaluate)) {
@@ -421,22 +429,32 @@ class GraphReplay {
    */
   void invalidate() {
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    release();
+    release(false);
     key_.clear();
+    device_ = -1;
+    failed_key_ = false;
 #endif
   }
 
  private:
 #ifdef DEEPMD_TORCH_HAS_CUDA
-  void release() {
+  void release(bool keep_pool) {
+    if (!graph_ && !pool_anchor_) {
+      return;
+    }
+    const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
+    const c10::cuda::CUDAGuard device_guard(
+        static_cast<c10::DeviceIndex>(device_));
     if (graph_) {
-      // Replays still in flight run in the private pool of the graph, on the
-      // device it was captured on.
-      const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
-      const c10::cuda::CUDAGuard device_guard(
-          static_cast<c10::DeviceIndex>(device_));
+      // A replay must finish before its working storage is reused.
       c10::cuda::device_synchronize();
+    }
+    if (keep_pool && graph_) {
+      pool_anchor_ = std::move(graph_);
+    } else {
+      // A second layout change without capture also retires a stale pool.
       graph_.reset();
+      pool_anchor_.reset();
     }
   }
 
@@ -454,11 +472,11 @@ class GraphReplay {
   template <class Evaluate>
   bool capture(const int device, Evaluate& evaluate) {
     const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
-    // The cached blocks of the eager evaluations are released before the
-    // graph allocates its private pool, so the pool takes their place in
-    // device memory instead of adding to it.
     c10::cuda::device_synchronize();
-    c10::cuda::CUDACachingAllocator::emptyCache();
+    if (!pool_anchor_) {
+      // Free the eager cache before allocating the first private pool.
+      c10::cuda::CUDACachingAllocator::emptyCache();
+    }
     auto graph = std::make_unique<at::cuda::CUDAGraph>();
     bool partial_graph_ended = false;
     try {
@@ -467,7 +485,12 @@ class GraphReplay {
       const c10::cuda::CUDAStreamGuard capture_stream(
           c10::cuda::getStreamFromPool(false,
                                        static_cast<c10::DeviceIndex>(device)));
-      graph->capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
+      if (pool_anchor_) {
+        graph->capture_begin(pool_anchor_->pool(),
+                             cudaStreamCaptureModeThreadLocal);
+      } else {
+        graph->capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
+      }
       try {
         evaluate();
       } catch (...) {
@@ -482,6 +505,7 @@ class GraphReplay {
       }
       graph->capture_end();
     } catch (const std::exception& error) {
+      pool_anchor_.reset();
       if (partial_graph_ended) {
         // No replay of this graph was enqueued. Its pool can be released
         // immediately; holding it alongside the eager buffers doubles the
@@ -503,13 +527,15 @@ class GraphReplay {
       return false;
     }
     graph_ = std::move(graph);
-    device_ = device;
+    pool_anchor_.reset();
     return true;
   }
 
   Key key_;
-  int device_ = 0;
+  int device_ = -1;
   bool failed_key_ = false;
+  // The allocator's pool identifier is valid only while a graph owns it.
+  std::unique_ptr<at::cuda::CUDAGraph> pool_anchor_;
   std::unique_ptr<at::cuda::CUDAGraph> graph_;
   std::unique_ptr<at::cuda::CUDAGraph> abandoned_;
 #endif
@@ -527,7 +553,8 @@ class CanonicalExecution {
     domain_ = independent && local < total;
     rows = domain_ ? bucket_.update(local, total) : local;
     if (domain_) {
-      if (!count_.defined() || stream_ != stream || energy_.numel() != rows) {
+      if (!count_.defined() || count_.device() != options.device() ||
+          stream_ != stream || energy_.numel() != rows) {
         domain_graph_.invalidate();
         count_ = torch::empty({1}, options);
         energy_ = torch::empty({rows}, options.dtype(torch::kFloat64));
