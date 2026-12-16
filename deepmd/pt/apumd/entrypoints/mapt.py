@@ -8,10 +8,7 @@ map_flt usage:
 """
 
 import logging
-from typing import (
-    Optional,
-    Union,
-)
+import os
 
 import numpy as np
 import torch
@@ -22,6 +19,9 @@ from deepmd.pt.apumd.data.data import (
 )
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
+)
+from deepmd.pt.apumd.utils.dmin import (
+    clamp_min_dist,
 )
 from deepmd.pt.apumd.utils.fio import (
     FioDic,
@@ -58,10 +58,22 @@ class MapTable:
     - Backward: table_grad = gradient coefs, used for dydx in autograd
     """
 
-    def __init__(self, config_file: str, weight_file: str, map_file: str) -> None:
+    #: only activation the device packer can represent (TF hard codes tanh)
+    activation_function = "tanh"
+
+    def __init__(
+        self,
+        config_file: str,
+        weight_file: str,
+        map_file: str,
+        force_srange: bool = False,
+    ) -> None:
         self.config_file = config_file
         self.weight_file = weight_file
         self.map_file = map_file
+        # Recompute smin/smax from the weight statistics even when config.npy
+        # carries a stored (possibly stale) range.
+        self.force_srange = force_srange
 
         jdata = jdata_deepmd_input["apumd"].copy()
         jdata["config_file"] = config_file
@@ -72,6 +84,7 @@ class MapTable:
         # Read version from config_file so it takes priority over default version=0
         import os as _os
 
+        _cfg = None
         if config_file and _os.path.isfile(config_file):
             try:
                 _cfg = np.load(config_file, allow_pickle=True)[0]
@@ -79,10 +92,32 @@ class MapTable:
                 _version = int(_ctrl.get("VERSION", jdata.get("version", 0)))
                 jdata["version"] = _version
             except Exception:
-                pass
+                _cfg = None
+
+        # The device packer hard codes tanh for the embedding/fitting nets; a
+        # config asking for anything else can never be represented, so fail
+        # loudly instead of silently building a mismatching table.
+        if _cfg is not None:
+            _act = _cfg.get("dscp", {}).get("activation_function", None)
+            if _act is not None and str(_act).lower() != self.activation_function:
+                raise ValueError(
+                    "APUMD map table only supports "
+                    f"dscp.activation_function={self.activation_function!r}, "
+                    f"but {config_file} requests {_act!r}."
+                )
 
         self.Gs_Gt_mode = 2
         apumd_cfg.init_from_jdata(jdata)
+        # init_from_jdata re-derives dscp from the template, which resets
+        # ``dscp.ntype``; restore the real type count persisted in config.npy
+        # (a standalone ``dp --pt mapt`` has no in-memory Trainer to set it).
+        # Older exported configs miss dscp.ntype but still carry dpin.type_map.
+        _ntype = apumd_cfg.dscp.get("ntype")
+        if _ntype is None:
+            _ntype_map = apumd_cfg.dpin.get("type_map") or []
+            _ntype = len(_ntype_map) if _ntype_map else None
+        if _ntype is not None:
+            apumd_cfg.set_ntype(int(_ntype))
 
     def build_map(self) -> dict:
         """Build mapping table and save to map_file."""
@@ -262,9 +297,9 @@ class MapTable:
         self,
         cfgs: list[list],
         x: np.ndarray,
-        ys: Union[np.ndarray, list],
-        grads: Union[np.ndarray, list],
-        grad_grads: Union[np.ndarray, list],
+        ys: np.ndarray | list,
+        grads: np.ndarray | list,
+        grad_grads: np.ndarray | list,
         Nr: int,
         Nc: int,
     ) -> tuple:
@@ -338,7 +373,7 @@ class MapTable:
     def build_grad_pt(
         self,
         x: torch.Tensor,
-        y: Union[torch.Tensor, list[torch.Tensor]],
+        y: torch.Tensor | list[torch.Tensor],
         Nr: int,
         Nc: int,
     ) -> tuple:
@@ -375,14 +410,7 @@ class MapTable:
         r"""Build s, h from r2 (u = r^2). s=s(r2), h=s/r."""
         rmin = apumd_cfg.dscp["rcut_smth"]
         rmax = apumd_cfg.dscp["rcut"]
-        dmin = apumd_cfg.dscp["dmin"]
-
-        min_dist = rmin
-        if "train_attr.min_nbor_dist" in apumd_cfg.weight.keys():
-            min_dist = apumd_cfg.weight["train_attr.min_nbor_dist"]
-        if dmin > 1e-6:
-            min_dist = dmin
-        min_dist = 0.5 if (min_dist > 0.5) else (min_dist - 0.1)
+        min_dist = clamp_min_dist(apumd_cfg.dscp, apumd_cfg.weight)
 
         r = torch.sqrt(r2)
         r_ = torch.clamp(r, rmin, rmax)
@@ -560,17 +588,61 @@ class MapTable:
         r"""Run s2g graph to get mapping table values."""
         smin = apumd_cfg.dscp["smin"]
         smax = apumd_cfg.dscp["smax"]
-        if smin == -2:
+        if smin == -2 or self.force_srange:
             davg, dstd = get_normalize(apumd_cfg.weight)
             apumd_cfg.get_s_range(davg, dstd)
             smin = apumd_cfg.dscp["smin"]
             smax = apumd_cfg.dscp["smax"]
+            if self.force_srange:
+                # Persist the recomputed range so wrap and later standalone
+                # mapt runs stay consistent with the new statistics.
+                c = np.load(self.config_file, allow_pickle=True)
+                ccfg = c[0]
+                ccfg["dscp"]["smin"] = smin
+                ccfg["dscp"]["smax"] = smax
+                np.save(self.config_file, np.array([ccfg], dtype=object))
+                log.info(
+                    "force-srange: recomputed s range written back to %s",
+                    self.config_file,
+                )
 
         N = 8192
         N2 = 32
         log.info("the range of s is [%s, %s]", smin, smax)
         if (smax - smin) > 32.0:
-            log.warning("the range of s is over the limit (smax - smin) > 32.0")
+            # The s->G LUT below covers only [smin_, smin_ + 32]: neighbors
+            # whose normalized s exceeds the table upper bound index outside
+            # it, which on the device is an undefined read.  Quantify the
+            # offending real-space distance and abort unless the operator
+            # explicitly accepts the risk.
+            prec_ = N / N2
+            s_hi = np.floor(smin * prec_ - 1) / prec_ + 32.0
+            davg, dstd = get_normalize(apumd_cfg.weight)
+            dstd = np.asarray(dstd, dtype=np.float64)
+            davg = np.asarray(davg, dtype=np.float64)
+            ntype = int(apumd_cfg.dscp["ntype"] or 0)
+            r_edges = []
+            for tt in range(ntype):
+                s_raw_edge = s_hi * dstd[tt, 0] + davg[tt, 0]
+                if s_raw_edge > 0:
+                    r_edges.append(1.0 / s_raw_edge)
+            r_msg = (
+                f"neighbor pairs closer than {min(r_edges):.4f} A"
+                if r_edges
+                else "some neighbor pairs"
+            )
+            msg = (
+                f"the s range [{smin:.4f}, {smax:.4f}] exceeds the s->G table "
+                f"coverage of 32.0: {r_msg} would index outside the LUT. "
+                "Retrain with a larger rcut_smth (the smoothing interval "
+                "[rcut_smth, rcut] widens the s statistics) or a smaller dmin "
+                "spread. Set APUMD_ALLOW_SRANGE_OVERFLOW=1 to build anyway "
+                "(out-of-table neighbors read undefined values on the device)."
+            )
+            if os.environ.get("APUMD_ALLOW_SRANGE_OVERFLOW", "0") == "1":
+                log.warning("%s", msg)
+            else:
+                raise ValueError(msg)
         prec = N / N2
         smin_ = np.floor(smin * prec - 1) / prec
 
@@ -644,9 +716,9 @@ class MapTable:
         type_embedding_nei = type_embedding.reshape(1, padding_ntypes, -1).expand(
             padding_ntypes, padding_ntypes, -1
         )
-        type_embedding_center = type_embedding.reshape(
-            padding_ntypes, 1, -1
-        ).expand(padding_ntypes, padding_ntypes, -1)
+        type_embedding_center = type_embedding.reshape(padding_ntypes, 1, -1).expand(
+            padding_ntypes, padding_ntypes, -1
+        )
         two_side_type_embedding = torch.cat(
             [type_embedding_nei, type_embedding_center], dim=-1
         )
@@ -711,11 +783,12 @@ class MapTable:
 
 def mapt(
     *,
-    apumd_config: Optional[str] = "apumd/config.npy",
-    apumd_weight: Optional[str] = "apumd/weight.npy",
-    apumd_map: Optional[str] = "apumd/map.npy",
+    apumd_config: str | None = "apumd/config.npy",
+    apumd_weight: str | None = "apumd/weight.npy",
+    apumd_map: str | None = "apumd/map.npy",
+    force_srange: bool = False,
     **kwargs,
 ) -> None:
     """Build APUMD mapping table."""
-    map_obj = MapTable(apumd_config, apumd_weight, apumd_map)
+    map_obj = MapTable(apumd_config, apumd_weight, apumd_map, force_srange=force_srange)
     map_obj.build_map()

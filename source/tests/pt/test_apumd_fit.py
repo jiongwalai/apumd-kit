@@ -11,6 +11,13 @@ from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
 )
 
+# source/tests/pt/__init__.py pins the default device to an invalid cuda ordinal
+# on purpose; the APUMD fitting path creates tensors without an explicit device.
+try:
+    torch.set_default_device("cpu")
+except Exception:
+    pass
+
 
 class _DummyLayer(nn.Module):
     def __init__(

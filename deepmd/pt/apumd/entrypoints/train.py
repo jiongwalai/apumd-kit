@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import glob
 import json
 import logging
 import os
-from typing import Optional
+import re
+from collections.abc import Mapping
 
 import numpy as np
 import torch
@@ -28,20 +30,49 @@ from deepmd.pt.apumd.entrypoints.wrap import (
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
 )
+from deepmd.pt.apumd.utils.dmin import (
+    resolve_aligned_dmin,
+)
 from deepmd.pt.apumd.utils.fio import (
     FioDic,
+)
+from deepmd.utils.argcheck_apumd import (
+    validate_apumd_target_type_map,
+)
+from deepmd.pt.apumd.utils.guard import (
+    ZBL_MODEL_KEYS,
+    check_apumd_block,
+    check_user_model,
+    finalize_apumd_model,
+    validate_apumd_model,
 )
 
 log = logging.getLogger(__name__)
 
 
-def _latest_ckpt_file(save_ckpt_prefix: str) -> Optional[str]:
+_CKPT_STEP_RE = re.compile(r"-(\d+)\.pt$")
+
+
+def _ckpt_step_from_name(path: str) -> int:
+    """Step encoded in a checkpoint filename, ``-1`` when it carries none."""
+    m = _CKPT_STEP_RE.search(os.path.basename(path))
+    return int(m.group(1)) if m else -1
+
+
+def _latest_ckpt_file(save_ckpt_prefix: str) -> str | None:
+    """Newest checkpoint written for ``save_ckpt_prefix``.
+
+    The highest step wins, with mtime only breaking ties: ``save_dir`` / EMA
+    copies and restored files can be touched *after* a later step was written,
+    and ordering by mtime alone then hands the export chain the wrong weights
+    (blueprint D12 / B6.2).
+    """
     cands = sorted(glob.glob(save_ckpt_prefix + "-*.pt"))
     if not cands:
         cands = sorted(glob.glob(save_ckpt_prefix + "*.pt"))
     if not cands:
         return None
-    return max(cands, key=os.path.getmtime)
+    return max(cands, key=lambda p: (_ckpt_step_from_name(p), os.path.getmtime(p)))
 
 
 def _save_weight_from_ckpt(
@@ -55,10 +86,26 @@ def _save_weight_from_ckpt(
     if "apumd" in cfg:
         apumd_cfg.init_from_jdata(cfg.get("apumd", {}))
         apumd_cfg.init_from_deepmd_input(cfg.get("model", {}))
-    model = pt_training.get_model_for_wrapper(cfg["model"])
-    wrapper = ModelWrapper(model)
     state = torch.load(ckpt_file, map_location="cpu", weights_only=True)
-    wrapper.load_state_dict(state["model"] if "model" in state else state, strict=False)
+    state = state["model"] if "model" in state else state
+    # ZBL composite (plan §14.3-Z4): the device pack carries the DP sub-model
+    # only — the short-range table lives on the host side (LAMMPS pair_style).
+    # Rewrite the composite keys (atomic_model.models.0.*) to the standard
+    # layout and build a plain energy model for the export, so the existing
+    # weight/mapt/wrap chain is reused unchanged.
+    is_zbl = any("atomic_model.models.0." in k for k in state)
+    model_cfg = copy.deepcopy(cfg["model"])
+    if is_zbl:
+        state = {
+            k.replace("atomic_model.models.0.", "atomic_model."): v
+            for k, v in state.items()
+            if "atomic_model.models.0." in k or k in ("_extra_state", "_min_nbor_dist")
+        }
+        for zkey in ZBL_MODEL_KEYS:
+            model_cfg.pop(zkey, None)
+    model = pt_training.get_model_for_wrapper(model_cfg)
+    wrapper = ModelWrapper(model)
+    wrapper.load_state_dict(state, strict=False)
     model_to_save = wrapper.model
     if isinstance(model_to_save, torch.nn.ModuleDict):
         model_to_save = model_to_save[next(iter(model_to_save.keys()))]
@@ -66,44 +113,193 @@ def _save_weight_from_ckpt(
     return True
 
 
-def _update_config_from_weights(config_file: str, weight_file: str) -> None:
-    """Compute smin/smax/dmin from CNN weights and update config.
+def _validate_apumd_finetune(path: str | None) -> str | None:
+    """Accept a DeePMD-kit checkpoint with model parameters as a fine-tune source.
 
-    TF does this in descriptor.build() via check_switch_range(). PT needs
-    to do it after CNN training completes, before building the mapping table.
+    This deliberately accepts APUMD or ordinary DPA1-L0 ``.pt`` checkpoints,
+    including 89-element pretrained DPA1-L0 sources.  The target type map is
+    restricted to at most 31 elements by the APUMD model guard.
+    """
+    if not path:
+        return None
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"--finetune file not found: {path}")
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix in (".pth", ".pb"):
+        raise ValueError(
+            f"--finetune expects a DeePMD-kit .pt checkpoint (with model_params), "
+            f"got {path}. TorchScript (.pth) and device packages (.pb) cannot "
+            f"seed a finetune run."
+        )
+    if suffix != ".pt":
+        raise ValueError(f"--finetune expects an APUMD .pt checkpoint, got {path}.")
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        state = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(state, dict) and "model" in state:
+        state = state["model"]
+    extra = state.get("_extra_state", None) if isinstance(state, dict) else None
+    if not (isinstance(extra, dict) and "model_params" in extra):
+        raise ValueError(
+            f"{path} is not a valid DeePMD-kit fine-tuning checkpoint: "
+            "missing _extra_state.model_params."
+        )
+    return path
+
+
+def _weight_kind(ckpt_file: str) -> str:
+    """Classify a checkpoint as ``live`` or ``ema`` weights (B6.2)."""
+    return "ema" if "ema" in os.path.basename(ckpt_file).lower() else "live"
+
+
+def _write_export_state(
+    out_json: str,
+    selected_checkpoint: str | None,
+    completed_steps: int,
+    weight_kind: str,
+) -> None:
+    """Deliver the selected checkpoint triple to ``apumd/out.json`` (B6.2).
+
+    ``freeze``, ``weight``, ``mapt`` and ``wrap`` must all consume this single
+    record instead of globbing for "newest" files on their own.
+
+    The checkpoint triple is derived from the completed export state in
+    ``out.json`` and the latest valid APUMD checkpoint fallback.
+    """
+    data = FioDic().load(out_json, {}) if os.path.isfile(out_json) else {}
+    data["apumd_export"] = {
+        "selected_checkpoint": (
+            os.path.abspath(selected_checkpoint) if selected_checkpoint else None
+        ),
+        "completed_steps": int(completed_steps),
+        "weight_kind": weight_kind,
+    }
+    FioDic().save(out_json, data)
+    log.info(
+        "APUMD: selected checkpoint %s (step=%d, weights=%s)",
+        data["apumd_export"]["selected_checkpoint"],
+        completed_steps,
+        weight_kind,
+    )
+
+
+def _selected_checkpoint(
+    out_json: str, save_ckpt_prefix: str
+) -> tuple[str | None, int, str]:
+    """Return ``(checkpoint, completed_steps, weight_kind)`` for the export chain.
+
+    The Trainer record in ``out.json`` wins; a legacy run without it falls back
+    to the newest ``<prefix>-*.pt`` file (previous behaviour).
+    """
+    if os.path.isfile(out_json):
+        rec = FioDic().load(out_json, {}).get("apumd_export", {}) or {}
+        selected = rec.get("selected_checkpoint")
+        if selected and os.path.isfile(selected):
+            return (
+                selected,
+                int(rec.get("completed_steps", 0) or 0),
+                str(rec.get("weight_kind", _weight_kind(selected))),
+            )
+    ckpt = _latest_ckpt_file(save_ckpt_prefix)
+    if ckpt is None:
+        return None, 0, "live"
+    return ckpt, _get_step_from_ckpt(ckpt), _weight_kind(ckpt)
+
+
+def _require_model_pb(model_file: str) -> None:
+    """Assert that the device package was actually produced."""
+    if not os.path.isfile(model_file):
+        raise RuntimeError(
+            f"APUMD: expected device package {model_file} was not generated."
+        )
+
+
+def _should_run_s2(step: str, qnn_steps: int) -> bool:
+    """Decide whether the QNN stage runs (blueprint B5).
+
+    ``s2`` is only meaningful with optimizer steps: a zero step QNN must not
+    produce ``config_qnn.npy`` nor touch the CNN device package.
+    """
+    return step in ("s2", "all") and int(qnn_steps or 0) > 0
+
+
+def _aligned_dmin(
+    weight: dict,
+    rcut_smth: float,
+    min_dist_from_data: float | None = None,
+) -> tuple[float | None, str]:
+    """Resolve ``dscp.dmin`` with the TF priority order (blueprint B8.1).
+
+    TF ``check_switch_range`` (``deepmd/tf/apumd/descriptor/se_atten.py:34``)
+    is spread over three places; together they mean:
+
+    1. the ``train_attr/min_nbor_dist`` graph node, i.e. the statistics of the
+       real training data, wins;
+    2. otherwise ``weight["train_attr.min_nbor_dist"]``; a value ``< 1e-6`` is
+       meaningless (every frozen TF graph stores 0) and falls back to
+       ``rcut_smth``;
+    3. if neither exists, ``dscp.dmin`` is left untouched.
+
+    The PT backend has no TF graph, so the data statistics arrive through
+    ``min_dist_from_data`` when a caller has them.
+
+    Returns ``(dmin, source)``; ``dmin is None`` means "do not modify".
+    """
+    return resolve_aligned_dmin(weight, rcut_smth, min_dist_from_data)
+
+
+def _update_config_from_weights(config_file: str, weight_file: str) -> None:
+    """Write dmin/smin/smax of the exported CNN weights into ``config.npy``.
+
+    TF does this in ``descriptor.build()`` via ``check_switch_range()``.  PT has
+    to do it after CNN training, before the mapping table is built, so that
+    ``config.npy`` matches the TF golden field by field (``dmin`` included).
     """
     from deepmd.pt.apumd.utils.weight import get_normalize
 
-    apumd_cfg.init_from_jdata(
-        {
-            "enable": True,
-            "config_file": config_file,
-            "weight_file": weight_file,
-            "map_file": "none",
-            "version": apumd_cfg.version,
-            "max_nnei": apumd_cfg.max_nnei,
-            "net_size": apumd_cfg.net_size,
-            "device": getattr(apumd_cfg, "device", "vu13p"),
-            "restore_descriptor": False,
-            "restore_fitting_net": False,
-            "quantize_descriptor": False,
-            "quantize_fitting_net": False,
-        }
+    # The apumd block must stay complete for the TF-semantics ApumdConfig
+    # (fea_size/seed/numb_fparam are required there).
+    apumd_jdata = {
+        "enable": True,
+        "config_file": config_file,
+        "weight_file": weight_file,
+        "map_file": "none",
+        "version": apumd_cfg.version,
+        "max_nnei": apumd_cfg.max_nnei,
+        "net_size": apumd_cfg.net_size,
+        "device": getattr(apumd_cfg, "device", "vu13p"),
+        "restore_descriptor": False,
+        "restore_fitting_net": False,
+        "quantize_descriptor": False,
+        "quantize_fitting_net": False,
+    }
+    for _key in ("fea_size", "seed", "numb_fparam"):
+        if hasattr(apumd_cfg, _key):
+            apumd_jdata[_key] = getattr(apumd_cfg, _key)
+    apumd_cfg.init_from_jdata(apumd_jdata)
+
+    # init_from_jdata re-derives dscp from the template, which resets
+    # ``dscp.ntype`` to the template's None; restore the real type count from
+    # dpin (mapt's t2g stage builds ``arange(ntype)`` from it, and a standalone
+    # ``dp --pt mapt`` has no in-memory Trainer to set it).
+    _ntype_map = apumd_cfg.dpin.get("type_map") or []
+    if _ntype_map:
+        apumd_cfg.set_ntype(len(_ntype_map))
+
+    dmin, source = _aligned_dmin(
+        apumd_cfg.weight, float(apumd_cfg.dscp.get("rcut_smth", 0.5))
     )
+    if apumd_cfg.apply_min_nbor_dist(graph_value=dmin):
+        log.info("APUMD: dmin=%.6f from %s", dmin, source)
+    else:
+        log.info(
+            "APUMD: no min_nbor_dist available, keep dmin=%.6f",
+            float(apumd_cfg.dscp.get("dmin", 0.0)),
+        )
 
     davg, dstd = get_normalize(apumd_cfg.weight)
     if davg is not None and dstd is not None:
-        # TF always uses rcut_smth as dmin because its weight.npy never
-        # stores a meaningful min_nbor_dist (always 0).  The TF path is:
-        #   check_switch_range -> if min_nbor_dist < 1e-6: dmin = rcut_smth
-        # To stay aligned we simply use rcut_smth unconditionally.
-        rcut_smth = float(apumd_cfg.dscp.get("rcut_smth", 0.5))
-        apumd_cfg.dscp["dmin"] = rcut_smth
-        log.info(
-            "APUMD: using rcut_smth=%.4f as dmin (TF-aligned)",
-            rcut_smth,
-        )
-        # Compute smin/smax from davg/dstd
         apumd_cfg.get_s_range(davg, dstd)
         apumd_cfg.save(config_file)
         log.info(
@@ -112,6 +308,8 @@ def _update_config_from_weights(config_file: str, weight_file: str) -> None:
             apumd_cfg.dscp.get("smax", 14),
             apumd_cfg.dscp.get("dmin", 0),
         )
+    elif dmin is not None:
+        apumd_cfg.save(config_file)
 
 
 def _check_init_model_compat(model_cfg: dict, ckpt_file: str) -> None:
@@ -170,92 +368,197 @@ def _resolve_qnn_policy(jdata: dict) -> dict:
     }
 
 
+_APUMD_BLOCK_DEFAULTS = {
+    "version": 1,
+    "max_nnei": 128,
+    "fea_size": 32,
+    "net_size": 128,
+    "seed": [1, 1],
+    "numb_fparam": 0,
+    "config_file": "none",
+    "weight_file": "none",
+    "map_file": "none",
+    "enable": False,
+    "restore_descriptor": False,
+    "restore_fitting_net": False,
+    "quantize_descriptor": False,
+    "quantize_fitting_net": False,
+}
+
+#: Options of the ``apumd`` block consumed outside ``ApumdConfig``.
+_APUMD_RUNTIME_KEYS = (
+    "qnn_start_lr",
+    "qnn_stop_lr",
+    "qnn_numb_steps",
+    "qnn_use_step0",
+    "qnn_step0_lr",
+    "qnn_skip_neighbor_stat",
+    "enable_compile",
+    "use_make_fx",
+    "mod",
+)
+
+#: Artifact modes of the ``apumd.mod`` key.
+_APUMD_MODES = ("cnn", "qnn")
+
+
+def _resolve_mod(user_apumd: dict) -> str:
+    """Resolve the ``apumd.mod`` artifact mode (default ``cnn``)."""
+    mod = str(user_apumd.get("mod", "cnn") or "cnn").lower()
+    if mod not in _APUMD_MODES:
+        raise ValueError(f"apumd.mod must be one of {_APUMD_MODES}; got {mod!r}")
+    return mod
+
+
+def _merge_apumd_block(user_apumd: dict) -> dict:
+    """Merge the user ``apumd`` block over the template defaults.
+
+    Equivalent to the TF ``FioDic().update(user_apumd, template_apumd)``:
+    only keys known to the template (or to the TF block) are taken over, so the
+    block handed to ``ApumdConfig`` is always complete and schema valid.
+    """
+    from deepmd.pt.apumd.data.data import (
+        jdata_deepmd_input,
+    )
+
+    block = copy.deepcopy(_APUMD_BLOCK_DEFAULTS)
+    for key, val in (jdata_deepmd_input.get("apumd") or {}).items():
+        block[key] = copy.deepcopy(val)
+    for key, val in user_apumd.items():
+        if key in block:
+            block[key] = copy.deepcopy(val)
+        elif key not in _APUMD_RUNTIME_KEYS:
+            log.debug("APUMD: ignoring unknown apumd option %r", key)
+    return block
+
+
+# Plan §14.3-Z1: the short-range table keys a user may set in the ``model``
+# block; they are merged into the derived APUMD model after the structural
+# validation so ``get_model`` dispatches to ``get_zbl_model``.
+# (canonical definition lives in deepmd.pt.apumd.utils.guard)
+
+
 def normalized_input(input_file: str, path_cnn: str, config_cnn: str) -> dict:
-    jdata = FioDic().load(input_file, {})
-    apumd = jdata.get("apumd", {}).copy()
-    apumd["enable"] = True
-    apumd["config_file"] = config_cnn
-    apumd_cfg.init_from_jdata(apumd)
-    apumd_cfg.init_from_deepmd_input(jdata.get("model", {}))
+    r"""Normalize a user input script into an APUMD CNN training input.
+
+    TF equivalent: ``deepmd/tf/apumd/entrypoints/train.py:normalized_input``.
+    Only the ``apumd`` block is authoritative: the model is re-derived by
+    ``ApumdConfig`` from ``(max_nnei, fea_size, net_size)`` and the user
+    ``model`` block is ignored apart from ``type_map``.
+    """
+    fio = FioDic()
+    jdata = fio.load(input_file, {})
+    user_model = dict(jdata.get("model") or {})
+    user_apumd = dict(jdata.get("apumd") or {})
+
+    # ``rcut``/``rcut_smth``/``type_map`` are read from the apumd block (TF
+    # semantics) but are not part of the PT apumd schema: take them out before
+    # the block is validated/consumed. An already-normalized input (the s1
+    # ``apumd/out.json`` that s2 re-reads) carries them in the derived model
+    # block instead, since normalization pops them from the apumd block.
+    rcut = user_apumd.pop("rcut", None)
+    rcut_smth = user_apumd.pop("rcut_smth", None)
+    type_map = user_apumd.pop("type_map", None)
+    if rcut is None:
+        rcut = (user_model.get("descriptor") or {}).get("rcut")
+    if rcut_smth is None:
+        rcut_smth = (user_model.get("descriptor") or {}).get("rcut_smth")
+    if rcut is None:
+        raise ValueError(
+            "APUMD input must define 'apumd.rcut': rcut/rcut_smth/type_map are "
+            "read from the apumd block, as in the TF implementation."
+        )
+    if rcut_smth is None:
+        rcut_smth = 0.5
+        log.warning("APUMD: 'apumd.rcut_smth' not given, using 0.5")
+    if type_map is None:
+        # ``type_map`` is the only user model entry that is still honoured.
+        type_map = user_model.get("type_map") or []
+    if not type_map:
+        log.warning("APUMD: no type_map given (apumd.type_map/model.type_map)")
+    validate_apumd_target_type_map(type_map)
+
+    check_user_model(user_model)
+    # ZBL (plan §14.3-Z1): keep ``model.type=standard`` and merge the short
+    # -range table keys into the derived model so ``get_model`` dispatches to
+    # ``get_zbl_model`` (standard + use_srtab branch).  The DP sub-model is
+    # still the APUMD-contract descriptor/fitting; only the composite wrapper
+    # changes.
+    zbl_keys = {k: user_model.pop(k) for k in ZBL_MODEL_KEYS if k in user_model}
+    ignored = sorted(key for key in user_model if key != "type_map")
+    if ignored:
+        log.warning(
+            "APUMD: the model is derived from the apumd block; ignoring user "
+            "model options: %s",
+            ", ".join(ignored),
+        )
+
+    apumd_block = _merge_apumd_block(user_apumd)
+    apumd_block["enable"] = True
+    apumd_block["config_file"] = config_cnn
+    check_apumd_block(apumd_block)
+
+    max_nnei = int(apumd_block["max_nnei"])
+    seed = list(apumd_block.get("seed") or [1, 1])
+    apumd_cfg.init_from_jdata(apumd_block)
+    # Minimal model stub: ApumdConfig derives the full model from it.
+    jdata_model = {
+        "descriptor": {
+            "seed": int(seed[0]),
+            "sel": max_nnei,
+            "rcut": rcut,
+            "rcut_smth": rcut_smth,
+        },
+        "fitting_net": {"seed": int(seed[1])},
+        "type_map": list(type_map),
+    }
+    apumd_cfg.init_from_deepmd_input(jdata_model)
     apumd_cfg.init_train_mode("cnn")
-    model_cfg = None
-    if hasattr(apumd_cfg, "get_model_jdata"):
-        try:
-            model_cfg = apumd_cfg.get_model_jdata()
-        except Exception:
-            model_cfg = None
-    if model_cfg is not None:
-        # Merge PT-specific keys from jdata (e.g. descriptor.type, tebd_input_mode)
-        # that TF get_model_jdata does not produce
-        _user_dscp = jdata.get("model", {}).get("descriptor", {})
-        _model_dscp = model_cfg.get("descriptor", {})
-        _model_dscp.update(_user_dscp)
-        model_cfg["descriptor"] = _model_dscp
-        # Keep fitting_net architecture/hparams from user input when provided.
-        _user_fitn = jdata.get("model", {}).get("fitting_net", {})
-        _model_fitn = model_cfg.get("fitting_net", {})
-        _model_fitn.update(_user_fitn)
-        model_cfg["fitting_net"] = _model_fitn
-        # Always use type_map from user jdata (get_model_jdata may return empty list)
-        _user_type_map = jdata.get("model", {}).get("type_map") or jdata.get(
-            "apumd", {}
-        ).get("type_map")
-        if _user_type_map:
-            model_cfg["type_map"] = _user_type_map
-        # Preserve PT-only top-level model keys (e.g. data_stat_nbatch)
-        for _k in ("data_stat_nbatch", "data_stat_protect_ratio"):
-            if _k in jdata.get("model", {}):
-                model_cfg[_k] = jdata["model"][_k]
-        dscp = model_cfg.get("descriptor", {})
-    if model_cfg is None:
-        model_cfg = jdata.get("model", {})
-        dscp_cfg = model_cfg.get("descriptor", {})
-        key_alias = {
-            "rcut": ["rcut"],
-            "rcut_smth": ["rcut_smth"],
-            "sel": ["sel", "SEL"],
-            "neuron": ["neuron"],
-            "axis_neuron": ["axis_neuron", "M2"],
-            "type_one_side": ["type_one_side"],
-        }
-        for out_k, srcs in key_alias.items():
-            for sk in srcs:
-                if sk in apumd_cfg.dscp:
-                    dscp_cfg[out_k] = apumd_cfg.dscp[sk]
-                    break
-        # Keep TF behavior: prefer APUMD-side type_one_side if explicitly provided.
-        if "type_one_side" in apumd:
-            dscp_cfg["type_one_side"] = bool(apumd["type_one_side"])
-        model_cfg["descriptor"] = dscp_cfg
-    # Ensure user-specified descriptor keys take priority over get_model_jdata defaults.
-    _user_dscp_all = jdata.get("model", {}).get("descriptor", {})
-    if _user_dscp_all:
-        dscp_cfg = model_cfg.get("descriptor", {})
-        for _k in (
-            "type_one_side",
-            "attn",
-            "attn_layer",
-            "attn_dotr",
-            "attn_mask",
-            "tebd_input_mode",
-            "smooth_type_embdding",
-            "precision",
-            "type",
-        ):
-            if _k in _user_dscp_all:
-                dscp_cfg[_k] = _user_dscp_all[_k]
-        model_cfg["descriptor"] = dscp_cfg
+
+    model_cfg = finalize_apumd_model(
+        apumd_cfg.get_model_jdata(),
+        max_nnei=max_nnei,
+        type_map=type_map,
+    )
+    # B4: the model handed to the Trainer is always se_atten + tanh + tanh4.
+    validate_apumd_model(model_cfg, max_nnei=max_nnei)
+    if "use_srtab" in zbl_keys:
+        # resolve the table path against the input file's directory
+        tab = zbl_keys["use_srtab"]
+        if not os.path.isabs(tab):
+            tab = os.path.join(os.path.dirname(os.path.abspath(input_file)), tab)
+        if not os.path.isfile(tab):
+            raise FileNotFoundError(f"model.use_srtab table not found: {tab}")
+        zbl_keys["use_srtab"] = tab
+        rmin = float(zbl_keys.get("sw_rmin", 0.0))
+        rmax = float(zbl_keys.get("sw_rmax", 0.0))
+        if not (0 < rmin < rmax < rcut):
+            raise ValueError(
+                "ZBL switch must satisfy 0 < sw_rmin < sw_rmax < apumd.rcut; "
+                f"got sw_rmin={rmin}, sw_rmax={rmax}, rcut={rcut}"
+            )
+        model_cfg.update(zbl_keys)
+        log.info(
+            "APUMD: ZBL composite model enabled (table %s, switch %.2f-%.2f A, "
+            "smin_alpha %s)",
+            zbl_keys["use_srtab"],
+            rmin,
+            rmax,
+            zbl_keys.get("smin_alpha", 0.1),
+        )
     jdata["model"] = model_cfg
     jdata["apumd"] = apumd_cfg.get_apumd_jdata()
-    train_cfg = jdata.get("training", {})
+
+    # training
+    train_cfg = dict(jdata.get("training") or {})
     train_cfg["disp_file"] = os.path.join(
         path_cnn, os.path.basename(train_cfg.get("disp_file", "lcurve.out"))
     )
     train_cfg["save_ckpt"] = os.path.join(
         path_cnn, os.path.basename(train_cfg.get("save_ckpt", "model.ckpt"))
     )
-    # PT uses numb_steps; rename stop_batch alias for strict argcheck compatibility
-    if "stop_batch" in train_cfg and "numb_steps" not in train_cfg:
+    # PT trains with numb_steps; keep the TF/v1 name stop_batch as an alias.
+    if "stop_batch" in train_cfg:
         train_cfg["numb_steps"] = train_cfg.pop("stop_batch")
     jdata["training"] = train_cfg
     return jdata
@@ -335,7 +638,8 @@ def _wait_for_file(
 ) -> None:
     """Poll until *path* exists, has at least *min_size* bytes, and (for JSON)
     can be successfully parsed.  This guards against NFS caching delivering
-    a partially-written file to worker nodes."""
+    a partially-written file to worker nodes.
+    """
     import time
 
     deadline = time.monotonic() + timeout
@@ -406,8 +710,6 @@ def _wait_for_npy(path: str, timeout: float = 120.0, poll: float = 1.0) -> None:
 
 def _get_step_from_ckpt(ckpt_path: str) -> int:
     """Extract the step number from a checkpoint filename like model.ckpt-125000.pt."""
-    import re
-
     m = re.search(r"-(\d+)\.pt$", ckpt_path)
     if m:
         return int(m.group(1))
@@ -471,7 +773,8 @@ def _resolve_multi_node_cfg(
 
 def _reinit_distributed() -> None:
     """Destroy and re-initialize the distributed process group between
-    training phases.  ``pt_train`` will skip re-init if already active."""
+    training phases.  ``pt_train`` will skip re-init if already active.
+    """
     import gc
 
     from torch.distributed import (
@@ -502,8 +805,7 @@ def _run_finetune_phase(
     rank: int,
     is_distributed: bool,
     user_input: dict,
-    enable_compile: bool = False,
-    use_make_fx: bool = False,
+    force_load: bool = False,
 ) -> None:
     """Run the finetune phase of multi-node training."""
     if rank == 0:
@@ -520,7 +822,7 @@ def _run_finetune_phase(
         lcurve_base = os.path.basename(train_cfg.get("disp_file", "lcurve.out"))
         name, ext = os.path.splitext(lcurve_base)
         train_cfg["disp_file"] = os.path.join(
-            os.path.dirname(train_cfg.get("disp_file", "apumd_out/lcurve.out")),
+            os.path.dirname(train_cfg.get("disp_file", "apumd/lcurve.out")),
             f"{name}_finetune{ext}",
         )
         train_cfg.pop("multi_node_training", None)
@@ -546,86 +848,134 @@ def _run_finetune_phase(
         init_frz_model=None,
         model_branch="",
         skip_neighbor_stat=True,
+        force_load=force_load,
         output=out_cnn,
-        enable_compile=enable_compile,
-        use_make_fx=use_make_fx,
     )
 
 
-def _sanitize_apumd_params(user_input: dict) -> dict:
-    """Enforce hardware-compatible APUMD parameter constraints.
+def _validate_apumd_params(user_input: dict) -> dict:
+    """Validate the ``apumd`` block of the raw input; never modifies it.
 
-    Allowed values: max_nnei=256, net_size=128, sel in [128..256].
-    Out-of-range values are silently clamped to defaults.
+    Replaces the former ``_sanitize_apumd_params``, which silently clamped
+    unsupported hardware parameters and (because ``normalized_input`` re-reads
+    the file) never reached the normalized input anyway.  Unsupported settings
+    are reported with a :class:`ValueError` instead.
     """
-    apumd = user_input.get("apumd", {})
-    changed = []
-
-    if int(apumd.get("max_nnei", 256)) != 256:
-        changed.append(f"max_nnei: {apumd['max_nnei']} -> 256")
-        apumd["max_nnei"] = 256
-
-    if int(apumd.get("net_size", 128)) != 128:
-        changed.append(f"net_size: {apumd['net_size']} -> 128")
-        apumd["net_size"] = 128
-
-    sel = int(apumd.get("sel", 256))
-    if sel < 128 or sel > 256:
-        clamped = max(128, min(256, sel))
-        changed.append(f"sel: {sel} -> {clamped}")
-        apumd["sel"] = clamped
-
-    # Also fix descriptor sel to match apumd sel
-    model_sel = user_input.get("model", {}).get("descriptor", {}).get("sel")
-    apumd_sel = int(apumd.get("sel", 256))
-    if model_sel is not None:
-        m_sel = (
-            int(model_sel)
-            if isinstance(model_sel, (int, float))
-            else int(sum(model_sel))
-        )
-        if m_sel != apumd_sel:
-            changed.append(f"model.descriptor.sel: {model_sel} -> {apumd_sel}")
-            user_input.setdefault("model", {}).setdefault("descriptor", {})["sel"] = (
-                apumd_sel
-            )
-
-    user_input["apumd"] = apumd
-    if changed:
-        log.warning(
-            "APUMD parameter auto-corrected for hardware compatibility: %s",
-            "; ".join(changed),
-        )
+    apumd = user_input.get("apumd") or {}
+    if apumd:
+        check_apumd_block(apumd)
+        check_user_model(user_input.get("model") or {})
+    validate_apumd_target_type_map(
+        apumd.get("type_map") if isinstance(apumd, Mapping) else None
+    )
     return user_input
 
 
 def train_apumd(
     *,
     INPUT: str,
-    init_model: Optional[str],
-    restart: Optional[str],
+    init_model: str | None,
+    restart: str | None,
+    init_frz_model: str | None = None,
+    step: str = "all",
     skip_neighbor_stat: bool = False,
+    finetune: str | None = None,
+    export: str | None = None,
+    pretrained_cache_dir: str | None = None,
+    offline: bool = False,
+    force_load: bool = False,
     **kwargs,
 ) -> None:
+    r"""Train an APUMD model and export the device package.
+
+    Stage plan (blueprint B5 / B6 / B8):
+
+    * ``s1`` = CNN train -> freeze -> weight export -> mapt -> wrap
+    * ``s2`` = QNN config/train -> freeze -> weight -> wrap (overwrites the same
+      ``apumd_out/model.pb``); only runs when QNN has steps, so a zero step QNN
+      never produces ``config_qnn.npy``.
+    * ``all`` (default) = ``s1`` and, when QNN has steps, ``s2``.
+    """
+    if step not in ("all", "s1", "s2"):
+        raise ValueError(f"Unknown --step {step!r}; expected one of all/s1/s2.")
+    if export not in (None, "all", "pt"):
+        raise NotImplementedError(
+            f"--export {export!r} is not available in the PT backend; "
+            "use 'all' or 'pt' (device packages are always produced by PT wrap)."
+        )
+    finetune = _validate_apumd_finetune(finetune)
+    if finetune:
+        log.info("APUMD: finetune from %s", finetune)
+    if pretrained_cache_dir:
+        raise NotImplementedError(
+            "--pretrained-cache-dir is not implemented for the PT APUMD backend "
+            f"(got {pretrained_cache_dir})."
+        )
+    if offline:
+        log.info("APUMD: --offline set")
+
     rank = int(os.environ.get("RANK", 0))
     is_distributed = os.environ.get("LOCAL_RANK") is not None
     world_size = int(os.environ.get("WORLD_SIZE", 1))
 
     user_input = FioDic().load(INPUT, {})
-    user_input = _sanitize_apumd_params(user_input)
+    user_input = _validate_apumd_params(user_input)
     mn_cfg = _resolve_multi_node_cfg(user_input, world_size)
     qnn_policy = _resolve_qnn_policy(user_input)
     enable_compile = bool(user_input.get("apumd", {}).get("enable_compile", False))
     use_make_fx = bool(user_input.get("apumd", {}).get("use_make_fx", False))
-    path_out = "apumd_out"
+    if enable_compile or use_make_fx:
+        # Fork-era knobs: the upstream PyTorch trainer no longer exposes a
+        # compile/make_fx switch, so both are accepted for input compatibility
+        # and ignored.
+        log.warning(
+            "APUMD: apumd.enable_compile/use_make_fx are deprecated upstream "
+            "switches and are ignored by the PyTorch trainer."
+        )
+    path_out = "apumd"
     path_cnn = path_out
     os.makedirs(path_out, exist_ok=True)
     config_cnn = os.path.join(path_out, "config.npy")
     input_cnn = os.path.join(path_out, "train.json")
     weight_cnn = os.path.join(path_out, "weight.npy")
     map_cnn = os.path.join(path_out, "map.npy")
+    model_cnn = os.path.join(path_out, "model.pb")
     out_cnn = os.path.join(path_out, "out.json")
-    step = "all"
+    # The QNN stage is only meaningful with optimizer steps; gating here keeps
+    # a zero step QNN from writing config_qnn.npy at all.
+    qnn_steps = int(qnn_policy.get("qnn_numb_steps", 0) or 0)
+    # ``apumd.mod: qnn`` selects the one-step TensorFlow-parity pipeline: a
+    # single CNN training pass whose wrapped device package is already the
+    # QNN encoding (wrap applies the NBIT weight/bias encoding
+    # unconditionally), so s2 quantize fine-tuning is skipped entirely.
+    mod = _resolve_mod(user_input.get("apumd", {}) or {})
+    if mod == "qnn":
+        if step == "s2":
+            raise ValueError(
+                "apumd.mod='qnn' is a one-step mode (s1 trains, wrap encodes "
+                "the QNN device package); --step s2 has nothing to resume."
+            )
+        if qnn_steps > 0:
+            log.warning(
+                "APUMD: apumd.mod='qnn' runs one-step; ignoring "
+                "qnn_numb_steps=%d (s2 quantize fine-tuning is skipped).",
+                qnn_steps,
+            )
+        log.info(
+            "APUMD: apumd.mod='qnn' — one-step QNN device package (TensorFlow parity)."
+        )
+    run_s2 = _should_run_s2(step, qnn_steps) and mod != "qnn"
+    if step in ("s2", "all") and not run_s2:
+        log.info(
+            "APUMD: QNN numb_steps=0, skip s2 (no config_qnn.npy); "
+            "the device package comes from the CNN path."
+        )
+    if step == "s2" and not os.path.isfile(config_cnn):
+        log.warning(
+            "APUMD: --step s2 expects the s1 artifacts of %s; run --step s1 or "
+            "--step all first.",
+            path_out,
+        )
     if step in ("s1", "all"):
         frz_model_cnn = os.path.join(path_out, "frozen_model.pth")
 
@@ -660,8 +1010,7 @@ def train_apumd(
                         rank=rank,
                         is_distributed=is_distributed,
                         user_input=user_input,
-                        enable_compile=enable_compile,
-                        use_make_fx=use_make_fx,
+                        force_load=force_load,
                     )
                 else:
                     log.info(
@@ -693,9 +1042,8 @@ def train_apumd(
                         init_frz_model=None,
                         model_branch="",
                         skip_neighbor_stat=True,
+                        force_load=force_load,
                         output=out_cnn,
-                        enable_compile=enable_compile,
-                        use_make_fx=use_make_fx,
                     )
                     latest_ckpt = (
                         _latest_ckpt_file(
@@ -723,8 +1071,6 @@ def train_apumd(
                             rank=rank,
                             is_distributed=is_distributed,
                             user_input=user_input,
-                            enable_compile=enable_compile,
-                            use_make_fx=use_make_fx,
                         )
             else:
                 # Original restart mode (no multi_node_training)
@@ -759,9 +1105,8 @@ def train_apumd(
                     init_frz_model=None,
                     model_branch="",
                     skip_neighbor_stat=True,
+                    force_load=force_load,
                     output=out_cnn,
-                    enable_compile=enable_compile,
-                    use_make_fx=use_make_fx,
                 )
         else:
             # Normal mode (first run): full normalized_input
@@ -804,15 +1149,14 @@ def train_apumd(
 
             pt_train(
                 input_file=input_cnn,
-                init_model=init_model,
+                init_model=None if finetune else init_model,
                 restart=restart,
-                finetune=None,
+                finetune=finetune,
                 init_frz_model=None,
                 model_branch="",
                 skip_neighbor_stat=False,
+                force_load=force_load,
                 output=out_cnn,
-                enable_compile=enable_compile,
-                use_make_fx=use_make_fx,
             )
 
             if mn_cfg["enable"] and finetune_steps > 0:
@@ -844,8 +1188,7 @@ def train_apumd(
                         rank=rank,
                         is_distributed=is_distributed,
                         user_input=user_input,
-                        enable_compile=enable_compile,
-                        use_make_fx=use_make_fx,
+                        force_load=force_load,
                     )
                 else:
                     log.warning(
@@ -854,29 +1197,54 @@ def train_apumd(
                     )
         if rank == 0:
             jdata = FioDic().load(input_cnn, {})
-            latest_ckpt = _latest_ckpt_file(jdata["training"]["save_ckpt"])
-            if latest_ckpt:
+            selected_ckpt, completed_steps, weight_kind = _selected_checkpoint(
+                out_cnn, jdata["training"]["save_ckpt"]
+            )
+            if selected_ckpt:
+                _write_export_state(
+                    out_cnn, selected_ckpt, completed_steps, weight_kind
+                )
                 try:
                     from deepmd.pt.entrypoints.main import freeze as pt_freeze
 
-                    pt_freeze(model=latest_ckpt, output=frz_model_cnn)
+                    pt_freeze(model=selected_ckpt, output=frz_model_cnn)
                     log.info("APUMD: frozen model saved to %s", frz_model_cnn)
                 except Exception as e:
                     log.warning("APUMD: failed to freeze model: %s", e)
-                if _save_weight_from_ckpt(out_cnn, latest_ckpt, weight_cnn):
+                if _save_weight_from_ckpt(out_cnn, selected_ckpt, weight_cnn):
                     _update_config_from_weights(config_cnn, weight_cnn)
-                    mapt(
-                        apumd_config=config_cnn,
-                        apumd_weight=weight_cnn,
-                        apumd_map=map_cnn,
-                    )
+                    if export == "pt":
+                        # B6: --export pt stops after the frozen graph and
+                        # weight.npy. Full-periodic-table models (ntype beyond
+                        # the device ntype_max) have no device package anyway.
+                        log.info(
+                            "APUMD: --export pt; skip mapt/wrap (software export only)"
+                        )
+                    else:
+                        mapt(
+                            apumd_config=config_cnn,
+                            apumd_weight=weight_cnn,
+                            apumd_map=map_cnn,
+                        )
+                        # B5/B8: the device package is produced on the main path so
+                        # that a zero step QNN cannot be the only reason model.pb
+                        # exists.
+                        wrap(
+                            apumd_config=config_cnn,
+                            apumd_weight=weight_cnn,
+                            apumd_map=map_cnn,
+                            apumd_model=model_cnn,
+                        )
+                        _require_model_pb(model_cnn)
+                        log.info("APUMD: device package written to %s", model_cnn)
                 else:
                     log.warning(
-                        "Cannot load PT checkpoint for weight export; skip mapt in s1."
+                        "Cannot load PT checkpoint for weight export; skip "
+                        "mapt/wrap in s1."
                     )
             else:
-                log.warning("Cannot locate PT checkpoint; skip freeze/mapt in s1.")
-    if step in ("s2", "all"):
+                log.warning("Cannot locate PT checkpoint; skip freeze/mapt/wrap in s1.")
+    if run_s2:
         path_qnn = path_out
         config_qnn = os.path.join(path_out, "config_qnn.npy")
         input_qnn = os.path.join(path_out, "train_qnn.json")
@@ -885,7 +1253,7 @@ def train_apumd(
         out_qnn = os.path.join(path_out, "out_qnn.json")
 
         if rank == 0:
-            _cnn_out_json = out_cnn  # apumd_out/out.json
+            _cnn_out_json = out_cnn  # apumd/out.json
             _input_for_qnn = _cnn_out_json if os.path.isfile(_cnn_out_json) else INPUT
             jdata = normalized_input(_input_for_qnn, path_cnn, config_cnn)
             if "training_data" not in jdata.get("training", {}):
@@ -894,7 +1262,7 @@ def train_apumd(
                     "training_data", {}
                 )
             cnn_ckpt_prefix = jdata["training"]["save_ckpt"]
-            latest_cnn_ckpt = _latest_ckpt_file(cnn_ckpt_prefix)
+            latest_cnn_ckpt, _, _ = _selected_checkpoint(out_cnn, cnn_ckpt_prefix)
             if latest_cnn_ckpt is None:
                 log.warning(
                     "Cannot find CNN checkpoint for QNN init_model; fallback to random init."
@@ -904,6 +1272,10 @@ def train_apumd(
             jdata = normalized_input_qnn(
                 jdata, path_qnn, config_cnn, weight_cnn, map_cnn, qnn_policy=qnn_policy
             )
+            # ``apumd_export`` is the s1 bookkeeping record read from
+            # ``out.json``; it is not part of the training schema and would
+            # fail the strict validation of ``train_qnn.json``.
+            jdata.pop("apumd_export", None)
             FioDic().save(input_qnn, jdata)
             if qnn_policy.get("qnn_use_step0", True):
                 jdata_step0 = _make_qnn_step0_input(
@@ -912,21 +1284,23 @@ def train_apumd(
                     qnn_step0_lr=float(qnn_policy.get("qnn_step0_lr", 0.0)),
                 )
                 FioDic().save(input_qnn_step0, jdata_step0)
-            # Ensure dmin = rcut_smth in QNN config (TF-aligned).
-            # The CNN config may have been written with actual min_nbor_dist
-            # from a prior code version; override it here before saving.
+            # Keep dmin TF-aligned: the QNN config inherits the CNN config, but
+            # an older config.npy may still carry a stale value, so resolve it
+            # again with the same TF priority before saving.
             _rcut_smth_qnn = float(apumd_cfg.dscp.get("rcut_smth", 0.5))
+            _dmin_qnn, _dmin_src = _aligned_dmin(apumd_cfg.weight, _rcut_smth_qnn)
             _need_remap = False
-            if apumd_cfg.dscp.get("dmin", 0) != _rcut_smth_qnn:
-                apumd_cfg.dscp["dmin"] = _rcut_smth_qnn
+            if _dmin_qnn is not None and apumd_cfg.dscp.get("dmin", 0) != _dmin_qnn:
+                apumd_cfg.apply_min_nbor_dist(graph_value=_dmin_qnn)
                 from deepmd.pt.apumd.utils.weight import get_normalize
 
                 _davg, _dstd = get_normalize(apumd_cfg.weight)
                 if _davg is not None and _dstd is not None:
                     apumd_cfg.get_s_range(_davg, _dstd)
                 log.info(
-                    "APUMD: QNN config overridden dmin=%.4f smin=%.4f smax=%.4f",
-                    apumd_cfg.dscp.get("dmin", 0),
+                    "APUMD: QNN config aligned dmin=%.4f (%s) smin=%.4f smax=%.4f",
+                    _dmin_qnn,
+                    _dmin_src,
                     apumd_cfg.dscp.get("smin", -2),
                     apumd_cfg.dscp.get("smax", 14),
                 )
@@ -970,6 +1344,7 @@ def train_apumd(
                     skip_neighbor_stat=bool(
                         qnn_policy.get("qnn_skip_neighbor_stat", True)
                     ),
+                    force_load=force_load,
                     output=out_qnn_step0,
                 )
             pt_train(
@@ -980,61 +1355,47 @@ def train_apumd(
                 init_frz_model=None,
                 model_branch="",
                 skip_neighbor_stat=bool(qnn_policy.get("qnn_skip_neighbor_stat", True)),
+                force_load=force_load,
                 output=out_qnn,
             )
             if rank == 0:
                 jdata = FioDic().load(input_qnn, {})
-                latest_ckpt = _latest_ckpt_file(jdata["training"]["save_ckpt"])
-                if latest_ckpt:
+                selected_ckpt, completed_steps, weight_kind = _selected_checkpoint(
+                    out_qnn, jdata["training"]["save_ckpt"]
+                )
+                if selected_ckpt:
+                    _write_export_state(
+                        out_qnn, selected_ckpt, completed_steps, weight_kind
+                    )
                     try:
                         from deepmd.pt.entrypoints.main import freeze as pt_freeze
 
-                        pt_freeze(model=latest_ckpt, output=frz_model_qnn)
+                        pt_freeze(model=selected_ckpt, output=frz_model_qnn)
                         log.info("APUMD: QNN frozen model saved to %s", frz_model_qnn)
                     except Exception as e:
                         log.warning("APUMD: failed to freeze QNN model: %s", e)
-                    if _save_weight_from_ckpt(out_qnn, latest_ckpt, weight_qnn):
-                        wrap(
-                            apumd_config=config_qnn,
-                            apumd_weight=weight_qnn,
-                            apumd_map=map_cnn,
-                            apumd_model=model_qnn,
-                        )
+                    if _save_weight_from_ckpt(out_qnn, selected_ckpt, weight_qnn):
+                        if export == "pt":
+                            log.info(
+                                "APUMD: --export pt; skip QNN wrap (software "
+                                "export only)"
+                            )
+                        else:
+                            # QNN weights overwrite the CNN device package path.
+                            wrap(
+                                apumd_config=config_qnn,
+                                apumd_weight=weight_qnn,
+                                apumd_map=map_cnn,
+                                apumd_model=model_qnn,
+                            )
+                            _require_model_pb(model_qnn)
+                            log.info(
+                                "APUMD: QNN device package written to %s", model_qnn
+                            )
+
                     else:
                         log.warning(
-                            "Cannot load PT checkpoint for weight export; skip wrap in s2."
+                            "Cannot load PT checkpoint; skip freeze/wrap in s2."
                         )
                 else:
                     log.warning("Cannot locate PT checkpoint; skip freeze/wrap in s2.")
-        else:
-            if rank == 0:
-                log.info(
-                    "APUMD: QNN numb_steps=0, skip training. Direct freeze + wrap from CNN weights."
-                )
-                jdata = FioDic().load(input_cnn, {})
-                cnn_ckpt_prefix = jdata["training"]["save_ckpt"]
-                latest_cnn_ckpt2 = _latest_ckpt_file(cnn_ckpt_prefix)
-                if latest_cnn_ckpt2:
-                    try:
-                        from deepmd.pt.entrypoints.main import freeze as pt_freeze
-
-                        pt_freeze(model=latest_cnn_ckpt2, output=frz_model_qnn)
-                        log.info("APUMD: QNN frozen model saved to %s", frz_model_qnn)
-                    except Exception as e:
-                        log.warning("APUMD: failed to freeze QNN model: %s", e)
-                    _cfg_json = out_cnn if os.path.isfile(out_cnn) else input_qnn
-                    if _save_weight_from_ckpt(_cfg_json, latest_cnn_ckpt2, weight_qnn):
-                        wrap(
-                            apumd_config=config_qnn,
-                            apumd_weight=weight_qnn,
-                            apumd_map=map_cnn,
-                            apumd_model=model_qnn,
-                        )
-                    else:
-                        log.warning(
-                            "Cannot load CNN checkpoint for QNN wrap; skip wrap in s2."
-                        )
-                else:
-                    log.warning(
-                        "Cannot locate CNN checkpoint for QNN 0-step; skip freeze/wrap."
-                    )

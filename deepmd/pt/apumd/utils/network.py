@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import torch
 from torch.autograd import Function
@@ -23,9 +25,12 @@ NBIT_CUTF = 52 - NBIT_FLTF
 FLT_MASK = np.uint64(0xFFFFFFFF00000000)
 MAP_DX_MASK = np.uint64(0xFFFFFFF000000000)
 
-# Torch constants for pure-torch bit operations (signed int64 representation)
-_T_FLT_MASK = torch.tensor(-4294967296, dtype=torch.int64)  # 0xFFFFFFFF00000000
-_T_MAP_DX_MASK = torch.tensor(-68719476736, dtype=torch.int64)  # 0xFFFFFFF000000000
+# Torch constants for pure-torch bit operations (signed int64 representation).
+# They are created on the cpu on purpose: a module import must not depend on the
+# ambient default device (``source/tests/pt/__init__.py`` pins it to a cuda index
+# that does not exist); ``.to(x.device)`` moves them where they are needed.
+_T_FLT_MASK = torch.tensor(-4294967296, dtype=torch.int64, device="cpu")
+_T_MAP_DX_MASK = torch.tensor(-68719476736, dtype=torch.int64, device="cpu")
 
 
 def _flt_torch(x: torch.Tensor) -> torch.Tensor:
@@ -286,14 +291,14 @@ def _matmul_flt2fix_np(x_np: np.ndarray, w_np: np.ndarray, nbit: int) -> np.ndar
 
 class QuantizeFloorSTE(Function):
     @staticmethod
-    def forward(ctx, x, nbit):
+    def forward(ctx: Any, x: torch.Tensor, nbit: int) -> torch.Tensor:
         if nbit < 0:
             return x
         prec = 2**nbit
         return torch.floor(x * prec) / prec
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
         return grad_output, None
 
 
@@ -310,33 +315,40 @@ class QuantizeRoundSTE(Function):
         return grad_output, None
 
 
-def qf(x, nbit):
+def qf(x: torch.Tensor, nbit: int) -> torch.Tensor:
     return QuantizeFloorSTE.apply(x, nbit)
 
 
-def qr(x, nbit):
+def qr(x: torch.Tensor, nbit: int) -> torch.Tensor:
     return QuantizeRoundSTE.apply(x, nbit)
 
 
 class FltApumd(Function):
     @staticmethod
-    def forward(ctx, x):
+    def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
         if _USE_CXX:
             return torch.ops.deepmd_apumd.flt(x)
         return _flt_torch(x)
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(ctx: Any, grad_output: torch.Tensor) -> torch.Tensor:
         return _flt_torch(grad_output)
 
 
-def flt_apumd(x):
+def flt_apumd(x: torch.Tensor) -> torch.Tensor:
     return FltApumd.apply(x)
 
 
 class QuantizeApumd(Function):
     @staticmethod
-    def forward(ctx, x, isround, nbit1, nbit2, nbit3):
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        isround: bool,
+        nbit1: int,
+        nbit2: int,
+        nbit3: int,
+    ) -> torch.Tensor:
         ctx.isround = int(isround)
         ctx.nbit1 = int(nbit1)
         ctx.nbit2 = int(nbit2)
@@ -353,7 +365,9 @@ class QuantizeApumd(Function):
         return torch.floor(x * prec) / prec
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: Any, grad: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None, None]:
         return (
             quantize_apumd(grad, ctx.isround, ctx.nbit2, ctx.nbit3, ctx.nbit1),
             None,
@@ -363,7 +377,9 @@ class QuantizeApumd(Function):
         )
 
 
-def quantize_apumd(x, isround, nbit1, nbit2, nbit3):
+def quantize_apumd(
+    x: torch.Tensor, isround: bool, nbit1: int, nbit2: int, nbit3: int
+) -> torch.Tensor:
     return QuantizeApumd.apply(x, isround, nbit1, nbit2, nbit3)
 
 
@@ -482,34 +498,47 @@ def _map_flt_forward_torch(
 
 class MapFltApumd(Function):
     @staticmethod
-    def forward(ctx, x, table, table_grad, table_info):
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        table: torch.Tensor,
+        table_grad: torch.Tensor,
+        table_info: torch.Tensor,
+    ) -> torch.Tensor:
         ctx.save_for_backward(x, table_grad, table_info)
         if _USE_CXX:
             return torch.ops.deepmd_apumd.map_flt(x, table, table_grad, table_info)
         return _map_flt_forward_torch(x, table, table_info)
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(
+        ctx: Any, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None]:
         x, table_grad, table_info = ctx.saved_tensors
         dydx = _map_flt_forward_torch(x, table_grad, table_info)
         dx = (dydx * grad_output).sum(dim=-1)
         return dx.reshape_as(x), None, None, None
 
 
-def map_flt_apumd(x, table, table_grad, table_info):
+def map_flt_apumd(
+    x: torch.Tensor,
+    table: torch.Tensor,
+    table_grad: torch.Tensor,
+    table_info: torch.Tensor,
+) -> torch.Tensor:
     return MapFltApumd.apply(x, table, table_grad, table_info)
 
 
 class MulFltApumd(Function):
     @staticmethod
-    def forward(ctx, x, w):
+    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(x, w)
         if _USE_CXX:
             return torch.ops.deepmd_apumd.mul(x, w)
         return _flt_torch(_flt_torch(x) * _flt_torch(w))
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x, w = ctx.saved_tensors
         if x.shape[-1] == w.shape[-1]:
             dx = mul_flt_apumd(w, grad)
@@ -520,13 +549,13 @@ class MulFltApumd(Function):
         return dx, dw
 
 
-def mul_flt_apumd(x, w):
+def mul_flt_apumd(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return MulFltApumd.apply(x, w)
 
 
 class DotmulFltApumd(Function):
     @staticmethod
-    def forward(ctx, x, w):
+    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(x, w)
         if _USE_CXX:
             return torch.ops.deepmd_apumd.dotmul(x, w)
@@ -554,31 +583,31 @@ class DotmulFltApumd(Function):
         return y.to(x.dtype)
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x, w = ctx.saved_tensors
         dx = mul_flt_apumd(grad, w)
         dw = mul_flt_apumd(grad, x)
         return dx, dw
 
 
-def dotmul_flt_apumd(x, w):
+def dotmul_flt_apumd(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return DotmulFltApumd.apply(x, w)
 
 
 class CopyFltApumd(Function):
     @staticmethod
-    def forward(ctx, x):
+    def forward(ctx: Any, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if _USE_CXX:
             r = torch.ops.deepmd_apumd.copy(x)
             return r[0], r[1]
         return x.clone(), x.clone()
 
     @staticmethod
-    def backward(ctx, grad1, grad2):
+    def backward(ctx: Any, grad1: torch.Tensor, grad2: torch.Tensor) -> torch.Tensor:
         return add_flt_apumd(grad1, grad2)
 
 
-def copy_flt_apumd(x):
+def copy_flt_apumd(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return CopyFltApumd.apply(x)
 
 
@@ -604,18 +633,18 @@ def _add_torch(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
 
 class AddFltApumd(Function):
     @staticmethod
-    def forward(ctx, x, w):
+    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         if _USE_CXX:
             return torch.ops.deepmd_apumd.add(x, w)
         return _add_torch(x, w)
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         dx = flt_apumd(grad)
         return dx, dx
 
 
-def add_flt_apumd(x, y):
+def add_flt_apumd(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return AddFltApumd.apply(x, y)
 
 
@@ -673,7 +702,13 @@ def _matmul_flt_torch(
 
 class MatmulFltApumd(Function):
     @staticmethod
-    def forward(ctx, x, w, normx, normw):
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        normx: int,
+        normw: int,
+    ) -> torch.Tensor:
         ctx.save_for_backward(x, w)
         ctx.normx = int(normx)
         ctx.normw = int(normw)
@@ -699,7 +734,9 @@ class MatmulFltApumd(Function):
         return dx.reshape_as(x), dw.reshape_as(w), None, None
 
 
-def matmul_flt_apumd(x, w, normx, normw):
+def matmul_flt_apumd(
+    x: torch.Tensor, w: torch.Tensor, normx: int, normw: int
+) -> torch.Tensor:
     return MatmulFltApumd.apply(x, w, normx, normw)
 
 
@@ -748,7 +785,7 @@ def _matmul_flt2fix_torch(x: torch.Tensor, w: torch.Tensor, nbit: int) -> torch.
 
 class MatmulFlt2fixApumd(Function):
     @staticmethod
-    def forward(ctx, x, w, nbit):
+    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor, nbit: int) -> torch.Tensor:
         ctx.save_for_backward(x, w)
         if _USE_CXX:
             return torch.ops.deepmd_apumd.matmul_flt2fix(x, w, int(nbit))
@@ -764,7 +801,7 @@ class MatmulFlt2fixApumd(Function):
         return dx.reshape_as(x), dw.reshape_as(w), None
 
 
-def matmul_flt2fix_apumd(x, w, nbit):
+def matmul_flt2fix_apumd(x: torch.Tensor, w: torch.Tensor, nbit: int) -> torch.Tensor:
     return MatmulFlt2fixApumd.apply(x, w, nbit)
 
 
@@ -804,7 +841,14 @@ def _matmul_fitnet_torch(
 
 class MatmulFitnetApumd(Function):
     @staticmethod
-    def forward(ctx, x, w, nbitx, nbitw, normw):
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        nbitx: int,
+        nbitw: int,
+        normw: int,
+    ) -> torch.Tensor:
         ctx.save_for_backward(x, w)
         ctx.nbitx = int(nbitx)
         ctx.nbitw = int(nbitw)
@@ -816,7 +860,9 @@ class MatmulFitnetApumd(Function):
         return _matmul_fitnet_torch(x, w, int(nbitx), int(nbitw), int(normw))
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(
+        ctx: Any, grad: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, None, None, None]:
         x, w = ctx.saved_tensors
         dx = matmul_fitnet_apumd(
             grad, w.transpose(-1, -2), ctx.nbitx, ctx.nbitw, ctx.normw
@@ -825,13 +871,15 @@ class MatmulFitnetApumd(Function):
         return dx, dw, None, None, None
 
 
-def matmul_fitnet_apumd(x, w, nbitx, nbitw, normw):
+def matmul_fitnet_apumd(
+    x: torch.Tensor, w: torch.Tensor, nbitx: int, nbitw: int, normw: int
+) -> torch.Tensor:
     return MatmulFitnetApumd.apply(x, w, nbitx, nbitw, normw)
 
 
 class Tanh4FltApumd(Function):
     @staticmethod
-    def forward(ctx, x):
+    def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(x)
         if _USE_CXX:
             return torch.ops.deepmd_apumd.tanh4(x)
@@ -849,7 +897,7 @@ class Tanh4FltApumd(Function):
         return y
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx: Any, grad: torch.Tensor) -> torch.Tensor:
         (x,) = ctx.saved_tensors
         prechi = 2**23
         preclo = 2**19
@@ -867,11 +915,11 @@ class Tanh4FltApumd(Function):
         return dx
 
 
-def tanh4_flt_apumd(x):
+def tanh4_flt_apumd(x: torch.Tensor) -> torch.Tensor:
     return Tanh4FltApumd.apply(x)
 
 
-def tanh4(x):
+def tanh4(x: torch.Tensor) -> torch.Tensor:
     sign = torch.sign(x)
     xclp = torch.clamp(x, -2, 2)
     xabs = torch.abs(xclp)
