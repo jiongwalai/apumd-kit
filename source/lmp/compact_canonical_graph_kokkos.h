@@ -1409,8 +1409,10 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     // Keep the extended-node axis stable across small changes to a domain.
     // Only the model sees the extra rows; physical neighbor construction and
     // the scatter back to LAMMPS still use the exact node count.
+    const bool bucket_nodes = independent_domain && nloc_model < nnode_model;
+    const bool stable_edges = bucket_nodes && source_csr;
     const std::size_t model_rows =
-        independent_domain && !source_csr && nloc_model < nnode_model
+        bucket_nodes
             ? node_bucket.update(node_count_int,
                                  std::numeric_limits<int>::max())
             : node_count;
@@ -1602,7 +1604,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
                           bounded_storage_bytes() / edge_storage_bytes;
       reserve_edges(bounded ? candidate_total
                             : static_cast<std::int64_t>(edge_capacity),
-                    bounded && source_csr);
+                    stable_edges, bounded && source_csr);
       for (;;) {
         // Packing initializes the scan before each fill attempt, including a
         // retry after growing edge storage. Every block owns at least one
@@ -1650,7 +1652,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
         }
         // Edges past the capacity were dropped and the source histogram is
         // incomplete; the build repeats with arrays of the measured size.
-        reserve_edges(edge_count);
+        reserve_edges(edge_count, stable_edges);
         if (source_csr) {
           Kokkos::deep_copy(typename DeviceType::execution_space(),
                             d_source_counts, std::int64_t{0});
@@ -1710,7 +1712,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
             }
           });
       edge_count = read_edge_count(node_count_int);
-      reserve_edges(edge_count);
+      reserve_edges(edge_count, stable_edges);
 
       // === Fill from team scratch ===
       auto source = d_source;
@@ -1826,7 +1828,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       }
       Kokkos::deep_copy(d_fill_total, edge_count);
     }
-    reserve_edges(edge_count);
+    reserve_edges(edge_count, stable_edges);
     storage_count = static_cast<std::int64_t>(edge_capacity);
     if (model_rows > node_count) {
       Kokkos::parallel_for(
@@ -1847,7 +1849,9 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       d_source_order = Kokkos::View<std::int64_t*, DeviceType>(
           "compact_canonical:source_order", edge_capacity);
     }
-    scan_source_counts(node_count_int, bounded);
+    // Source counts were cleared across the full model axis. Scanning its
+    // padded tail makes every extra row empty and end at the physical count.
+    scan_source_counts(static_cast<int>(model_rows), bounded);
     auto source_row_ptr = d_source_row_ptr;
     auto source_cursor = d_source_cursor;
     auto source = d_source;
@@ -2100,6 +2104,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
 
   // Grow the edge arrays to hold ``edge_count`` edges; storage never shrinks.
   void reserve_edges(const std::int64_t edge_count,
+                     const bool stable_edges,
                      const bool source_bounded = false) {
     const std::int64_t storage =
         std::max<std::int64_t>(edge_count, min_storage_edges);
@@ -2112,10 +2117,22 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     }
     const std::size_t required = static_cast<std::size_t>(storage);
     if (edge_capacity < required) {
-      // Reserve 1/32 of a bounded source graph for candidate fluctuations.
-      // Other layouts keep the narrower reserve for their guard rows.
+      // Avoid moving graph input buffers on every small fluctuation of an
+      // independent source-CSR domain. Other models keep their small reserve
+      // because a graph forward can evaluate every guard row as a real edge.
       const std::size_t slack = required / (source_bounded ? 32 : 256) + 64;
-      edge_capacity = std::min<std::size_t>(required + slack, max_storage);
+      edge_capacity = std::min(required + slack, max_storage);
+      if (stable_edges) {
+        // Limit additional rows on large domains to avoid proportional
+        // overhead near the memory limit. Include the source permutation.
+        const auto budget = bounded_storage_bytes() /
+                            (edge_storage_bytes + sizeof(std::int64_t));
+        const auto limit = std::min<std::uint64_t>(budget, max_storage);
+        if (required < limit) {
+          edge_capacity =
+              compact_canonical::domain_edge_capacity(required, limit);
+        }
+      }
       d_source = Kokkos::View<std::uint32_t*, DeviceType>(
           "compact_canonical:source", edge_capacity);
       d_edge_vec = Kokkos::View<float*, DeviceType>(
