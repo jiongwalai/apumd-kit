@@ -563,9 +563,9 @@ class DescrptBlockSeA(DescriptorBlock):
             )
         self.filter_layers = filter_layers
         self.stats = None
-        self._apumd_enable: bool = bool(apumd_cfg.enable)
-        self._apumd_quantize_descriptor: bool = bool(
-            getattr(apumd_cfg, "quantize_descriptor", False)
+        self._apumd_enable: bool = apumd_cfg.building_model
+        self._apumd_quantize_descriptor: bool = (
+            self._apumd_enable and apumd_cfg.quantize_descriptor
         )
         # set trainable
         self.trainable = trainable

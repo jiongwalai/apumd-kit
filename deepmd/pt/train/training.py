@@ -497,7 +497,7 @@ class Trainer:
         # Model
         # SeZMModel samples these eval/inference env vars exactly once inside
         # __init__; keep config-derived defaults scoped to construction.
-        with scoped_env_defaults(eval_env_defaults):
+        with scoped_env_defaults(eval_env_defaults), apumd_cfg.model_build():
             self.model = get_model_for_wrapper(
                 model_params,
                 resuming=resuming,

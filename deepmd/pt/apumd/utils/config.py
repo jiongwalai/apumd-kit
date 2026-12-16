@@ -25,6 +25,15 @@ import copy
 import logging
 import os
 import time
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    contextmanager,
+)
+from contextvars import (
+    ContextVar,
+)
 
 import numpy as np
 
@@ -142,6 +151,20 @@ class ApumdConfig:
         self.quantize_fitting_net = default["quantize_fitting_net"]
         self.init_value()
         self.init_from_jdata(jdata)
+
+    @contextmanager
+    def model_build(self) -> Iterator[None]:
+        """Expose training settings only while constructing the APUMD model."""
+        token = _model_config.set(self if self.enable else None)
+        try:
+            yield
+        finally:
+            _model_config.reset(token)
+
+    @property
+    def building_model(self) -> bool:
+        """Whether this build explicitly opted in to the runtime configuration."""
+        return _model_config.get() is self
 
     def init_from_jdata(self, jdata: dict = {}) -> None:
         r"""Initialize this class with `jdata` loaded from input script."""
@@ -648,5 +671,10 @@ class ApumdConfig:
         return jdata1, jdata2
 
 
-# global configuration for apumd
+# Mapping, packing and training share this configuration. Only an explicit
+# training build may use it to override model parameters. Inference and
+# conversion rebuild from the checkpoint, including its own APUMD flags.
+_model_config: ContextVar[ApumdConfig | None] = ContextVar(
+    "apumd_model_config", default=None
+)
 apumd_cfg = ApumdConfig(jdata_deepmd_input_tmp["apumd"])

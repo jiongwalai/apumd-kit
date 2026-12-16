@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """APUMD descriptor hooks for pt_expt models.
 
-Two gated injections, both no-ops unless an APUMD flow initialized the
-module-level ``apumd_cfg`` (same fresh-process discipline as the PT backend):
+The APUMD training entry point installs these hooks on its own model:
 
 - CNN mode: the smooth switch ``sw`` is replaced by the recovered-switch
   polynomial k(s) so training matches the TF APUMD CNN path and the FPGA

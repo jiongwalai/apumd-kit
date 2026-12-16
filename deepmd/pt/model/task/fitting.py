@@ -551,7 +551,7 @@ class GeneralFitting(Fitting):
         # APUMD: the fitting net is always tanh4 (matches TF one_layer_apumd and
         # the FPGA hardware). Standard training keeps the requested activation.
         _fit_activation = self.activation_function
-        if bool(apumd_cfg.enable):
+        if apumd_cfg.building_model:
             if _fit_activation not in (
                 APUMD_FITTING_ACTIVATION,
                 APUMD_DESCRIPTOR_ACTIVATION,

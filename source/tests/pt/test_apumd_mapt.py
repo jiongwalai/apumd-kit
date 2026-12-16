@@ -3,18 +3,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
 
 from deepmd.pt.apumd.entrypoints.mapt import (
     MapTable,
 )
 
-# source/tests/pt/__init__.py pins the default device to an invalid cuda ordinal
-# on purpose; the mapt builder creates tensors without an explicit device.
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 # 1.1.2.0 APUMD golden carried next to this file (self-contained fixture:
 # the upstream nvnmd copy of config_v1_cnn.npy is a different config).

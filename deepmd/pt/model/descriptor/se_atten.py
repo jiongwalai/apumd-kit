@@ -455,13 +455,14 @@ class DescrptBlockSeAtten(DescriptorBlock):
         # standalone mapt) rebuild from the saved model_params where the
         # module-level ``apumd_cfg`` is disabled, and the rebuilt shapes must
         # match the trained weights (gr2d_idx [m1*m2] vs [0], tebd_dim_input
-        # 16 vs 8).  The global-config fallback keeps legacy callers working.
-        self._apumd_enable: bool = bool(apumd_enable) or bool(apumd_cfg.enable)
-        self._apumd_quantize_descriptor: bool = bool(
-            getattr(apumd_cfg, "quantize_descriptor", False)
+        # 16 vs 8). Only training may also request the legacy build defaults.
+        training_apumd = apumd_cfg.building_model
+        self._apumd_enable: bool = bool(apumd_enable) or training_apumd
+        self._apumd_quantize_descriptor: bool = (
+            training_apumd and apumd_cfg.quantize_descriptor
         )
         self._apumd_force_two_side_strip = bool(apumd_two_side_strip) or (
-            apumd_cfg.enable
+            training_apumd
             and apumd_cfg.version == 1
             and self.tebd_input_mode in ["strip"]
         )
