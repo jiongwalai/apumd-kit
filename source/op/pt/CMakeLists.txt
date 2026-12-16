@@ -1,4 +1,10 @@
 file(GLOB OP_SRC print_summary.cc comm.cc tabulate_multi_device.cc)
+
+# Isolated CUDA kernel library ported from deepmd-kit 3.2.0
+# (deepmd/kernels/cuda/*).  Built as its own MODULE so the production
+# deepmd_op_pt target below stays untouched; see kernels_cuda/CMakeLists.txt.
+add_subdirectory(kernels_cuda)
+
 option(
   DEEPMD_CUDA_PORTABLE_PTX
   "Embed a lowest-supported PTX fallback in the PyTorch CUDA operator library"
@@ -403,6 +409,21 @@ if(APPLE)
 else()
   set_target_properties(deepmd_op_pt PROPERTIES INSTALL_RPATH "$ORIGIN")
 endif()
+# The tabulate implementations live in the libdeepmd.so shipped next to this
+# module (deepmd/lib), which must win over same-named libraries installed
+# elsewhere (e.g. the conda env's CPU-wheel libdeepmd.so, which lacks the
+# newer se_t_tebd/ndescrpt symbols).  Ubuntu's system linker defaults to
+# --enable-new-dtags, producing DT_RUNPATH that is consulted only AFTER the
+# loader's default search path, so a same-named library picked up via the
+# build environment shadows ours; force old-style DT_RPATH ($ORIGIN first,
+# consulted before everything) and drop any link-path additions.
+set_property(TARGET deepmd_op_pt PROPERTY INSTALL_RPATH_USE_LINK_PATH OFF)
+set_property(TARGET deepmd_op_pt PROPERTY BUILD_RPATH_USE_ORIGIN ON)
+# Link the build-tree binary directly with the install RPATH ($ORIGIN only):
+# otherwise the link-time RPATH (MPI / torch in the conda env) precedes
+# $ORIGIN and a same-named library from the environment shadows ours.
+set_property(TARGET deepmd_op_pt PROPERTY SKIP_BUILD_RPATH ON)
+target_link_options(deepmd_op_pt PRIVATE "-Wl,--disable-new-dtags")
 
 find_package(MPI)
 if(MPI_FOUND)

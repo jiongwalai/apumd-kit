@@ -50,7 +50,11 @@ def load_library(module_name: str) -> bool:
         # TORCH_LIBRARY(deepmd, m) in print_summary.cc registers "enable_mpi"
         # as the first op; if it's accessible, the library is already loaded.
         # Calling torch.ops.load_library again would abort() the process.
-        if hasattr(torch.ops, "deepmd") and hasattr(torch.ops.deepmd, "enable_mpi"):
+        if (
+            module_name == "deepmd_op_pt"
+            and hasattr(torch.ops, "deepmd")
+            and hasattr(torch.ops.deepmd, "enable_mpi")
+        ):
             return True
         try:
             torch.ops.load_library(module_file)
@@ -129,6 +133,41 @@ if GLOBAL_CONFIG.get("cibuildwheel", "0") == "1" and platform.system() in (
 
 ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
 
+
+def _apumd_op_registered() -> bool:
+    """Whether the loaded library really registered the APUMD kernels.
+
+    ``torch.ops`` creates a namespace on first attribute access, so
+    ``hasattr(torch.ops, "deepmd_apumd")`` is true even when the loaded
+    ``libdeepmd_apumd_pt`` predates the APUMD kernels.  Probe a real op instead,
+    otherwise every call fails with ``AttributeError`` rather than falling back
+    to the pure-torch implementation.
+    """
+    return hasattr(torch.ops.deepmd_apumd, "flt")
+
+
+try:
+    ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
+except (ValueError, RuntimeError):
+    ENABLE_CUSTOMIZED_OP = False
+
+ENABLE_KERNELS_CUDA_OP = False
+if ENABLE_CUSTOMIZED_OP:
+    ENABLE_KERNELS_CUDA_OP = load_library("deepmd_kernels_cuda")
+
+ENABLE_APUMD_CXX_OP = False
+try:
+    _apumd_lib = (SHARED_LIB_DIR / "libdeepmd_apumd_pt.so").resolve()
+    if _apumd_lib.is_file():
+        torch.ops.load_library(str(_apumd_lib))
+        ENABLE_APUMD_CXX_OP = _apumd_op_registered()
+except Exception:
+    pass
+if not ENABLE_APUMD_CXX_OP and ENABLE_CUSTOMIZED_OP:
+    ENABLE_APUMD_CXX_OP = _apumd_op_registered()
+
 __all__ = [
+    "ENABLE_APUMD_CXX_OP",
     "ENABLE_CUSTOMIZED_OP",
+    "ENABLE_KERNELS_CUDA_OP",
 ]
