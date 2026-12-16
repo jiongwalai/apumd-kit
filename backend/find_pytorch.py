@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import importlib
 import os
-import platform
 import site
 from functools import (
     lru_cache,
@@ -18,10 +17,6 @@ from pathlib import (
 from sysconfig import (
     get_path,
 )
-from typing import (
-    Optional,
-    Union,
-)
 
 from packaging.specifiers import (
     SpecifierSet,
@@ -30,9 +25,13 @@ from packaging.version import (
     Version,
 )
 
+from .utils import (
+    read_dependencies_from_dependency_group,
+)
+
 
 @lru_cache
-def find_pytorch() -> tuple[Optional[str], list[str]]:
+def find_pytorch() -> tuple[str | None, list[str]]:
     """Find PyTorch library.
 
     Tries to find PyTorch in the order of:
@@ -50,9 +49,9 @@ def find_pytorch() -> tuple[Optional[str], list[str]]:
     str, optional
         PyTorch library path if found.
     list of str
-        TensorFlow requirement if not found. Empty if found.
+        PyTorch requirement if not found. Empty if found.
     """
-    if os.environ.get("DP_ENABLE_PYTORCH", "0") == "0":
+    if os.environ.get("DP_ENABLE_PYTORCH", "1") == "0":
         return None, []
     requires = []
     pt_spec = None
@@ -108,22 +107,37 @@ def get_pt_requirement(pt_version: str = "") -> dict:
     """
     if pt_version is None:
         return {"torch": []}
-    if (
-        os.environ.get("CIBUILDWHEEL", "0") == "1"
-        and platform.system() == "Linux"
-        and platform.machine() == "x86_64"
-    ):
+    cibw_requirement = []
+    if os.environ.get("CIBUILDWHEEL", "0") == "1":
         cuda_version = os.environ.get("CUDA_VERSION", "12.2")
         if cuda_version == "" or cuda_version in SpecifierSet(">=12,<13"):
             # CUDA 12.2, cudnn 9
-            pt_version = "2.7.0"
-        elif cuda_version in SpecifierSet(">=11,<12"):
-            # CUDA 11.8, cudnn 8
-            pt_version = "2.3.1"
+            # or CPU builds
+            cibw_requirement = read_dependencies_from_dependency_group(
+                "pin_pytorch_cpu"
+            )
         else:
             raise RuntimeError("Unsupported CUDA version") from None
     if pt_version == "":
         pt_version = os.environ.get("PYTORCH_VERSION", "")
+    if os.environ.get("CIBUILDWHEEL", "0") == "1":
+        # PyTorch OP library is built against mpich
+        mpi_requirement = ["mpich"]
+    else:
+        mpi_requirement = []
+
+    # Vesin's torch bindings require PyTorch 2.3. Older PyTorch targets and
+    # macOS x86_64, whose last PyTorch wheels are 2.2, use native neighbors.
+    vesin_requirement = []
+    if pt_version == "" or Version(pt_version) >= Version("2.3"):
+        supported_platform = (
+            "platform_system != 'Darwin' or platform_machine != 'x86_64'"
+        )
+        vesin_requirement = [
+            f"vesin[torch]>=0.6; {supported_platform}",
+            # The extra does not constrain the independently versioned bindings.
+            f"vesin-torch>=0.6; {supported_platform}",
+        ]
 
     return {
         "torch": [
@@ -134,13 +148,29 @@ def get_pt_requirement(pt_version: str = "") -> dict:
             f"torch=={Version(pt_version).base_version}.*"
             if pt_version != ""
             # https://github.com/pytorch/pytorch/commit/7e0c26d4d80d6602aed95cb680dfc09c9ce533bc
-            else "torch>=2.1.0"
+            else "torch>=2.1.0",
+            "e3nn>=0.5.9",
+            *vesin_requirement,
+            # GPU O(N) cell-list neighbor list for large systems. Restricted to
+            # Python >= 3.11 (the package requires it while deepmd-kit still
+            # supports 3.10) and to Linux: it is a CUDA package, and its
+            # dependency warp-lang ships no macosx_x86_64 wheel, which otherwise
+            # makes the macOS x86_64 wheel build's dependency resolution
+            # unsatisfiable.
+            "nvalchemi-toolkit-ops>=0.3.1; python_version >= '3.11' and platform_system == 'Linux'",
+            # warp-lang 1.18.0 needs a CUDA 13.4 driver to see a GPU, and it
+            # replaced the config.quiet that nvalchemi-toolkit-ops sets, so it
+            # prints a banner on stdout and breaks tests that parse the stdout
+            # of a subprocess. Unpin once both are resolved.
+            "warp-lang<1.18; python_version >= '3.11' and platform_system == 'Linux'",
+            *mpi_requirement,
+            *cibw_requirement,
         ],
     }
 
 
 @lru_cache
-def get_pt_version(pt_path: Optional[Union[str, Path]]) -> str:
+def get_pt_version(pt_path: str | Path | None) -> str:
     """Get TF version from a TF Python library path.
 
     Parameters
