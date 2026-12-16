@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from collections.abc import (
+    Callable,
+)
 from copy import (
     deepcopy,
 )
 from typing import (
     Any,
-    Callable,
-    Optional,
 )
 
 import numpy as np
@@ -54,67 +55,54 @@ class ModelTestCase:
     """Class wrapper for forward method."""
     forward_wrapper_cpu_ref: Callable[[Any], Any]
     """Convert model to CPU method."""
-    aprec_dict: dict[str, Optional[float]]
+    aprec_dict: dict[str, float | None]
     """Dictionary of absolute precision in each test."""
-    rprec_dict: dict[str, Optional[float]]
+    rprec_dict: dict[str, float | None]
     """Dictionary of relative precision in each test."""
-    epsilon_dict: dict[str, Optional[float]]
+    epsilon_dict: dict[str, float | None]
     """Dictionary of epsilons in each test."""
 
-    def test_get_type_map(self) -> None:
-        """Test get_type_map."""
+    def test_metadata(self) -> None:
+        """Model metadata survives serialization and supported JIT conversion."""
         for module in self.modules_to_test:
             self.assertEqual(module.get_type_map(), self.expected_type_map)
-
-    def test_get_rcut(self) -> None:
-        """Test get_rcut."""
-        for module in self.modules_to_test:
             self.assertAlmostEqual(module.get_rcut(), self.expected_rcut)
-
-    def test_get_dim_fparam(self) -> None:
-        """Test get_dim_fparam."""
-        for module in self.modules_to_test:
             self.assertEqual(module.get_dim_fparam(), self.expected_dim_fparam)
-
-    def test_get_dim_aparam(self) -> None:
-        """Test get_dim_aparam."""
-        for module in self.modules_to_test:
             self.assertEqual(module.get_dim_aparam(), self.expected_dim_aparam)
-
-    def test_get_sel_type(self) -> None:
-        """Test get_sel_type."""
-        for module in self.modules_to_test:
             self.assertEqual(module.get_sel_type(), self.expected_sel_type)
-
-    def test_is_aparam_nall(self) -> None:
-        """Test is_aparam_nall."""
-        for module in self.modules_to_test:
             self.assertEqual(module.is_aparam_nall(), self.expected_aparam_nall)
-
-    def test_model_output_type(self) -> None:
-        """Test model_output_type."""
-        for module in self.modules_to_test:
             self.assertEqual(
                 module.model_output_type(), self.expected_model_output_type
             )
-
-    def test_get_nnei(self) -> None:
-        """Test get_nnei."""
-        expected_nnei = sum(self.expected_sel)
-        for module in self.modules_to_test:
-            self.assertEqual(module.get_nnei(), expected_nnei)
-
-    def test_get_ntypes(self) -> None:
-        """Test get_ntypes."""
-        for module in self.modules_to_test:
+            self.assertEqual(module.get_nnei(), sum(self.expected_sel))
             self.assertEqual(module.get_ntypes(), len(self.expected_type_map))
-
-    def test_has_message_passing(self) -> None:
-        """Test has_message_passing."""
-        for module in self.modules_to_test:
             self.assertEqual(
                 module.has_message_passing(), self.expected_has_message_passing
             )
+
+    def test_capabilities(self) -> None:
+        """Check Python capabilities on the unfrozen model.
+
+        These methods are not all exported by TorchScript.
+        """
+        expected = getattr(self, "test_spin", False)
+        self.assertEqual(self.module.has_spin(), expected)
+
+        assert isinstance(self.module.has_chg_spin_ebd(), bool)
+        assert isinstance(self.module.get_dim_chg_spin(), int)
+        dcs = self.module.get_default_chg_spin()
+        # Backend-agnostic: dpmodel returns a list, frozen pt returns a
+        # torch.Tensor -- pin the shape contract, not the container type.
+        assert dcs is None or len(dcs) == self.module.get_dim_chg_spin()
+
+        vn = self.module.get_var_name()
+        assert vn is None or isinstance(vn, str)
+        assert isinstance(self.module.get_intensive(), bool)
+        if vn is None:
+            with self.assertRaises(NotImplementedError):
+                self.module.get_task_dim()
+        else:
+            assert isinstance(self.module.get_task_dim(), int)
 
     def test_forward(self) -> None:
         """Test forward and forward_lower."""
@@ -914,7 +902,10 @@ class ModelTestCase:
                 fdf.reshape(-1, 3), rff.reshape(-1, 3), decimal=places
             )
 
-        if not test_spin:
+        # this option can be removed after other backends support spin virial
+        test_spin_virial = getattr(self, "test_spin_virial", False)
+
+        if not test_spin or test_spin_virial:
 
             def ff_cell(bb):
                 input_dict = {
@@ -924,6 +915,8 @@ class ModelTestCase:
                     "aparam": aparam,
                     "fparam": fparam,
                 }
+                if test_spin:
+                    input_dict["spin"] = spin
                 return module(**input_dict)["energy"]
 
             fdv = (
@@ -943,13 +936,12 @@ class ModelTestCase:
                 "aparam": aparam,
                 "fparam": fparam,
             }
+            if test_spin:
+                input_dict["spin"] = spin
             rfv = module(**input_dict)["virial"]
             np.testing.assert_almost_equal(
                 fdv.reshape(-1, 9), rfv.reshape(-1, 9), decimal=places
             )
-        else:
-            # not support virial by far
-            pass
 
     @unittest.skipIf(TEST_DEVICE == "cpu" and CI, "Skip test on CPU.")
     def test_device_consistence(self) -> None:

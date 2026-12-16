@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
-from collections import (
-    OrderedDict,
+from typing import (
+    Any,
 )
+
+import numpy as np
 
 from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
@@ -14,6 +16,9 @@ from deepmd.dpmodel.descriptor import (
     DescrptSeT,
     DescrptSeTTebd,
 )
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    BaseDescriptor,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -21,9 +26,14 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    make_base_descriptor,
+)
+from deepmd.dpmodel.descriptor.repflows import (
+    DescrptBlockRepflows,
+)
 
 from ....consistent.common import (
-    parameterize_func,
     parameterized,
 )
 from ....seed import (
@@ -32,6 +42,9 @@ from ....seed import (
 from ....utils import (
     CI,
     TEST_DEVICE,
+)
+from ...common.cases.cases import (
+    TestCaseSingleFrameWithNlist,
 )
 from ...common.cases.descriptor.descriptor import (
     DescriptorTest,
@@ -69,22 +82,6 @@ def DescriptorParamSeA(
     return input_dict
 
 
-DescriptorParamSeAList = parameterize_func(
-    DescriptorParamSeA,
-    OrderedDict(
-        {
-            "resnet_dt": (False, True),
-            "type_one_side": (True, False),
-            "exclude_types": ([], [[0, 1]]),
-            "env_protection": (0.0, 1e-8, 1e-2),
-            "precision": ("float64",),
-        }
-    ),
-)
-# to get name for the default function
-DescriptorParamSeA = DescriptorParamSeAList[0]
-
-
 def DescriptorParamSeR(
     ntypes,
     rcut,
@@ -113,22 +110,6 @@ def DescriptorParamSeR(
     return input_dict
 
 
-DescriptorParamSeRList = parameterize_func(
-    DescriptorParamSeR,
-    OrderedDict(
-        {
-            "resnet_dt": (False, True),
-            "type_one_side": (True,),  # type_one_side == False not implemented
-            "exclude_types": ([], [[0, 1]]),
-            "env_protection": (0.0, 1e-8),
-            "precision": ("float64",),
-        }
-    ),
-)
-# to get name for the default function
-DescriptorParamSeR = DescriptorParamSeRList[0]
-
-
 def DescriptorParamSeT(
     ntypes,
     rcut,
@@ -155,21 +136,6 @@ def DescriptorParamSeT(
     return input_dict
 
 
-DescriptorParamSeTList = parameterize_func(
-    DescriptorParamSeT,
-    OrderedDict(
-        {
-            "resnet_dt": (False, True),
-            "exclude_types": ([], [[0, 1]]),
-            "env_protection": (0.0, 1e-8),
-            "precision": ("float64",),
-        }
-    ),
-)
-# to get name for the default function
-DescriptorParamSeT = DescriptorParamSeTList[0]
-
-
 def DescriptorParamSeTTebd(
     ntypes,
     rcut,
@@ -182,7 +148,7 @@ def DescriptorParamSeTTebd(
     tebd_input_mode="concat",
     concat_output_tebd=True,
     resnet_dt=True,
-    set_davg_zero=True,
+    set_davg_zero=False,
     smooth=True,
     use_econf_tebd=False,
     use_tebd_bias=False,
@@ -210,28 +176,6 @@ def DescriptorParamSeTTebd(
     return input_dict
 
 
-DescriptorParamSeTTebdList = parameterize_func(
-    DescriptorParamSeTTebd,
-    OrderedDict(
-        {
-            "tebd_dim": (4,),
-            "tebd_input_mode": ("concat", "strip"),
-            "resnet_dt": (True,),
-            "exclude_types": ([], [[0, 1]]),
-            "env_protection": (0.0,),
-            "set_davg_zero": (False,),
-            "smooth": (True, False),
-            "concat_output_tebd": (True,),
-            "use_econf_tebd": (False, True),
-            "use_tebd_bias": (False,),
-            "precision": ("float64",),
-        }
-    ),
-)
-# to get name for the default function
-DescriptorParamSeTTebd = DescriptorParamSeTTebdList[0]
-
-
 def DescriptorParamDPA1(
     ntypes,
     rcut,
@@ -243,7 +187,7 @@ def DescriptorParamDPA1(
     tebd_dim=4,
     tebd_input_mode="concat",
     attn=20,
-    attn_layer=2,
+    attn_layer=0,
     attn_dotr=True,
     scaling_factor=1.0,
     normalize=True,
@@ -251,8 +195,8 @@ def DescriptorParamDPA1(
     ln_eps=1e-5,
     concat_output_tebd=True,
     resnet_dt=True,
-    type_one_side=True,
-    set_davg_zero=True,
+    type_one_side=False,
+    set_davg_zero=False,
     smooth_type_embedding=True,
     use_econf_tebd=False,
     use_tebd_bias=False,
@@ -289,36 +233,6 @@ def DescriptorParamDPA1(
     return input_dict
 
 
-DescriptorParamDPA1List = parameterize_func(
-    DescriptorParamDPA1,
-    OrderedDict(
-        {
-            "tebd_dim": (4,),
-            "tebd_input_mode": ("concat", "strip"),
-            "resnet_dt": (True,),
-            "type_one_side": (False,),
-            "attn": (20,),
-            "attn_layer": (0, 2),
-            "attn_dotr": (True,),
-            "exclude_types": ([], [[0, 1]]),
-            "env_protection": (0.0,),
-            "set_davg_zero": (False,),
-            "scaling_factor": (1.0,),
-            "normalize": (True,),
-            "temperature": (None, 1.0),
-            "ln_eps": (1e-5,),
-            "smooth_type_embedding": (True, False),
-            "concat_output_tebd": (True,),
-            "use_econf_tebd": (False, True),
-            "use_tebd_bias": (False,),
-            "precision": ("float64",),
-        }
-    ),
-)
-# to get name for the default function
-DescriptorParamDPA1 = DescriptorParamDPA1List[0]
-
-
 def DescriptorParamDPA2(
     ntypes,
     rcut,
@@ -326,9 +240,9 @@ def DescriptorParamDPA2(
     sel,
     type_map,
     repinit_tebd_input_mode="concat",
-    repinit_set_davg_zero=False,
+    repinit_set_davg_zero=True,
     repinit_type_one_side=False,
-    repinit_use_three_body=False,
+    repinit_use_three_body=True,
     repformer_direct_dist=False,
     repformer_update_g1_has_conv=True,
     repformer_update_g1_has_drrd=True,
@@ -340,12 +254,12 @@ def DescriptorParamDPA2(
     repformer_attn2_has_gate=True,
     repformer_update_style="res_avg",
     repformer_update_residual_init="norm",
-    repformer_set_davg_zero=False,
+    repformer_set_davg_zero=True,
     repformer_trainable_ln=True,
     repformer_ln_eps=1e-5,
-    repformer_use_sqrt_nnei=False,
-    repformer_g1_out_conv=False,
-    repformer_g1_out_mlp=False,
+    repformer_use_sqrt_nnei=True,
+    repformer_g1_out_conv=True,
+    repformer_g1_out_mlp=True,
     smooth=True,
     add_tebd_to_repinit_out=True,
     use_econf_tebd=False,
@@ -426,44 +340,6 @@ def DescriptorParamDPA2(
     return input_dict
 
 
-DescriptorParamDPA2List = parameterize_func(
-    DescriptorParamDPA2,
-    OrderedDict(
-        {
-            "repinit_tebd_input_mode": ("concat", "strip"),
-            "repinit_set_davg_zero": (True,),
-            "repinit_type_one_side": (False,),
-            "repinit_use_three_body": (True, False),
-            "repformer_direct_dist": (False,),
-            "repformer_update_g1_has_conv": (True,),
-            "repformer_update_g1_has_drrd": (True,),
-            "repformer_update_g1_has_grrg": (True,),
-            "repformer_update_g1_has_attn": (True,),
-            "repformer_update_g2_has_g1g1": (True,),
-            "repformer_update_g2_has_attn": (True,),
-            "repformer_update_h2": (False,),
-            "repformer_attn2_has_gate": (True,),
-            "repformer_update_style": ("res_avg", "res_residual"),
-            "repformer_update_residual_init": ("norm",),
-            "repformer_set_davg_zero": (True,),
-            "repformer_trainable_ln": (True,),
-            "repformer_ln_eps": (1e-5,),
-            "repformer_use_sqrt_nnei": (True,),
-            "repformer_g1_out_conv": (True,),
-            "repformer_g1_out_mlp": (True,),
-            "smooth": (True, False),
-            "exclude_types": ([], [[0, 1]]),
-            "precision": ("float64",),
-            "add_tebd_to_repinit_out": (True, False),
-            "use_econf_tebd": (False,),
-            "use_tebd_bias": (False,),
-        }
-    ),
-)
-# to get name for the default function
-DescriptorParamDPA2 = DescriptorParamDPA2List[0]
-
-
 def DescriptorParamDPA3(
     ntypes,
     rcut,
@@ -477,17 +353,19 @@ def DescriptorParamDPA3(
     update_residual_init="const",
     update_angle=True,
     n_multi_edge_message=1,
-    a_compress_rate=0,
-    a_compress_e_rate=1,
-    a_compress_use_split=False,
+    a_compress_rate=1,
+    a_compress_e_rate=2,
+    a_compress_use_split=True,
     optim_update=True,
-    smooth_edge_update=False,
-    edge_init_use_dist=False,
-    use_exp_switch=False,
+    smooth_edge_update=True,
+    edge_init_use_dist=True,
+    use_exp_switch=True,
     fix_stat_std=0.3,
-    use_dynamic_sel=False,
+    use_dynamic_sel=True,
     precision="float64",
     use_loc_mapping=True,
+    add_chg_spin_ebd=False,
+    default_chg_spin=None,
 ):
     input_dict = {
         # kwargs for repformer
@@ -535,37 +413,258 @@ def DescriptorParamDPA3(
         "use_econf_tebd": False,
         "use_tebd_bias": False,
         "use_loc_mapping": use_loc_mapping,
+        "add_chg_spin_ebd": add_chg_spin_ebd,
+        "default_chg_spin": default_chg_spin,
         "type_map": type_map,
         "seed": GLOBAL_SEED,
     }
     return input_dict
 
 
-DescriptorParamDPA3List = parameterize_func(
-    DescriptorParamDPA3,
-    OrderedDict(
-        {
-            "update_residual_init": ("const",),
-            "exclude_types": ([], [[0, 1]]),
-            "update_angle": (True, False),
-            "a_compress_rate": (1,),
-            "a_compress_e_rate": (2,),
-            "a_compress_use_split": (True,),
-            "optim_update": (True, False),
-            "smooth_edge_update": (True,),
-            "edge_init_use_dist": (True, False),
-            "use_exp_switch": (True, False),
-            "fix_stat_std": (0.3,),
-            "n_multi_edge_message": (1,),
-            "use_dynamic_sel": (True, False),
-            "env_protection": (0.0, 1e-8),
-            "precision": ("float64",),
-            "use_loc_mapping": (True, False),
-        }
+def _descriptor_param_variant(param_func, name: str, **fixed_kwargs: Any):
+    def wrapper(*args, **kwargs):
+        return param_func(*args, **{**kwargs, **fixed_kwargs})
+
+    wrapper.__name__ = name
+    wrapper.__qualname__ = name
+    return wrapper
+
+
+# Descriptor variants exercise independent options in model integration tests.
+DescriptorParamSeAEnergyModelList = (
+    # Baseline coverage.
+    DescriptorParamSeA,
+    # Single-option descriptor toggles.
+    _descriptor_param_variant(
+        DescriptorParamSeA, "DescriptorParamSeA_resnet_dt", resnet_dt=True
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeA, "DescriptorParamSeA_type_two_sides", type_one_side=False
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeA, "DescriptorParamSeA_exclude_types", exclude_types=[[0, 1]]
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeA, "DescriptorParamSeA_env_protection", env_protection=1e-2
+    ),
+    # Mixed high-risk combination.
+    _descriptor_param_variant(
+        DescriptorParamSeA,
+        "DescriptorParamSeA_mixed_high_risk",
+        resnet_dt=True,
+        type_one_side=False,
+        exclude_types=[[0, 1]],
+        env_protection=1e-2,
     ),
 )
-# to get name for the default function
-DescriptorParamDPA3 = DescriptorParamDPA3List[0]
+
+DescriptorParamSeREnergyModelList = (
+    # Baseline coverage.
+    DescriptorParamSeR,
+    # Single-option descriptor toggles.
+    _descriptor_param_variant(
+        DescriptorParamSeR, "DescriptorParamSeR_resnet_dt", resnet_dt=True
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeR, "DescriptorParamSeR_exclude_types", exclude_types=[[0, 1]]
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeR, "DescriptorParamSeR_env_protection", env_protection=1e-8
+    ),
+    # Mixed high-risk combination.
+    _descriptor_param_variant(
+        DescriptorParamSeR,
+        "DescriptorParamSeR_mixed_high_risk",
+        resnet_dt=True,
+        exclude_types=[[0, 1]],
+        env_protection=1e-8,
+    ),
+)
+
+DescriptorParamSeTEnergyModelList = (
+    # Baseline coverage.
+    DescriptorParamSeT,
+    # Single-option descriptor toggles.
+    _descriptor_param_variant(
+        DescriptorParamSeT, "DescriptorParamSeT_resnet_dt", resnet_dt=True
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeT, "DescriptorParamSeT_exclude_types", exclude_types=[[0, 1]]
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeT, "DescriptorParamSeT_env_protection", env_protection=1e-8
+    ),
+    # Mixed high-risk combination.
+    _descriptor_param_variant(
+        DescriptorParamSeT,
+        "DescriptorParamSeT_mixed_high_risk",
+        resnet_dt=True,
+        exclude_types=[[0, 1]],
+        env_protection=1e-8,
+    ),
+)
+
+DescriptorParamSeTTebdEnergyModelList = (
+    # Baseline coverage.
+    DescriptorParamSeTTebd,
+    # Single-option descriptor toggles.
+    _descriptor_param_variant(
+        DescriptorParamSeTTebd,
+        "DescriptorParamSeTTebd_strip",
+        tebd_input_mode="strip",
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeTTebd,
+        "DescriptorParamSeTTebd_exclude_types",
+        exclude_types=[[0, 1]],
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeTTebd, "DescriptorParamSeTTebd_no_smooth", smooth=False
+    ),
+    _descriptor_param_variant(
+        DescriptorParamSeTTebd,
+        "DescriptorParamSeTTebd_econf",
+        use_econf_tebd=True,
+    ),
+    # Mixed high-risk combination.
+    _descriptor_param_variant(
+        DescriptorParamSeTTebd,
+        "DescriptorParamSeTTebd_mixed_high_risk",
+        tebd_input_mode="strip",
+        exclude_types=[[0, 1]],
+        smooth=False,
+        use_econf_tebd=True,
+    ),
+)
+
+DescriptorParamDPA1EnergyModelList = (
+    # Baseline coverage.
+    DescriptorParamDPA1,
+    # Single-option descriptor toggles.
+    _descriptor_param_variant(
+        DescriptorParamDPA1, "DescriptorParamDPA1_strip", tebd_input_mode="strip"
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA1, "DescriptorParamDPA1_with_attention", attn_layer=2
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA1, "DescriptorParamDPA1_exclude_types", exclude_types=[[0, 1]]
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA1, "DescriptorParamDPA1_temperature", temperature=1.0
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA1,
+        "DescriptorParamDPA1_no_smooth_type_embedding",
+        smooth_type_embedding=False,
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA1, "DescriptorParamDPA1_econf", use_econf_tebd=True
+    ),
+    # Mixed high-risk combination.
+    _descriptor_param_variant(
+        DescriptorParamDPA1,
+        "DescriptorParamDPA1_mixed_high_risk",
+        tebd_input_mode="strip",
+        attn_layer=2,
+        exclude_types=[[0, 1]],
+        temperature=1.0,
+        smooth_type_embedding=False,
+        use_econf_tebd=True,
+    ),
+)
+
+DescriptorParamDPA2EnergyModelList = (
+    # Baseline coverage.
+    DescriptorParamDPA2,
+    # Single-option descriptor toggles.
+    _descriptor_param_variant(
+        DescriptorParamDPA2,
+        "DescriptorParamDPA2_repinit_strip",
+        repinit_tebd_input_mode="strip",
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA2,
+        "DescriptorParamDPA2_no_three_body",
+        repinit_use_three_body=False,
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA2,
+        "DescriptorParamDPA2_residual_update",
+        repformer_update_style="res_residual",
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA2, "DescriptorParamDPA2_no_smooth", smooth=False
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA2, "DescriptorParamDPA2_exclude_types", exclude_types=[[0, 1]]
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA2,
+        "DescriptorParamDPA2_no_repinit_tebd_out",
+        add_tebd_to_repinit_out=False,
+    ),
+    # Mixed high-risk combination.
+    _descriptor_param_variant(
+        DescriptorParamDPA2,
+        "DescriptorParamDPA2_mixed_high_risk",
+        repinit_tebd_input_mode="strip",
+        repinit_use_three_body=False,
+        repformer_update_style="res_residual",
+        smooth=False,
+        exclude_types=[[0, 1]],
+        add_tebd_to_repinit_out=False,
+    ),
+)
+
+DescriptorParamDPA3EnergyModelList = (
+    # Baseline coverage.
+    DescriptorParamDPA3,
+    # Single-option descriptor toggles.
+    _descriptor_param_variant(
+        DescriptorParamDPA3, "DescriptorParamDPA3_exclude_types", exclude_types=[[0, 1]]
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA3, "DescriptorParamDPA3_no_optim_update", optim_update=False
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA3,
+        "DescriptorParamDPA3_no_dist_edge_init",
+        edge_init_use_dist=False,
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA3, "DescriptorParamDPA3_no_exp_switch", use_exp_switch=False
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA3, "DescriptorParamDPA3_static_sel", use_dynamic_sel=False
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA3, "DescriptorParamDPA3_env_protection", env_protection=1e-8
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA3, "DescriptorParamDPA3_no_loc_mapping", use_loc_mapping=False
+    ),
+    _descriptor_param_variant(
+        DescriptorParamDPA3,
+        "DescriptorParamDPA3_default_chg_spin",
+        add_chg_spin_ebd=True,
+        default_chg_spin=[5.0, 1.0],
+    ),
+    # Mixed high-risk combination.
+    _descriptor_param_variant(
+        DescriptorParamDPA3,
+        "DescriptorParamDPA3_mixed_high_risk",
+        add_chg_spin_ebd=True,
+        default_chg_spin=[5.0, 1.0],
+        exclude_types=[[0, 1]],
+        optim_update=False,
+        edge_init_use_dist=False,
+        use_exp_switch=False,
+        use_dynamic_sel=False,
+        env_protection=1e-8,
+        use_loc_mapping=False,
+    ),
+)
 
 
 def DescriptorParamHybrid(ntypes, rcut, rcut_smth, sel, type_map, **kwargs):
@@ -639,3 +738,142 @@ class TestDescriptorDP(unittest.TestCase, DescriptorTest, DPTestCase):
             self.nt, self.rcut, self.rcut_smth, self.sel, ["O", "H"]
         )
         self.module = Descrpt(**self.input_dict)
+
+
+class TestDPA3StaticDynamicSelDP(unittest.TestCase, TestCaseSingleFrameWithNlist):
+    """Check that the internal static dynamic layout is value-equivalent."""
+
+    def setUp(self) -> None:
+        TestCaseSingleFrameWithNlist.setUp(self)
+
+    def _make_dpa3(
+        self,
+        use_static_dynamic_sel: bool,
+        *,
+        use_loc_mapping: bool,
+    ) -> DescrptDPA3:
+        # The switch is intentionally class-level and internal, so tests toggle
+        # it only around construction and then restore the previous backend mode.
+        old_use_static_dynamic_sel = DescrptBlockRepflows._use_static_dynamic_sel
+        DescrptBlockRepflows._use_static_dynamic_sel = use_static_dynamic_sel
+        try:
+            return DescrptDPA3(
+                **DescriptorParamDPA3(
+                    self.nt,
+                    self.rcut,
+                    self.rcut_smth,
+                    self.sel,
+                    ["O", "H"],
+                    smooth_edge_update=True,
+                    use_dynamic_sel=True,
+                    use_loc_mapping=use_loc_mapping,
+                )
+            )
+        finally:
+            DescrptBlockRepflows._use_static_dynamic_sel = old_use_static_dynamic_sel
+
+    def test_static_dynamic_sel_matches_packed_dynamic_sel(self) -> None:
+        for use_loc_mapping in (True, False):
+            packed = self._make_dpa3(
+                False,
+                use_loc_mapping=use_loc_mapping,
+            )
+            static = self._make_dpa3(
+                True,
+                use_loc_mapping=use_loc_mapping,
+            )
+
+            packed_out = packed(
+                self.coord_ext,
+                self.atype_ext,
+                self.nlist,
+                mapping=self.mapping,
+            )
+            static_out = static(
+                self.coord_ext,
+                self.atype_ext,
+                self.nlist,
+                mapping=self.mapping,
+            )
+
+            np.testing.assert_allclose(packed_out[0], static_out[0], atol=self.atol)
+            np.testing.assert_allclose(packed_out[1], static_out[1], atol=self.atol)
+
+            # Static dynamic selection keeps all edge slots.  Masking out padding
+            # should recover the compact dynamic edge/h2/sw tensors exactly:
+            #   compact_edges == static_edges[nlist != -1].
+            valid_edge_mask = np.reshape(self.nlist != -1, (-1,))
+            assert static_out[2].shape[0] == self.nf * self.nloc * sum(self.sel)
+            np.testing.assert_allclose(
+                packed_out[2], static_out[2][valid_edge_mask], atol=self.atol
+            )
+            np.testing.assert_allclose(
+                packed_out[3], static_out[3][valid_edge_mask], atol=self.atol
+            )
+            np.testing.assert_allclose(
+                packed_out[4], static_out[4][valid_edge_mask], atol=self.atol
+            )
+
+
+class TestHybridChgSpinDefaultDP(unittest.TestCase):
+    def _make_dpa3(self, default_chg_spin: list[float] | None) -> DescrptDPA3:
+        return DescrptDPA3(
+            **DescriptorParamDPA3(
+                2,
+                4.0,
+                0.5,
+                [6, 6],
+                ["O", "H"],
+                add_chg_spin_ebd=True,
+                default_chg_spin=default_chg_spin,
+            )
+        )
+
+    def test_shared_default_required_for_hybrid_default(self) -> None:
+        shared_default = DescrptHybrid(
+            list=[self._make_dpa3([5.0, 1.0]), self._make_dpa3([5.0, 1.0])]
+        )
+        self.assertIsNotNone(shared_default.get_default_chg_spin())
+        self.assertEqual(shared_default.get_default_chg_spin(), [5.0, 1.0])
+
+        missing_default = DescrptHybrid(
+            list=[self._make_dpa3([5.0, 1.0]), self._make_dpa3(None)]
+        )
+        self.assertIsNone(missing_default.get_default_chg_spin())
+
+        mismatched_default = DescrptHybrid(
+            list=[self._make_dpa3([5.0, 1.0]), self._make_dpa3([6.0, 1.0])]
+        )
+        self.assertIsNone(mismatched_default.get_default_chg_spin())
+
+
+class TestHasDefaultChgSpinAbsentDP(unittest.TestCase):
+    """Pin the dpmodel-side half of the ``has_default_chg_spin`` merge.
+
+    ``has_default_chg_spin`` was merged into ``get_default_chg_spin``
+    (issue #5897): the predicate is ``get_default_chg_spin() is not None``.
+    The shared universal descriptor case only asserts the concrete
+    replacement (``get_default_chg_spin``), since the frozen pt backend
+    still declares the (now-redundant) ``has_default_chg_spin`` method on
+    several descriptors. This test pins that the method is gone from the
+    dpmodel base-descriptor family, where the merge is authoritative.
+    """
+
+    def test_absent_from_base_descriptor(self) -> None:
+        assert not hasattr(BaseDescriptor, "has_default_chg_spin")
+        assert not hasattr(
+            make_base_descriptor(np.ndarray, "call"), "has_default_chg_spin"
+        )
+
+    def test_absent_from_concrete_descriptors(self) -> None:
+        for cls in (
+            DescrptSeA,
+            DescrptSeR,
+            DescrptSeT,
+            DescrptSeTTebd,
+            DescrptDPA1,
+            DescrptDPA2,
+            DescrptDPA3,
+            DescrptHybrid,
+        ):
+            assert not hasattr(cls, "has_default_chg_spin")

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
 
+import numpy as np
+
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
     DPZBLLinearEnergyAtomicModel,
@@ -39,18 +41,18 @@ from ...common.cases.atomic_model.atomic_model import (
 )
 from ...dpmodel.descriptor.test_descriptor import (
     DescriptorParamDPA1,
-    DescriptorParamDPA1List,
+    DescriptorParamDPA1EnergyModelList,
     DescriptorParamDPA2,
-    DescriptorParamDPA2List,
+    DescriptorParamDPA2EnergyModelList,
     DescriptorParamHybrid,
     DescriptorParamHybridMixed,
     DescriptorParamHybridMixedTTebd,
     DescriptorParamSeA,
-    DescriptorParamSeAList,
+    DescriptorParamSeAEnergyModelList,
     DescriptorParamSeR,
-    DescriptorParamSeRList,
+    DescriptorParamSeREnergyModelList,
     DescriptorParamSeT,
-    DescriptorParamSeTList,
+    DescriptorParamSeTEnergyModelList,
 )
 from ...dpmodel.model.test_model import (
     skip_model_tests,
@@ -72,31 +74,75 @@ from ..fitting.test_fitting import (
 )
 
 
+def make_sel_type_from_atom_exclude_types(type_map, atom_exclude_types):
+    """Get sel_type from complement of atom_exclude_types."""
+    full_type_list = np.arange(len(type_map), dtype=int)
+    sel_type = np.setdiff1d(full_type_list, atom_exclude_types, assume_unique=True)
+    return sel_type.tolist()
+
+
+ENERGY_DESCRIPTOR_PARAMS = (
+    *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAEnergyModelList],
+    *[(param_func, DescrptSeR) for param_func in DescriptorParamSeREnergyModelList],
+    *[(param_func, DescrptSeT) for param_func in DescriptorParamSeTEnergyModelList],
+    *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1EnergyModelList],
+    *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2EnergyModelList],
+    (DescriptorParamHybrid, DescrptHybrid),
+    (DescriptorParamHybridMixed, DescrptHybrid),
+    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
+)
+
+DEFAULT_DESCRIPTOR_PARAMS = (
+    (DescriptorParamSeA, DescrptSeA),
+    (DescriptorParamSeR, DescrptSeR),
+    (DescriptorParamSeT, DescrptSeT),
+    (DescriptorParamDPA1, DescrptDPA1),
+    (DescriptorParamDPA2, DescrptDPA2),
+)
+
+DEFAULT_DESCRIPTOR_PARAMS_WITH_HYBRID = (
+    *DEFAULT_DESCRIPTOR_PARAMS,
+    (DescriptorParamHybrid, DescrptHybrid),
+    (DescriptorParamHybridMixed, DescrptHybrid),
+    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
+)
+
+DEFAULT_VEC_DESCRIPTOR_PARAMS = (
+    (DescriptorParamSeA, DescrptSeA),
+    (DescriptorParamDPA1, DescrptDPA1),
+    (DescriptorParamDPA2, DescrptDPA2),
+)
+
+DEFAULT_VEC_DESCRIPTOR_PARAMS_WITH_HYBRID = (
+    *DEFAULT_VEC_DESCRIPTOR_PARAMS,
+    (DescriptorParamHybrid, DescrptHybrid),
+    (DescriptorParamHybridMixed, DescrptHybrid),
+)
+
+DEFAULT_DPA12_DESCRIPTOR_PARAMS = (
+    (DescriptorParamDPA1, DescrptDPA1),
+    (DescriptorParamDPA2, DescrptDPA2),
+)
+
+DEFAULT_DPA12_DESCRIPTOR_PARAMS_WITH_HYBRID = (
+    *DEFAULT_DPA12_DESCRIPTOR_PARAMS,
+    (DescriptorParamHybridMixed, DescrptHybrid),
+    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
+)
+
+
 @parameterized(
     des_parameterized=(
-        (
-            *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAList],
-            *[(param_func, DescrptSeR) for param_func in DescriptorParamSeRList],
-            *[(param_func, DescrptSeT) for param_func in DescriptorParamSeTList],
-            *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1List],
-            *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2List],
-            (DescriptorParamHybrid, DescrptHybrid),
-            (DescriptorParamHybridMixed, DescrptHybrid),
-            (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-        ),  # descrpt_class_param & class
+        ENERGY_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         ((FittingParamEnergy, EnergyFittingNet),),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
     fit_parameterized=(
-        (
-            (DescriptorParamSeA, DescrptSeA),
-            (DescriptorParamSeR, DescrptSeR),
-            (DescriptorParamSeT, DescrptSeT),
-            (DescriptorParamDPA1, DescrptDPA1),
-            (DescriptorParamDPA2, DescrptDPA2),
-        ),  # descrpt_class_param & class
+        DEFAULT_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         (
             *[(param_func, EnergyFittingNet) for param_func in FittingParamEnergyList],
         ),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
 )
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
@@ -128,9 +174,7 @@ class TestEnergyAtomicModelDP(unittest.TestCase, EnerAtomicModelTest, DPTestCase
             **cls.input_dict_ft,
         )
         cls.module = DPAtomicModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
+            ds, ft, type_map=cls.expected_type_map, atom_exclude_types=cls.param[2]
         )
         cls.output_def = cls.module.atomic_output_def().get_data()
         cls.expected_has_message_passing = ds.has_message_passing()
@@ -138,32 +182,27 @@ class TestEnergyAtomicModelDP(unittest.TestCase, EnerAtomicModelTest, DPTestCase
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
+    def test_sel_type_from_atom_exclude_types(self):
+        self.assertEqual(
+            make_sel_type_from_atom_exclude_types(
+                self.expected_type_map, self.param[2]
+            ),
+            self.expected_sel_type,
+        )
+
 
 @parameterized(
     des_parameterized=(
-        (
-            *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAList],
-            *[(param_func, DescrptSeR) for param_func in DescriptorParamSeRList],
-            *[(param_func, DescrptSeT) for param_func in DescriptorParamSeTList],
-            *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1List],
-            *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2List],
-            (DescriptorParamHybrid, DescrptHybrid),
-            (DescriptorParamHybridMixed, DescrptHybrid),
-            (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-        ),  # descrpt_class_param & class
+        DEFAULT_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
         ((FittingParamDos, DOSFittingNet),),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
     fit_parameterized=(
-        (
-            (DescriptorParamSeA, DescrptSeA),
-            (DescriptorParamSeR, DescrptSeR),
-            (DescriptorParamSeT, DescrptSeT),
-            (DescriptorParamDPA1, DescrptDPA1),
-            (DescriptorParamDPA2, DescrptDPA2),
-        ),  # descrpt_class_param & class
+        DEFAULT_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         (
             *[(param_func, DOSFittingNet) for param_func in FittingParamDosList],
         ),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
 )
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
@@ -195,9 +234,7 @@ class TestDosAtomicModelDP(unittest.TestCase, DosAtomicModelTest, DPTestCase):
             **cls.input_dict_ft,
         )
         cls.module = DPAtomicModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
+            ds, ft, type_map=cls.expected_type_map, atom_exclude_types=cls.param[2]
         )
         cls.output_def = cls.module.atomic_output_def().get_data()
         cls.expected_has_message_passing = ds.has_message_passing()
@@ -205,27 +242,27 @@ class TestDosAtomicModelDP(unittest.TestCase, DosAtomicModelTest, DPTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
+    def test_sel_type_from_atom_exclude_types(self):
+        self.assertEqual(
+            make_sel_type_from_atom_exclude_types(
+                self.expected_type_map, self.param[2]
+            ),
+            self.expected_sel_type,
+        )
+
 
 @parameterized(
     des_parameterized=(
-        (
-            *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAList],
-            *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1List],
-            *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2List],
-            (DescriptorParamHybrid, DescrptHybrid),
-            (DescriptorParamHybridMixed, DescrptHybrid),
-        ),  # descrpt_class_param & class
+        DEFAULT_VEC_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
         ((FittingParamDipole, DipoleFitting),),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
     fit_parameterized=(
-        (
-            (DescriptorParamSeA, DescrptSeA),
-            (DescriptorParamDPA1, DescrptDPA1),
-            (DescriptorParamDPA2, DescrptDPA2),
-        ),  # descrpt_class_param & class
+        DEFAULT_VEC_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         (
             *[(param_func, DipoleFitting) for param_func in FittingParamDipoleList],
         ),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
 )
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
@@ -258,9 +295,7 @@ class TestDipoleAtomicModelDP(unittest.TestCase, DipoleAtomicModelTest, DPTestCa
             **cls.input_dict_ft,
         )
         cls.module = DPAtomicModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
+            ds, ft, type_map=cls.expected_type_map, atom_exclude_types=cls.param[2]
         )
         cls.output_def = cls.module.atomic_output_def().get_data()
         cls.expected_has_message_passing = ds.has_message_passing()
@@ -268,27 +303,27 @@ class TestDipoleAtomicModelDP(unittest.TestCase, DipoleAtomicModelTest, DPTestCa
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
+    def test_sel_type_from_atom_exclude_types(self):
+        self.assertEqual(
+            make_sel_type_from_atom_exclude_types(
+                self.expected_type_map, self.param[2]
+            ),
+            self.expected_sel_type,
+        )
+
 
 @parameterized(
     des_parameterized=(
-        (
-            *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAList],
-            *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1List],
-            *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2List],
-            (DescriptorParamHybrid, DescrptHybrid),
-            (DescriptorParamHybridMixed, DescrptHybrid),
-        ),  # descrpt_class_param & class
+        DEFAULT_VEC_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
         ((FittingParamPolar, PolarFitting),),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
     fit_parameterized=(
-        (
-            (DescriptorParamSeA, DescrptSeA),
-            (DescriptorParamDPA1, DescrptDPA1),
-            (DescriptorParamDPA2, DescrptDPA2),
-        ),  # descrpt_class_param & class
+        DEFAULT_VEC_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         (
             *[(param_func, PolarFitting) for param_func in FittingParamPolarList],
         ),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
 )
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
@@ -321,9 +356,7 @@ class TestPolarAtomicModelDP(unittest.TestCase, PolarAtomicModelTest, DPTestCase
             **cls.input_dict_ft,
         )
         cls.module = DPAtomicModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
+            ds, ft, type_map=cls.expected_type_map, atom_exclude_types=cls.param[2]
         )
         cls.output_def = cls.module.atomic_output_def().get_data()
         cls.expected_has_message_passing = ds.has_message_passing()
@@ -331,22 +364,22 @@ class TestPolarAtomicModelDP(unittest.TestCase, PolarAtomicModelTest, DPTestCase
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
+    def test_sel_type_from_atom_exclude_types(self):
+        self.assertEqual(
+            make_sel_type_from_atom_exclude_types(
+                self.expected_type_map, self.param[2]
+            ),
+            self.expected_sel_type,
+        )
+
 
 @parameterized(
     des_parameterized=(
-        (
-            *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1List],
-            *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2List],
-            (DescriptorParamHybridMixed, DescrptHybrid),
-            (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-        ),  # descrpt_class_param & class
+        DEFAULT_DPA12_DESCRIPTOR_PARAMS_WITH_HYBRID,  # descrpt_class_param & class
         ((FittingParamEnergy, EnergyFittingNet),),  # fitting_class_param & class
     ),
     fit_parameterized=(
-        (
-            (DescriptorParamDPA1, DescrptDPA1),
-            (DescriptorParamDPA2, DescrptDPA2),
-        ),  # descrpt_class_param & class
+        DEFAULT_DPA12_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         (
             *[(param_func, EnergyFittingNet) for param_func in FittingParamEnergyList],
         ),  # fitting_class_param & class
@@ -408,26 +441,22 @@ class TestZBLAtomicModelDP(unittest.TestCase, ZBLAtomicModelTest, DPTestCase):
 @parameterized(
     des_parameterized=(
         (
-            *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAList],
-            *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1List],
-            *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2List],
+            *DEFAULT_VEC_DESCRIPTOR_PARAMS,
             (DescriptorParamHybridMixed, DescrptHybrid),
             (DescriptorParamHybridMixedTTebd, DescrptHybrid),
         ),  # descrpt_class_param & class
         ((FittingParamProperty, PropertyFittingNet),),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
     fit_parameterized=(
-        (
-            (DescriptorParamSeA, DescrptSeA),
-            (DescriptorParamDPA1, DescrptDPA1),
-            (DescriptorParamDPA2, DescrptDPA2),
-        ),  # descrpt_class_param & class
+        DEFAULT_VEC_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         (
             *[
                 (param_func, PropertyFittingNet)
                 for param_func in FittingParamPropertyList
             ],
         ),  # fitting_class_param & class
+        ([], [0]),  # atom_exclude_types
     ),
 )
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
@@ -460,12 +489,18 @@ class TestPropertyAtomicModelDP(unittest.TestCase, PropertyAtomicModelTest, DPTe
             **cls.input_dict_ft,
         )
         cls.module = DPAtomicModel(
-            ds,
-            ft,
-            type_map=cls.expected_type_map,
+            ds, ft, type_map=cls.expected_type_map, atom_exclude_types=cls.param[2]
         )
         cls.output_def = cls.module.atomic_output_def().get_data()
         cls.expected_has_message_passing = ds.has_message_passing()
         cls.expected_sel_type = ft.get_sel_type()
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
+
+    def test_sel_type_from_atom_exclude_types(self):
+        self.assertEqual(
+            make_sel_type_from_atom_exclude_types(
+                self.expected_type_map, self.param[2]
+            ),
+            self.expected_sel_type,
+        )
