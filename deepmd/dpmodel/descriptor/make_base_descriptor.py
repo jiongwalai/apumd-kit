@@ -3,15 +3,21 @@ from abc import (
     ABC,
     abstractmethod,
 )
-from typing import (
+from collections.abc import (
     Callable,
+    Iterator,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
     NoReturn,
-    Optional,
-    Union,
 )
 
 from deepmd.common import (
     j_get_type,
+)
+from deepmd.dpmodel.array_api import (
+    Array,
 )
 from deepmd.utils.data_system import (
     DeepmdDataSystem,
@@ -24,11 +30,16 @@ from deepmd.utils.plugin import (
     make_plugin_registry,
 )
 
+if TYPE_CHECKING:
+    from deepmd.dpmodel.utils.expert_route import (
+        ExpertScenario,
+    )
+
 
 def make_base_descriptor(
-    t_tensor,
+    t_tensor: type,
     fwd_method_name: str = "forward",
-):
+) -> type:
     """Make the base class for the descriptor.
 
     Parameters
@@ -44,10 +55,19 @@ def make_base_descriptor(
     class BD(ABC, PluginVariant, make_plugin_registry("descriptor")):
         """Base descriptor provides the interfaces of descriptor."""
 
-        def __new__(cls, *args, **kwargs):
+        # Stat-behavior flags with concrete defaults so stat machinery (e.g.
+        # ``merge_env_stat``, which accepts either a ``Descriptor`` or a
+        # ``DescriptorBlock``) can read them on any descriptor without
+        # getattr probes; descriptors that configure them assign instance
+        # attributes in __init__ (issue #5897). Mirrors the same defaults on
+        # ``DescriptorBlock``.
+        set_davg_zero: bool = False
+        set_stddev_constant: bool = False
+
+        def __new__(cls, *args: Any, **kwargs: Any) -> Any:
             if cls is BD:
                 cls = cls.get_class_by_type(j_get_type(kwargs, cls.__name__))
-            return super().__new__(cls)
+            return object.__new__(cls)
 
         @abstractmethod
         def get_rcut(self) -> float:
@@ -92,6 +112,37 @@ def make_base_descriptor(
             """Returns the embedding dimension of g2."""
             pass
 
+        def adam_route_patterns(self) -> list[str]:
+            """Return descriptor-relative parameter name patterns for HybridMuon's AdamW path."""
+            return []
+
+        def get_dim_chg_spin(self) -> int:
+            """Returns the dimension of charge_spin input (0 if not supported)."""
+            return 0
+
+        def get_default_chg_spin(self) -> Any:
+            """Returns the default charge_spin value, or None."""
+            return None
+
+        def has_chg_spin_ebd(self) -> bool:
+            """Returns whether the descriptor carries a charge/spin condition.
+
+            This asks whether the condition is part of the model at all, which
+            :meth:`get_dim_chg_spin` does not: that reports the width of the
+            conditioning input a compiled forward reads, and a compressed
+            descriptor folds the condition into frozen tables and so reads
+            none. The two agree everywhere else.
+            """
+            return False
+
+        def get_geo_compress(self) -> bool:
+            """Return whether geometric tabulated compression is active.
+
+            Concrete default ``False``; descriptor families with a
+            geometric compression path override from their own state.
+            """
+            return False
+
         @abstractmethod
         def mixed_types(self) -> bool:
             """Returns if the descriptor requires a neighbor list that distinguish different
@@ -103,6 +154,254 @@ def make_base_descriptor(
         def has_message_passing(self) -> bool:
             """Returns whether the descriptor has message passing."""
 
+        def has_message_passing_across_ranks(self) -> bool:
+            """Returns whether the descriptor's message passing extends across rank
+            boundaries — i.e. whether it requires cross-rank exchange of intermediate
+            atomic features (per-layer node embeddings) during the forward pass.
+
+            Distinct from generic ghost-coord/force exchange that every LAMMPS
+            pair_style does. This question gates whether the pt_expt backend
+            compiles a second "with-comm" AOTI artifact for multi-rank deployment.
+
+            Concrete default ``False`` (non-GNN behavior) so pt and pd backend
+            descriptors that subclass ``BaseDescriptor`` directly do not have
+            to implement this method until they grow a multi-rank GNN path of
+            their own. GNN descriptors that need MPI ghost-feature exchange
+            (DPA2, DPA3 with ``use_loc_mapping=False``, hybrids wrapping such
+            children) override to return ``True``.
+            """
+            return False
+
+        def supports_edge_parallel(self) -> bool:
+            """Whether this descriptor can run under MPI domain decomposition.
+
+            Distinct from :meth:`has_message_passing_across_ranks` (whether
+            multi-rank inference NEEDS a per-block ghost exchange): this asks
+            whether any part of the computation folds state that a single
+            rank cannot observe. Default ``True``: an ordinary descriptor
+            reads only rank-local neighbourhoods.
+            """
+            return True
+
+        def supports_native_spin(self) -> bool:
+            """Returns whether the descriptor natively conditions on per-atom spin.
+
+            Declaring ``True`` obliges the descriptor's ``call_graph`` to
+            accept a per-node ``spin`` keyword; the atomic model only
+            forwards the keyword to descriptors that declare the capability,
+            since an unconditional ``spin=`` kwarg would be a ``TypeError``
+            on a ``call_graph`` signature that does not declare it.
+
+            Concrete default ``False`` so descriptors across all backends
+            (pt/pd/tf subclass this same base) need no change until they grow
+            a native spin mechanism of their own; such descriptors override
+            this method to return ``True``.
+            """
+            return False
+
+        def supports_charge_spin(self) -> bool:
+            """Returns whether the descriptor conditions on a frame-level ``charge_spin`` input.
+
+            Declaring ``True`` obliges the descriptor's ``call_graph`` to
+            accept a frame-level ``charge_spin`` keyword; the atomic model
+            only forwards the keyword to descriptors that declare the
+            capability. Concrete default ``False`` (see
+            ``supports_native_spin``); descriptors that condition on this
+            input override this method to return ``True``.
+            """
+            return False
+
+        def has_experts(self) -> bool:
+            """Returns whether the descriptor has a mixture of experts (MoE).
+
+            MoE makes the weights of a linear map depend on the
+            task of the model, on the element of the atom and on the
+            conditions of the frame (see
+            :mod:`deepmd.dpmodel.utils.expert_linear`). Declaring ``True``
+            obliges ``call_graph`` to accept a ``condition`` keyword carrying
+            the :class:`~deepmd.dpmodel.utils.expert_route.ExpertCondition`
+            of the nodes, which the atomic model builds, and obliges the
+            descriptor to implement :meth:`merge_experts` and
+            :meth:`expert_options`. The reference of an isolated atom then
+            follows its frame, so the descriptor also declares
+            ``supports_graph_vacuum``. Concrete default ``False``.
+            """
+            return False
+
+        def has_expert_router(self) -> bool:
+            """Returns whether a router mixes experts by the conditions of the frames.
+
+            Such a descriptor is merged for a scenario before it is exported
+            (:meth:`merge_experts`). Concrete default ``False``.
+            """
+            return False
+
+        def merge_experts(self, scenario: "ExpertScenario") -> "BD":
+            """Returns the descriptor this descriptor is in one scenario.
+
+            The merge adds the increments of the task and the experts at the
+            coefficients of the scenario to the shared weights, and keeps the
+            increments of the elements the scenario names. The merged
+            descriptor has no router and no task of its own; without kept
+            elements it has no MoE at all. A descriptor with a
+            charge/spin condition takes that of the scenario as its default
+            (:meth:`get_default_chg_spin`). A descriptor without MoE is
+            its own merge, the concrete default.
+            """
+            return self
+
+        def expert_options(self) -> dict[str, Any]:
+            """Returns the input options that configure the MoE.
+
+            The keys are options of the input of the descriptor and the
+            values their present state, so that the input of a merged model
+            follows from its descriptor. Concrete default ``{}``.
+            """
+            return {}
+
+        def branch_local_parameters(self) -> list[Any]:
+            """Returns the parameters that a shared replica keeps per branch.
+
+            Branches of a multi-task model that share this descriptor hold
+            their own copies of these parameters (see :meth:`share_params`),
+            so what a branch computes is specific to the branch. They are
+            trained only when several branches share the remaining
+            parameters. Concrete default ``[]``.
+            """
+            return []
+
+        def element_banks(self) -> tuple[list[Any], list[int]]:
+            """Returns the parameters with one row per element slot, and the slot of every type.
+
+            Row ``z - 1`` of a bank belongs to the element slot ``z``, which
+            the atom types listed with that slot select; slot 0 has no row.
+            The descriptor reads the row of a slot only for the atoms of its
+            types, so the gradient of the rows of the types absent from a
+            batch is zero, which data-parallel training uses to reduce the
+            rows of the present types alone. Concrete default ``([], [])``.
+            """
+            return [], []
+
+        def iter_leaf_descriptors(self) -> Iterator["BD"]:
+            """Yield the constituent descriptors, or this descriptor if it is a leaf."""
+            yield self
+
+        def uses_graph_lower(self) -> bool:
+            """Returns whether the descriptor supports the graph-native (NeighborGraph) lower.
+
+            Declaring ``True`` obliges the descriptor to implement
+            ``call_graph``; the model layer routes ``forward_lower`` through
+            the NeighborGraph path only for descriptors that declare the
+            capability, and falls back to the legacy dense (nlist) lower
+            otherwise.
+
+            Concrete default ``False`` so descriptors across all backends
+            (which subclass this same base) stay on the dense lower until
+            they implement a graph-native forward; such descriptors override
+            this method (typically conditioning on their configuration and
+            on :meth:`disable_graph_lower`).
+            """
+            return False
+
+        def disable_graph_lower(self) -> None:
+            """Force the legacy dense (nlist) lower for this descriptor.
+
+            An explicit opt-out knob used by contexts where the graph-native
+            lower is unsupported or undesirable. After calling this,
+            :meth:`uses_graph_lower` must return ``False`` regardless of the
+            descriptor configuration.
+
+            Concrete default: a no-op, since a descriptor without a graph
+            lower is already dense-only. Descriptors overriding
+            :meth:`uses_graph_lower` must also override this to set their
+            escape hatch.
+            """
+            return None
+
+        def uses_compact_edge_pairs(self) -> bool:
+            """Returns whether the descriptor's graph lower traces compact edge pairs.
+
+            The compact ``center_edge_pairs`` realization uses
+            unbacked-SymInt ``nonzero``/``repeat`` sizes when traced for
+            export; ``check_graph_trace_torch_version`` keys its
+            torch >= 2.6 requirement on this capability. Concrete default
+            ``False``; only meaningful for descriptors whose
+            :meth:`uses_graph_lower` can return ``True``.
+            """
+            return False
+
+        def dense_lower_supports_comm(self) -> bool:
+            """Whether the DENSE (nlist) lower implements comm_dict exchange.
+
+            Default ``True`` — dense comm is the production multi-rank path
+            for dpa2/dpa3 (previously this was probed by method absence in
+            the freeze machinery); a descriptor whose dense adapter raises
+            on ``comm_dict`` (DPA4) overrides to ``False``.
+            """
+            return True
+
+        def graph_edge_dtype(self) -> str:
+            """Edge-geometry dtype the graph deployment artifact accepts.
+
+            ``"float64"`` is the model-agnostic ABI; geometrically
+            compressed float32 descriptors override to ``"float32"``.
+            """
+            return "float64"
+
+        def supports_graph_export(self) -> bool:
+            """Whether an exportable graph-lower implementation exists.
+
+            A compressed descriptor without its fused opaque operator cannot
+            be traced through the reference tabulation kernel.
+            """
+            return True
+
+        def supports_canonical_graph(self) -> bool:
+            """Whether the graph lower evaluates the compact canonical graph.
+
+            A compact canonical lower that runs the graph forward of a model
+            views its graph, whose bond vectors are single precision, as a
+            destination-major ``NeighborGraph`` and passes the border plan of
+            a decomposed node set as ``comm_dict``, through which a descriptor
+            that reads features of ghost nodes refreshes them. Concrete
+            default ``False``.
+            """
+            return False
+
+        def graph_type_embedding_table(self) -> Any | None:
+            """Full type-embedding table consumed by the graph-route forward.
+
+            Returns
+            -------
+            Any | None
+                The ``(ntypes + 1, tebd_dim)`` type-embedding table for
+                descriptors whose graph lower consumes an external table, or
+                ``None`` (the concrete default) for descriptors that embed
+                types internally or have no graph lower.
+            """
+            return None
+
+        def requires_full_neighbor_list(self) -> bool:
+            """Whether every neighbor inside the cutoff must be retained.
+
+            This requirement is independent of graph-lower availability and
+            spin conditioning. A selection count in such a descriptor sets
+            normalization, rather than a maximum number of neighbors.
+            """
+            return False
+
+        def supports_graph_vacuum(self) -> bool:
+            """Whether isolated-atom references can use the graph interface.
+
+            Opting in requires ``call_graph`` to produce the same isolated
+            reference as the dense compatibility path, when one exists;
+            graph-only descriptors may also opt in. This is distinct from
+            ``uses_graph_lower``: some legacy descriptors retain different
+            padding semantics on their dense and graph paths, so switching
+            their reference would change the model's energy zero.
+            """
+            return False
+
         @abstractmethod
         def need_sorted_nlist_for_lower(self) -> bool:
             """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
@@ -113,7 +412,9 @@ def make_base_descriptor(
             pass
 
         @abstractmethod
-        def share_params(self, base_class, shared_level, resume=False):
+        def share_params(
+            self, base_class: Any, shared_level: Any, resume: bool = False
+        ) -> None:
             """
             Share the parameters of self to the base_class with shared_level during multitask training.
             If not start from checkpoint (resume is False),
@@ -123,7 +424,7 @@ def make_base_descriptor(
 
         @abstractmethod
         def change_type_map(
-            self, type_map: list[str], model_with_new_type_stat=None
+            self, type_map: list[str], model_with_new_type_stat: Any | None = None
         ) -> None:
             """Change the type related params to new ones, according to `type_map` and the original one in the model.
             If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
@@ -131,19 +432,19 @@ def make_base_descriptor(
             pass
 
         @abstractmethod
-        def set_stat_mean_and_stddev(self, mean, stddev) -> None:
+        def set_stat_mean_and_stddev(self, mean: Any, stddev: Any) -> None:
             """Update mean and stddev for descriptor."""
             pass
 
         @abstractmethod
-        def get_stat_mean_and_stddev(self):
+        def get_stat_mean_and_stddev(self) -> Any:
             """Get mean and stddev for descriptor."""
             pass
 
         def compute_input_stats(
             self,
-            merged: Union[Callable[[], list[dict]], list[dict]],
-            path: Optional[DPPath] = None,
+            merged: Callable[[], list[dict]] | list[dict],
+            path: DPPath | None = None,
         ) -> NoReturn:
             """Update mean and stddev for descriptor elements."""
             raise NotImplementedError
@@ -156,7 +457,7 @@ def make_base_descriptor(
             table_stride_2: float = 0.1,
             check_frequency: int = -1,
         ) -> None:
-            """Receive the statisitcs (distance, max_nbor_size and env_mat_range) of the training data.
+            """Receive the statistics (distance, max_nbor_size and env_mat_range) of the training data.
 
             Parameters
             ----------
@@ -173,14 +474,31 @@ def make_base_descriptor(
             """
             raise NotImplementedError("This descriptor doesn't support compression!")
 
+        def compression_needs_min_nbor_dist(self) -> bool:
+            """Whether :meth:`enable_compression` consumes ``min_nbor_dist``.
+
+            Returns
+            -------
+            bool
+                Concrete default ``True``: a tabulated embedding starts its
+                table at the shortest distance the training data contains, so
+                the caller must measure it first. ``False`` for descriptors
+                whose table domain is fixed analytically; the caller may then
+                skip the neighbor-statistics pass, which is a dense all-pairs
+                computation over the training data.
+            """
+            return True
+
         @abstractmethod
         def fwd(
             self,
-            extended_coord,
-            extended_atype,
-            nlist,
-            mapping: Optional[t_tensor] = None,
-        ):
+            extended_coord: Array,
+            extended_atype: Array,
+            nlist: Array,
+            mapping: Array | None = None,
+            fparam: Array | None = None,
+            charge_spin: Array | None = None,
+        ) -> Array:
             """Calculate descriptor."""
             pass
 
@@ -212,9 +530,9 @@ def make_base_descriptor(
         def update_sel(
             cls,
             train_data: DeepmdDataSystem,
-            type_map: Optional[list[str]],
+            type_map: list[str] | None,
             local_jdata: dict,
-        ) -> tuple[dict, Optional[float]]:
+        ) -> tuple[dict, float | None]:
             """Update the selection and perform neighbor statistics.
 
             Parameters

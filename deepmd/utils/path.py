@@ -12,14 +12,17 @@ from pathlib import (
     Path,
 )
 from typing import (
+    Any,
     ClassVar,
-    Optional,
-    Union,
 )
 
 import h5py
 import numpy as np
+from typing_extensions import (
+    Self,
+)
 from wcmatch.glob import (
+    GLOBSTAR,
     globfilter,
 )
 
@@ -35,7 +38,7 @@ class DPPath(ABC):
         mode, by default "r"
     """
 
-    def __new__(cls, path: str, mode: str = "r"):
+    def __new__(cls, path: str, mode: str = "r") -> Self:
         if cls is DPPath:
             if os.path.isdir(path):
                 return super().__new__(DPOSPath)
@@ -56,7 +59,7 @@ class DPPath(ABC):
         """
 
     @abstractmethod
-    def load_txt(self, **kwargs) -> np.ndarray:
+    def load_txt(self, **kwargs: Any) -> np.ndarray:
         """Load NumPy array from text.
 
         Returns
@@ -115,7 +118,7 @@ class DPPath(ABC):
         """Check if self is directory."""
 
     @abstractmethod
-    def __getnewargs__(self):
+    def __getnewargs__(self) -> tuple[str, str]:
         """Return the arguments to be passed to __new__ when unpickling an instance."""
 
     @abstractmethod
@@ -133,10 +136,10 @@ class DPPath(ABC):
     def __repr__(self) -> str:
         return f"{type(self)} ({self!s})"
 
-    def __eq__(self, other) -> bool:
+    def __eq__(self, other: object) -> bool:
         return str(self) == str(other)
 
-    def __hash__(self):
+    def __hash__(self) -> int:
         return hash(str(self))
 
     @property
@@ -168,12 +171,12 @@ class DPOSPath(DPPath):
         mode, by default "r"
     """
 
-    def __init__(self, path: Union[str, Path], mode: str = "r") -> None:
+    def __init__(self, path: str | Path, mode: str = "r") -> None:
         super().__init__()
         self.mode = mode
         self.path = Path(path)
 
-    def __getnewargs__(self):
+    def __getnewargs__(self) -> tuple[str, str]:
         return (self.path, self.mode)
 
     def load_numpy(self) -> np.ndarray:
@@ -186,7 +189,7 @@ class DPOSPath(DPPath):
         """
         return np.load(str(self.path))
 
-    def load_txt(self, **kwargs) -> np.ndarray:
+    def load_txt(self, **kwargs: Any) -> np.ndarray:
         """Load NumPy array from text.
 
         Returns
@@ -311,7 +314,7 @@ class DPH5Path(DPPath):
         # h5 path: default is the root path
         self._name = s[1] if len(s) > 1 else "/"
 
-    def __getnewargs__(self):
+    def __getnewargs__(self) -> tuple[str, str]:
         return (self.root_path, self.mode)
 
     @classmethod
@@ -341,7 +344,7 @@ class DPH5Path(DPPath):
         """
         return self.root[self._name][:]
 
-    def load_txt(self, dtype: Optional[np.dtype] = None, **kwargs) -> np.ndarray:
+    def load_txt(self, dtype: np.dtype | None = None, **kwargs: Any) -> np.ndarray:
         """Load NumPy array from text.
 
         Returns
@@ -362,6 +365,8 @@ class DPH5Path(DPPath):
         arr : np.ndarray
             NumPy array
         """
+        if self.mode == "r":
+            raise ValueError("Cannot save to read-only path")
         if self._name in self._keys:
             del self.root[self._name]
         self.root.create_dataset(self._name, data=arr)
@@ -389,7 +394,7 @@ class DPH5Path(DPPath):
         ]
         return [
             type(self)(f"{self.root_path}#{pp}", mode=self.mode)
-            for pp in globfilter(subpaths, self._connect_path(pattern))
+            for pp in globfilter(subpaths, self._connect_path(pattern), flags=GLOBSTAR)
         ]
 
     def rglob(self, pattern: str) -> list["DPPath"]:
@@ -406,7 +411,7 @@ class DPH5Path(DPPath):
         list[DPPath]
             list of paths
         """
-        return self.glob("**" + pattern)
+        return self.glob("**/" + pattern)
 
     @property
     def _keys(self) -> list[str]:
@@ -416,7 +421,7 @@ class DPH5Path(DPPath):
     __file_new_keys: ClassVar[dict[h5py.File, list[str]]] = {}
 
     @property
-    def _new_keys(self):
+    def _new_keys(self) -> list[str]:
         """New keys that haven't been cached."""
         self.__file_new_keys.setdefault(self.root, [])
         return self.__file_new_keys[self.root]
@@ -478,6 +483,8 @@ class DPH5Path(DPPath):
         exist_ok : bool, optional
             If true, no error will be raised if the target directory already exists.
         """
+        if self.mode == "r":
+            raise ValueError("Cannot mkdir to read-only path")
         if self._name in self._keys:
             if not exist_ok:
                 raise FileExistsError(f"{self} already exists")

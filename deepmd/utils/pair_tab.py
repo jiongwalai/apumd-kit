@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 from typing import (
-    Optional,
+    Any,
 )
 
 import numpy as np
@@ -34,12 +34,12 @@ class PairTab:
         cutoff raduis for the tabulated potential
     """
 
-    def __init__(self, filename: str, rcut: Optional[float] = None) -> None:
+    def __init__(self, filename: str, rcut: float | None = None) -> None:
         """Constructor."""
         self.data_type = np.float64
         self.reinit(filename, rcut)
 
-    def reinit(self, filename: str, rcut: Optional[float] = None) -> None:
+    def reinit(self, filename: str, rcut: float | None = None) -> None:
         """Initialize the tabulated interaction.
 
         Parameters
@@ -57,16 +57,48 @@ class PairTab:
         if filename is None:
             self.tab_info, self.tab_data = None, None
             return
-        self.vdata = np.loadtxt(filename, dtype=self.data_type)
-        self.rmin = self.vdata[0][0]
-        self.rmax = self.vdata[-1][0]
-        self.hh = self.vdata[1][0] - self.vdata[0][0]
-        ncol = self.vdata.shape[1] - 1
-        n0 = (-1 + np.sqrt(1 + 8 * ncol)) * 0.5
-        self.ntypes = int(n0 + 0.1)
-        assert self.ntypes * (self.ntypes + 1) // 2 == ncol, (
-            f"number of volumes provided in {filename} does not match guessed number of types {self.ntypes}"
+        vdata = np.loadtxt(filename, dtype=self.data_type)
+        rmin = vdata[0][0]
+        rmax = vdata[-1][0]
+        dx = np.diff(vdata[:, 0])
+        if not np.all(dx > 0):
+            raise ValueError(
+                f"The distance grid in the pairwise table {filename} is not "
+                "strictly increasing. The tabulated potential must be provided "
+                "on a uniform grid with distances sorted in ascending order and "
+                "without duplicated rows. Please regrid the table."
+            )
+        # validate against absolute node positions rather than per-interval
+        # spacing: consumers (the C++ kernel and _make_data) index by
+        # rmin + i * hh, so that is what must stay accurate, not each dx.
+        n = vdata.shape[0]
+        hh = (rmax - rmin) / (n - 1)
+        deviation = np.abs(
+            vdata[:, 0] - (rmin + hh * np.arange(n, dtype=self.data_type))
         )
+        tol = 1e-2 * abs(hh)
+        if np.any(deviation > tol):
+            bad_row = int(np.argmax(deviation > tol))
+            raise ValueError(
+                f"The distance grid in the pairwise table {filename} is not "
+                "evenly spaced. The tabulated potential must be provided on a "
+                f"uniform grid, but row {bad_row} (distance "
+                f"{vdata[bad_row, 0]}) does not match the constant step "
+                f"inferred from rmin and rmax ({hh}). Please regrid the "
+                "table to use a constant distance step."
+            )
+        ncol = vdata.shape[1] - 1
+        n0 = (-1 + np.sqrt(1 + 8 * ncol)) * 0.5
+        ntypes = int(n0 + 0.1)
+        assert ntypes * (ntypes + 1) // 2 == ncol, (
+            f"number of volumes provided in {filename} does not match guessed number of types {ntypes}"
+        )
+
+        self.vdata = vdata
+        self.rmin = rmin
+        self.rmax = rmax
+        self.hh = hh
+        self.ntypes = ntypes
 
         # check table data against rcut and update tab_file if needed, table upper boundary is used as rcut if not provided.
         self.rcut = rcut if rcut is not None else self.rmax
@@ -95,7 +127,7 @@ class PairTab:
         }
 
     @classmethod
-    def deserialize(cls, data) -> "PairTab":
+    def deserialize(cls, data: dict[str, Any]) -> "PairTab":
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 1, 1)
         data.pop("@class")
@@ -257,7 +289,7 @@ class PairTab:
         )
         return pad_extrapolation
 
-    def _make_data(self):
+    def _make_data(self) -> np.ndarray:
         data = np.zeros(
             [self.ntypes * self.ntypes * 4 * self.nspline], dtype=self.data_type
         )

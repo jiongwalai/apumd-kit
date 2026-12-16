@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import math
+from collections.abc import (
+    Iterator,
+)
 from typing import (
     Any,
     NoReturn,
-    Optional,
-    Union,
 )
 
 import array_api_compat
 import numpy as np
 
+from deepmd.dpmodel.array_api import (
+    Array,
+)
 from deepmd.dpmodel.common import (
     NativeOP,
 )
@@ -32,7 +36,20 @@ from deepmd.utils.version import (
 
 @BaseDescriptor.register("hybrid")
 class DescrptHybrid(BaseDescriptor, NativeOP):
-    """Concate a list of descriptors to form a new descriptor.
+    r"""Concatenate a list of descriptors to form a new descriptor.
+
+    The hybrid descriptor combines multiple descriptors by concatenation:
+
+    .. math::
+        \mathcal{D}^i = [\mathcal{D}^i_1, \mathcal{D}^i_2, ..., \mathcal{D}^i_n],
+
+    where :math:`\mathcal{D}^i_k` is the descriptor computed by the :math:`k`-th
+    sub-descriptor for atom :math:`i`.
+
+    The output dimension is the sum of all sub-descriptor dimensions:
+
+    .. math::
+        \dim(\mathcal{D}^i) = \sum_{k=1}^{n} \dim(\mathcal{D}^i_k).
 
     Parameters
     ----------
@@ -43,9 +60,9 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
 
     def __init__(
         self,
-        list: list[Union[BaseDescriptor, dict[str, Any]]],
-        type_map: Optional[list[str]] = None,
-        ntypes: Optional[int] = None,  # to be compat with input
+        list: list[BaseDescriptor | dict[str, Any]],
+        type_map: list[str] | None = None,
+        ntypes: int | None = None,  # to be compat with input
     ) -> None:
         super().__init__()
         # warning: list is conflict with built-in list
@@ -67,6 +84,13 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             else:
                 raise NotImplementedError
         self.descrpt_list = formatted_descript_list
+        if any(
+            getattr(child, "contact_clamp", None) is not None
+            for child in self.descrpt_list
+        ):
+            raise ValueError(
+                "A hybrid descriptor cannot update the contact clamp of a child."
+            )
         self.numb_descrpt = len(self.descrpt_list)
         for ii in range(1, self.numb_descrpt):
             assert (
@@ -76,7 +100,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             )
         # if hybrid sel is larger than sub sel, the nlist needs to be cut for each type
         hybrid_sel = self.get_sel()
-        nlist_cut_idx: list[np.ndarray] = []
+        nlist_cut_idx: list[Array] = []
         if self.mixed_types() and not all(
             descrpt.mixed_types() for descrpt in self.descrpt_list
         ):
@@ -100,14 +124,55 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             start_idx = np.cumsum(np.pad(hybrid_sel, (1, 0), "constant"))[:-1]
             end_idx = start_idx + np.array(sub_sel)
             cut_idx = np.concatenate(
-                [range(ss, ee) for ss, ee in zip(start_idx, end_idx)]
+                [range(ss, ee) for ss, ee in zip(start_idx, end_idx, strict=True)]
             )
             nlist_cut_idx.append(cut_idx)
         self.nlist_cut_idx = nlist_cut_idx
 
+    def requires_full_neighbor_list(self) -> bool:
+        """Retain every neighbor required by any component descriptor."""
+        return any(
+            descriptor.requires_full_neighbor_list() for descriptor in self.descrpt_list
+        )
+
+    def iter_leaf_descriptors(self) -> Iterator[BaseDescriptor]:
+        for descriptor in self.descrpt_list:
+            yield from descriptor.iter_leaf_descriptors()
+
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
         return np.max([descrpt.get_rcut() for descrpt in self.descrpt_list]).item()
+
+    def get_dim_chg_spin(self) -> int:
+        """Returns the dimension of charge_spin input (0 if not supported)."""
+        return max(
+            (descrpt.get_dim_chg_spin() for descrpt in self.descrpt_list), default=0
+        )
+
+    def has_chg_spin_ebd(self) -> bool:
+        """Returns whether any sub-descriptor carries a charge/spin condition."""
+        return any(descrpt.has_chg_spin_ebd() for descrpt in self.descrpt_list)
+
+    def get_default_chg_spin(self) -> list[float] | None:
+        """Returns the default charge_spin value, or None.
+
+        ``None`` unless every sub-descriptor that supports charge_spin
+        (``get_dim_chg_spin() > 0``) agrees on the same default value.
+        """
+        default_chg_spin = None
+        found_chg_spin = False
+        for descrpt in self.descrpt_list:
+            if descrpt.get_dim_chg_spin() == 0:
+                continue
+            found_chg_spin = True
+            child_default_chg_spin = descrpt.get_default_chg_spin()
+            if child_default_chg_spin is None:
+                return None
+            if default_chg_spin is None:
+                default_chg_spin = child_default_chg_spin
+            elif child_default_chg_spin != default_chg_spin:
+                return None
+        return default_chg_spin if found_chg_spin else None
 
     def get_rcut_smth(self) -> float:
         """Returns the radius where the neighbor information starts to smoothly decay to 0."""
@@ -136,6 +201,14 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         """Get the name to each type of atoms."""
         return self.descrpt_list[0].get_type_map()
 
+    def adam_route_patterns(self) -> list[str]:
+        """Collect child AdamW patterns under their indexed parameter paths."""
+        return [
+            f"descrpt_list.{index}.{pattern}"
+            for index, descriptor in enumerate(self.descrpt_list)
+            for pattern in descriptor.adam_route_patterns()
+        ]
+
     def get_dim_out(self) -> int:
         """Returns the output dimension."""
         return np.sum([descrpt.get_dim_out() for descrpt in self.descrpt_list]).item()
@@ -144,7 +217,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         """Returns the output dimension."""
         return np.sum([descrpt.get_dim_emb() for descrpt in self.descrpt_list]).item()
 
-    def mixed_types(self):
+    def mixed_types(self) -> bool:
         """Returns if the descriptor requires a neighbor list that distinguish different
         atomic types or not.
         """
@@ -153,6 +226,34 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor has message passing."""
         return any(descrpt.has_message_passing() for descrpt in self.descrpt_list)
+
+    def has_message_passing_across_ranks(self) -> bool:
+        """Returns whether per-layer node embeddings need MPI ghost exchange.
+
+        ``True`` if any child descriptor needs cross-rank message passing
+        (e.g. a hybrid wrapping a DPA3 with ``use_loc_mapping=False``).
+        """
+        return any(
+            descrpt.has_message_passing_across_ranks() for descrpt in self.descrpt_list
+        )
+
+    def supports_edge_parallel(self) -> bool:
+        """Returns whether the hybrid can run under domain decomposition.
+
+        A veto by any child vetoes the whole concatenation: the hybrid
+        output contains that child's block, so the composite is only as
+        parallel-capable as its least capable member.
+        """
+        return all(descrpt.supports_edge_parallel() for descrpt in self.descrpt_list)
+
+    def dense_lower_supports_comm(self) -> bool:
+        """Returns whether every child's DENSE lower implements comm_dict.
+
+        ALL rather than ANY: the dense with-comm trace passes ``comm_dict``
+        to every child, so one child whose dense adapter raises on it (DPA4)
+        makes the whole hybrid's dense comm path non-viable.
+        """
+        return all(descrpt.dense_lower_supports_comm() for descrpt in self.descrpt_list)
 
     def need_sorted_nlist_for_lower(self) -> bool:
         """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
@@ -168,7 +269,9 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             )
         return all_protection[0]
 
-    def share_params(self, base_class, shared_level, resume=False) -> NoReturn:
+    def share_params(
+        self, base_class: Any, shared_level: Any, resume: bool = False
+    ) -> NoReturn:
         """
         Share the parameters of self to the base_class with shared_level during multitask training.
         If not start from checkpoint (resume is False),
@@ -177,7 +280,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         raise NotImplementedError
 
     def change_type_map(
-        self, type_map: list[str], model_with_new_type_stat=None
+        self, type_map: list[str], model_with_new_type_stat: Any = None
     ) -> None:
         """Change the type related params to new ones, according to `type_map` and the original one in the model.
         If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
@@ -191,7 +294,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             )
 
     def compute_input_stats(
-        self, merged: list[dict], path: Optional[DPPath] = None
+        self, merged: list[dict], path: DPPath | None = None
     ) -> None:
         """Update mean and stddev for descriptor elements."""
         for descrpt in self.descrpt_list:
@@ -199,8 +302,8 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
 
     def set_stat_mean_and_stddev(
         self,
-        mean: list[Union[np.ndarray, list[np.ndarray]]],
-        stddev: list[Union[np.ndarray, list[np.ndarray]]],
+        mean: list[np.ndarray | list[Array]],
+        stddev: list[np.ndarray | list[Array]],
     ) -> None:
         """Update mean and stddev for descriptor."""
         for ii, descrpt in enumerate(self.descrpt_list):
@@ -209,8 +312,8 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def get_stat_mean_and_stddev(
         self,
     ) -> tuple[
-        list[Union[np.ndarray, list[np.ndarray]]],
-        list[Union[np.ndarray, list[np.ndarray]]],
+        list[Array | list[Array]],
+        list[Array | list[Array]],
     ]:
         """Get mean and stddev for descriptor."""
         mean_list = []
@@ -229,7 +332,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        """Receive the statisitcs (distance, max_nbor_size and env_mat_range) of the training data.
+        """Receive the statistics (distance, max_nbor_size and env_mat_range) of the training data.
 
         Parameters
         ----------
@@ -255,11 +358,20 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
 
     def call(
         self,
-        coord_ext,
-        atype_ext,
-        nlist,
-        mapping: Optional[np.ndarray] = None,
-    ):
+        coord_ext: Array,
+        atype_ext: Array,
+        nlist: Array,
+        mapping: Array | None = None,
+        fparam: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+    ) -> tuple[
+        Array,
+        Array | None,
+        Array | None,
+        Array | None,
+        Array | None,
+    ]:
         """Compute the descriptor.
 
         Parameters
@@ -301,7 +413,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             )
         else:
             nl_distinguish_types = None
-        for descrpt, nci in zip(self.descrpt_list, self.nlist_cut_idx):
+        for descrpt, nci in zip(self.descrpt_list, self.nlist_cut_idx, strict=True):
             # cut the nlist to the correct length
             if self.mixed_types() == descrpt.mixed_types():
                 nl = xp.take(nlist, nci, axis=2)
@@ -309,7 +421,15 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
                 # mixed_types is True, but descrpt.mixed_types is False
                 assert nl_distinguish_types is not None
                 nl = nl_distinguish_types[:, :, nci]
-            odescriptor, gr, g2, h2, sw = descrpt(coord_ext, atype_ext, nl, mapping)
+            odescriptor, gr, _g2, _h2, _sw = descrpt(
+                coord_ext,
+                atype_ext,
+                nl,
+                mapping,
+                fparam=fparam,
+                comm_dict=comm_dict,
+                charge_spin=charge_spin,
+            )[:5]
             out_descriptor.append(odescriptor)
             if gr is not None:
                 out_gr.append(gr)
@@ -322,9 +442,9 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def update_sel(
         cls,
         train_data: DeepmdDataSystem,
-        type_map: Optional[list[str]],
+        type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[dict, Optional[float]]:
+    ) -> tuple[Array, Array]:
         """Update the selection and perform neighbor statistics.
 
         Parameters

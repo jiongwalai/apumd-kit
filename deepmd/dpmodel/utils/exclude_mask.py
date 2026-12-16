@@ -4,7 +4,10 @@ import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.array_api import (
+    Array,
+    xp_asarray_nodetach,
     xp_take_along_axis,
+    xp_take_first_n,
 )
 
 
@@ -25,36 +28,43 @@ class AtomExcludeMask:
         # (ntypes)
         self.type_mask = type_mask.reshape([-1])
 
-    def get_exclude_types(self):
+    def get_exclude_types(self) -> list[int]:
         return self.exclude_types
 
-    def get_type_mask(self):
+    def get_type_mask(self) -> Array:
         return self.type_mask
 
     def build_type_exclude_mask(
         self,
-        atype: np.ndarray,
-    ):
+        atype: Array,
+    ) -> Array:
         """Compute type exclusion mask for atoms.
 
         Parameters
         ----------
         atype
-            The extended aotm types. shape: nf x natom
+            The atom types. shape: nf x natom (dense) or N (graph / flat)
 
         Returns
         -------
         mask
-            The type exclusion mask for atoms. shape: nf x natom
-            Element [ff,ii] being 0 if type(ii) is excluded,
-            otherwise being 1.
+            The type exclusion mask for atoms, same shape as ``atype``.
+            Element being 0 if the type is excluded, otherwise being 1.
 
         """
         xp = array_api_compat.array_namespace(atype)
-        nf, natom = atype.shape
+        lead = atype.shape  # (nf, natom) dense | (N,) graph
         return xp.reshape(
-            xp.take(self.type_mask[...], xp.reshape(atype, [-1]), axis=0),
-            (nf, natom),
+            xp.take(
+                xp_asarray_nodetach(
+                    xp,
+                    self.type_mask[...],
+                    device=array_api_compat.device(atype),
+                ),
+                xp.reshape(atype, (-1,)),
+                axis=0,
+            ),
+            lead,
         )
 
 
@@ -86,14 +96,14 @@ class PairExcludeMask:
         # (ntypes+1 x ntypes+1)
         self.type_mask = type_mask.reshape([-1])
 
-    def get_exclude_types(self):
+    def get_exclude_types(self) -> list[tuple[int, int]]:
         return self.exclude_types
 
     def build_type_exclude_mask(
         self,
-        nlist: np.ndarray,
-        atype_ext: np.ndarray,
-    ):
+        nlist: Array,
+        atype_ext: Array,
+    ) -> Array:
         """Compute type exclusion mask for atom pairs.
 
         Parameters
@@ -119,23 +129,79 @@ class PairExcludeMask:
         nall = atype_ext.shape[1]
         # add virtual atom of type ntypes. nf x nall+1
         ae = xp.concat(
-            [atype_ext, self.ntypes * xp.ones([nf, 1], dtype=atype_ext.dtype)], axis=-1
+            [
+                atype_ext,
+                self.ntypes
+                * xp.ones(
+                    [nf, 1],
+                    dtype=atype_ext.dtype,
+                    device=array_api_compat.device(atype_ext),
+                ),
+            ],
+            axis=-1,
         )
-        type_i = xp.reshape(atype_ext[:, :nloc], (nf, nloc)) * (self.ntypes + 1)
-        # nf x nloc x nnei
-        index = xp.reshape(
-            xp.where(nlist == -1, xp.full_like(nlist, nall), nlist), (nf, nloc * nnei)
+        type_i = xp.reshape(xp_take_first_n(atype_ext, 1, nloc), (nf, nloc)) * (
+            self.ntypes + 1
         )
-        type_j = xp_take_along_axis(ae, index, axis=1)
+        # Map -1 entries to nall (the virtual atom index in ae)
+        nlist_for_type = xp.where(nlist == -1, xp.full_like(nlist, nall), nlist)
+        # Gather neighbor types using xp_take_along_axis along axis=1.
+        # This avoids flat (nf*(nall+1),) indexing that creates Ne(nall, nloc)
+        # constraints in torch.export, breaking NoPbc (nall == nloc).
+        nlist_for_gather = xp.reshape(nlist_for_type, (nf, nloc * nnei))
+        type_j = xp_take_along_axis(ae, nlist_for_gather, axis=1)
         type_j = xp.reshape(type_j, (nf, nloc, nnei))
         type_ij = type_i[:, :, None] + type_j
-        # nf x (nloc x nnei)
-        type_ij = xp.reshape(type_ij, (nf, nloc * nnei))
+        # (nf * nloc * nnei,)
+        type_ij_flat = xp.reshape(type_ij, (-1,))
         mask = xp.reshape(
-            xp.take(self.type_mask[...], xp.reshape(type_ij, (-1,))),
+            xp.take(
+                xp_asarray_nodetach(
+                    xp,
+                    self.type_mask[...],
+                    device=array_api_compat.device(nlist),
+                ),
+                type_ij_flat,
+            ),
             (nf, nloc, nnei),
         )
         return mask
 
-    def __contains__(self, item) -> bool:
+    def build_edge_exclude_mask(self, edge_index: Array, atype: Array) -> Array:
+        """Graph-native pair exclusion: per-edge keep mask (1 keep, 0 exclude).
+
+        Parameters
+        ----------
+        edge_index
+            (2, E) [src, dst]; src = neighbor, dst = center; into [0, N).
+        atype
+            (N,) flat local node types (clamped >= 0).
+
+        Returns
+        -------
+        mask
+            (E,) int. ``type_mask[atype[dst]*(ntypes+1) + atype[src]]``.
+
+        """
+        xp = array_api_compat.array_namespace(atype)
+        if len(self.exclude_types) == 0:
+            return xp.ones(
+                (edge_index.shape[1],),
+                dtype=xp.int32,
+                device=array_api_compat.device(atype),
+            )
+        src_t = xp.take(atype, edge_index[0, :], axis=0)
+        dst_t = xp.take(atype, edge_index[1, :], axis=0)
+        type_ij = dst_t * (self.ntypes + 1) + src_t
+        return xp.take(
+            xp_asarray_nodetach(
+                xp,
+                self.type_mask[...],
+                device=array_api_compat.device(atype),
+            ),
+            type_ij,
+            axis=0,
+        )
+
+    def __contains__(self, item: tuple[int, int]) -> bool:
         return item in self.exclude_types

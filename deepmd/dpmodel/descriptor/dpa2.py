@@ -1,22 +1,25 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
+from collections.abc import (
     Callable,
+)
+from typing import (
+    Any,
     NoReturn,
-    Optional,
-    Union,
 )
 
 import array_api_compat
-import numpy as np
 
 from deepmd.dpmodel import (
     NativeOP,
 )
 from deepmd.dpmodel.array_api import (
+    Array,
     xp_take_along_axis,
+    xp_take_first_n,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
+    get_xp_precision,
     to_numpy_array,
 )
 from deepmd.dpmodel.utils import (
@@ -36,6 +39,7 @@ from deepmd.dpmodel.utils.seed import (
 )
 from deepmd.dpmodel.utils.type_embed import (
     TypeEmbedNet,
+    take_type_embedding,
 )
 from deepmd.dpmodel.utils.update_sel import (
     UpdateSel,
@@ -73,6 +77,8 @@ from .se_t_tebd import (
 
 
 class RepinitArgs:
+    r"""Representation initialization parameters for :math:`\mathcal G`."""
+
     def __init__(
         self,
         rcut: float,
@@ -83,7 +89,7 @@ class RepinitArgs:
         tebd_dim: int = 8,
         tebd_input_mode: str = "concat",
         set_davg_zero: bool = True,
-        activation_function="tanh",
+        activation_function: str = "tanh",
         resnet_dt: bool = False,
         type_one_side: bool = False,
         use_three_body: bool = False,
@@ -151,7 +157,7 @@ class RepinitArgs:
         self.three_body_rcut = three_body_rcut
         self.three_body_rcut_smth = three_body_rcut_smth
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str) -> Any:
         if hasattr(self, key):
             return getattr(self, key)
         else:
@@ -183,6 +189,8 @@ class RepinitArgs:
 
 
 class RepformerArgs:
+    r"""Representation update parameters for :math:`\mathcal G^{l+1}=\Phi_l(\mathcal G^l)`."""
+
     def __init__(
         self,
         rcut: float,
@@ -214,7 +222,7 @@ class RepformerArgs:
         use_sqrt_nnei: bool = True,
         g1_out_conv: bool = True,
         g1_out_mlp: bool = True,
-        ln_eps: Optional[float] = 1e-5,
+        ln_eps: float | None = 1e-5,
     ) -> None:
         r"""The constructor for the RepformerArgs class which defines the parameters of the repformer block in DPA2 descriptor.
 
@@ -321,7 +329,7 @@ class RepformerArgs:
             ln_eps = 1e-5
         self.ln_eps = ln_eps
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str) -> Any:
         if hasattr(self, key):
             return getattr(self, key)
         else:
@@ -368,13 +376,87 @@ class RepformerArgs:
 
 @BaseDescriptor.register("dpa2")
 class DescrptDPA2(NativeOP, BaseDescriptor):
+    r"""The DPA-2 descriptor[1]_.
+
+    The DPA-2 descriptor combines a repinit block and a repformer block to extract
+    atomic representations. The overall descriptor is computed as:
+
+    .. math::
+        \mathcal{D}^i = \mathrm{Repformer}(\mathrm{Linear}(\mathrm{Repinit}(\mathcal{R}^i, \mathcal{T}^i))),
+
+    where :math:`\mathcal{R}^i` is the environment matrix and :math:`\mathcal{T}^i` is the
+    type embedding.
+
+    The repinit block computes initial node and edge representations using attention-based
+    message passing. The repformer block further refines these representations through
+    multiple layers of graph convolution and attention mechanisms.
+
+    The final output dimension is:
+
+    .. math::
+        \dim(\mathcal{D}^i) = \text{g1\_dim} + \text{tebd\_dim} \quad (\text{if concat\_output\_tebd}).
+
+    Parameters
+    ----------
+    repinit : Union[RepinitArgs, dict]
+        The arguments used to initialize the repinit block, see docstr in `RepinitArgs` for details information.
+    repformer : Union[RepformerArgs, dict]
+        The arguments used to initialize the repformer block, see docstr in `RepformerArgs` for details information.
+    concat_output_tebd : bool, optional
+        Whether to concat type embedding at the output of the descriptor.
+    precision : str, optional
+        The precision of the embedding net parameters.
+    smooth : bool, optional
+        Whether to use smoothness in processes such as attention weights calculation.
+    exclude_types : list[list[int]], optional
+        The excluded pairs of types which have no interaction with each other.
+        For example, `[[0, 1]]` means no interaction between type 0 and type 1.
+    env_protection : float, optional
+        Protection parameter to prevent division by zero errors during environment matrix calculations.
+        For example, when using paddings, there may be zero distances of neighbors, which may make division by zero error during environment matrix calculations without protection.
+    trainable : bool, optional
+        If the parameters are trainable.
+    seed : int, optional
+        (Unused yet) Random seed for parameter initialization.
+    add_tebd_to_repinit_out : bool, optional
+        Whether to add type embedding to the output representation from repinit before inputting it into repformer.
+    use_econf_tebd : bool, Optional
+        Whether to use electronic configuration type embedding.
+    use_tebd_bias : bool, Optional
+        Whether to use bias in the type embedding layer.
+    type_map : list[str], Optional
+        A list of strings. Give the name to each type of atoms.
+
+    Returns
+    -------
+    descriptor:         torch.Tensor
+        the descriptor of shape nf x nloc x g1_dim.
+        invariant single-atom representation.
+    g2:                 torch.Tensor
+        invariant pair-atom representation.
+    h2:                 torch.Tensor
+        equivariant pair-atom representation.
+    rot_mat:            torch.Tensor
+        rotation matrix for equivariant fittings
+    sw:                 torch.Tensor
+        The switch function for decaying inverse distance.
+
+    References
+    ----------
+    .. [1] Zhang, D., Liu, X., Zhang, X. et al. DPA-2: a
+       large atomic model as a multi-task learner. npj
+       Comput Mater 10, 293 (2024). https://doi.org/10.1038/s41524-024-01493-2
+    """
+
+    _update_sel_cls = UpdateSel
+
     def __init__(
         self,
         ntypes: int,
         # args for repinit
-        repinit: Union[RepinitArgs, dict],
+        repinit: RepinitArgs | dict,
         # args for repformer
-        repformer: Union[RepformerArgs, dict],
+        repformer: RepformerArgs | dict,
         # kwargs for descriptor
         concat_output_tebd: bool = True,
         precision: str = "float64",
@@ -382,67 +464,13 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         exclude_types: list[tuple[int, int]] = [],
         env_protection: float = 0.0,
         trainable: bool = True,
-        seed: Optional[Union[int, list[int]]] = None,
+        seed: int | list[int] | None = None,
         add_tebd_to_repinit_out: bool = False,
         use_econf_tebd: bool = False,
         use_tebd_bias: bool = False,
-        type_map: Optional[list[str]] = None,
+        type_map: list[str] | None = None,
     ) -> None:
-        r"""The DPA-2 descriptor[1]_.
-
-        Parameters
-        ----------
-        repinit : Union[RepinitArgs, dict]
-            The arguments used to initialize the repinit block, see docstr in `RepinitArgs` for details information.
-        repformer : Union[RepformerArgs, dict]
-            The arguments used to initialize the repformer block, see docstr in `RepformerArgs` for details information.
-        concat_output_tebd : bool, optional
-            Whether to concat type embedding at the output of the descriptor.
-        precision : str, optional
-            The precision of the embedding net parameters.
-        smooth : bool, optional
-            Whether to use smoothness in processes such as attention weights calculation.
-        exclude_types : list[list[int]], optional
-            The excluded pairs of types which have no interaction with each other.
-            For example, `[[0, 1]]` means no interaction between type 0 and type 1.
-        env_protection : float, optional
-            Protection parameter to prevent division by zero errors during environment matrix calculations.
-            For example, when using paddings, there may be zero distances of neighbors, which may make division by zero error during environment matrix calculations without protection.
-        trainable : bool, optional
-            If the parameters are trainable.
-        seed : int, optional
-            (Unused yet) Random seed for parameter initialization.
-        add_tebd_to_repinit_out : bool, optional
-            Whether to add type embedding to the output representation from repinit before inputting it into repformer.
-        use_econf_tebd : bool, Optional
-            Whether to use electronic configuration type embedding.
-        use_tebd_bias : bool, Optional
-            Whether to use bias in the type embedding layer.
-        type_map : list[str], Optional
-            A list of strings. Give the name to each type of atoms.
-
-        Returns
-        -------
-        descriptor:         torch.Tensor
-            the descriptor of shape nf x nloc x g1_dim.
-            invariant single-atom representation.
-        g2:                 torch.Tensor
-            invariant pair-atom representation.
-        h2:                 torch.Tensor
-            equivariant pair-atom representation.
-        rot_mat:            torch.Tensor
-            rotation matrix for equivariant fittings
-        sw:                 torch.Tensor
-            The switch function for decaying inverse distance.
-
-        References
-        ----------
-        .. [1] Zhang, D., Liu, X., Zhang, X. et al. DPA-2: a
-           large atomic model as a multi-task learner. npj
-           Comput Mater 10, 293 (2024). https://doi.org/10.1038/s41524-024-01493-2
-        """
-
-        def init_subclass_params(sub_data, sub_class):
+        def init_subclass_params(sub_data: dict | Any, sub_class: type) -> Any:
             if isinstance(sub_data, dict):
                 return sub_class(**sub_data)
             elif isinstance(sub_data, sub_class):
@@ -474,6 +502,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             smooth=smooth,
             type_one_side=self.repinit_args.type_one_side,
             seed=child_seed(seed, 0),
+            trainable=trainable,
         )
         self.use_three_body = self.repinit_args.use_three_body
         if self.use_three_body:
@@ -493,6 +522,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
                 resnet_dt=self.repinit_args.resnet_dt,
                 smooth=smooth,
                 seed=child_seed(seed, 5),
+                trainable=trainable,
             )
         else:
             self.repinit_three_body = None
@@ -533,6 +563,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             g1_out_mlp=self.repformer_args.g1_out_mlp,
             ln_eps=self.repformer_args.ln_eps,
             seed=child_seed(seed, 1),
+            trainable=trainable,
         )
         self.rcsl_list = [
             (self.repformers.get_rcut(), self.repformers.get_nsel()),
@@ -562,14 +593,21 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             use_tebd_bias=use_tebd_bias,
             type_map=type_map,
             seed=child_seed(seed, 2),
+            trainable=trainable,
         )
         self.concat_output_tebd = concat_output_tebd
         self.precision = precision
         self.smooth = smooth
         self.exclude_types = exclude_types
         self.env_protection = env_protection
+        self.rcut_smth = self.repinit.get_rcut_smth()
         self.trainable = trainable
         self.add_tebd_to_repinit_out = add_tebd_to_repinit_out
+        self.compress = False
+        self.geo_compress = False
+        # graph-native lower opt-out flag (mirrors DescrptDPA1); not
+        # serialized, re-derived structurally at construction/deserialization.
+        self._graph_lower_disabled = False
 
         self.repinit_out_dim = self.repinit.dim_out
         if self.repinit_args.use_three_body:
@@ -585,6 +623,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
                 bias=False,
                 precision=precision,
                 seed=child_seed(seed, 3),
+                trainable=trainable,
             )
         self.tebd_transform = None
         if self.add_tebd_to_repinit_out:
@@ -594,6 +633,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
                 bias=False,
                 precision=precision,
                 seed=child_seed(seed, 4),
+                trainable=trainable,
             )
         assert self.repinit.rcut > self.repformers.rcut
         assert self.repinit.sel[0] > self.repformers.sel[0]
@@ -657,6 +697,16 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             [self.repinit.has_message_passing(), self.repformers.has_message_passing()]
         )
 
+    def has_message_passing_across_ranks(self) -> bool:
+        """Returns whether per-layer node embeddings need MPI ghost exchange.
+
+        DPA2's repformers always passes ``g1`` in ``[nb, nall, n_dim]``
+        layout (no ``use_loc_mapping`` opt-out exists at the block level),
+        so multi-rank deployment always needs cross-rank exchange of
+        per-atom features between layers.
+        """
+        return self.repformers.has_message_passing_across_ranks()
+
     def need_sorted_nlist_for_lower(self) -> bool:
         """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
         return True
@@ -665,7 +715,97 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         """Returns the protection of building environment matrix."""
         return self.env_protection
 
-    def share_params(self, base_class, shared_level, resume=False) -> NoReturn:
+    def uses_graph_lower(self) -> bool:
+        """Returns whether this descriptor supports the graph-native lower.
+
+        Graph-eligible: repinit (``tebd_input_mode`` in ``{"concat",
+        "strip"}``) + repformers, with ALL repformer update toggles
+        included (attention rides ``center_edge_pairs``, see PR-D).
+        Ineligible (fall back to the legacy dense path): three-body repinit
+        (needs the angle machinery -- PR-G-dpa3), compressed descriptors
+        (geo/tebd tabulation is dense-only), and the explicit disable flag
+        (used by e.g. the spin model wrapper).
+
+        Returns
+        -------
+        uses_graph_lower : bool
+            Whether the graph-native lower (:meth:`call_graph`) is supported
+            for the current descriptor configuration.
+        """
+        if self._graph_lower_disabled:
+            return False
+        if self.compress:
+            return False
+        if self.use_three_body:
+            return False
+        # Nonzero-mean checkpoints stay on the legacy route: the dense
+        # repinit accumulates the (sel - n_real) padding slots' -davg/dstd
+        # environment rows, which the sel-free carry-all lower has no
+        # phantom-row counterpart for -- a checkpoint trained against the
+        # dense expression (set_davg_zero=False + compute_input_stats) would
+        # otherwise be silently evaluated with a different function
+        # (observed ~4e-2 energy shift at NON-binding sel, attention off).
+        # Reproducing the dense padding term on the graph route is a
+        # versioned training/migration change, not a default flip.
+        if not self.repinit_args.set_davg_zero:
+            return False
+        if not self.repformer_args.set_davg_zero:
+            return False
+        return self.repinit.tebd_input_mode in ("concat", "strip")
+
+    def graph_type_embedding_table(self) -> Array:
+        """Full type-embedding table consumed by the graph-route forward.
+
+        Returns
+        -------
+        Array
+            The ``(ntypes + 1, tebd_dim)`` table from ``type_embedding``.
+        """
+        return self.type_embedding.call()
+
+    def uses_compact_edge_pairs(self) -> bool:
+        """Returns whether the graph lower traces compact edge pairs.
+
+        The compact ``center_edge_pairs`` realization (unbacked-SymInt
+        ``nonzero``/``repeat`` sizes, ``pairs.py``) backs the repformer's
+        nnei-x-nnei attention (``update_g2_has_attn``: Atten2Map /
+        MultiHeadApply) and the equivariant pair update (``update_h2``:
+        EquiVarApply).  ``check_graph_trace_torch_version`` keys its
+        torch >= 2.6 requirement on this capability.
+
+        Derived from the EFFECTIVE per-layer flags, not the configured
+        arguments: the LAST repformer layer is built with
+        ``update_chnnl_2=False``, which forces its ``update_g2_has_attn``
+        and ``update_h2`` off -- so e.g. ``nlayers=1`` never runs
+        ``center_edge_pairs`` even when the arguments enable it, and old
+        torch stays usable.  This mirrors the gate
+        ``DescrptBlockRepformers.call_graph`` itself uses to decide whether
+        to build the pairs.
+
+        Returns
+        -------
+        bool
+            Whether tracing :meth:`call_graph` runs ``center_edge_pairs``.
+        """
+        return any(
+            ll.update_g2_has_attn or ll.update_h2 for ll in self.repformers.layers
+        )
+
+    def disable_graph_lower(self) -> None:
+        """Force the legacy dense lower for this descriptor.
+
+        This is an explicit opt-out knob used by contexts where the
+        graph-native lower is unsupported or undesirable (e.g. spin
+        models). After calling this, :meth:`uses_graph_lower` returns
+        ``False`` regardless of the descriptor configuration. The flag is
+        not serialized; it is re-derived structurally at spin-model
+        construction/deserialization.
+        """
+        self._graph_lower_disabled = True
+
+    def share_params(
+        self, base_class: Any, shared_level: int, resume: bool = False
+    ) -> NoReturn:
         """
         Share the parameters of self to the base_class with shared_level during multitask training.
         If not start from checkpoint (resume is False),
@@ -674,7 +814,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         raise NotImplementedError
 
     def change_type_map(
-        self, type_map: list[str], model_with_new_type_stat=None
+        self, type_map: list[str], model_with_new_type_stat: Any = None
     ) -> None:
         """Change the type related params to new ones, according to `type_map` and the original one in the model.
         If there are new types in `type_map`, statistics will be updated accordingly to `model_with_new_type_stat` for these new types.
@@ -729,19 +869,19 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             repinit_three_body["dstd"] = repinit_three_body["dstd"][remap_index]
 
     @property
-    def dim_out(self):
+    def dim_out(self) -> int:
         return self.get_dim_out()
 
     @property
-    def dim_emb(self):
+    def dim_emb(self) -> int:
         """Returns the embedding dimension g2."""
         return self.get_dim_emb()
 
     def compute_input_stats(
         self,
-        merged: Union[Callable[[], list[dict]], list[dict]],
-        path: Optional[DPPath] = None,
-    ):
+        merged: Callable[[], list[dict]] | list[dict],
+        path: DPPath | None = None,
+    ) -> None:
         """
         Compute the input statistics (e.g. mean and stddev) for the descriptors from packed data.
 
@@ -766,8 +906,8 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
 
     def set_stat_mean_and_stddev(
         self,
-        mean: list[np.ndarray],
-        stddev: list[np.ndarray],
+        mean: list[Array],
+        stddev: list[Array],
     ) -> None:
         """Update mean and stddev for descriptor."""
         descrpt_list = [self.repinit, self.repformers]
@@ -777,7 +917,9 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             descrpt.mean = mean[ii]
             descrpt.stddev = stddev[ii]
 
-    def get_stat_mean_and_stddev(self) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    def get_stat_mean_and_stddev(
+        self,
+    ) -> tuple[list[Array], list[Array]]:
         """Get mean and stddev for descriptor."""
         mean_list = [self.repinit.mean, self.repformers.mean]
         stddev_list = [
@@ -792,11 +934,14 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
     @cast_precision
     def call(
         self,
-        coord_ext: np.ndarray,
-        atype_ext: np.ndarray,
-        nlist: np.ndarray,
-        mapping: Optional[np.ndarray] = None,
-    ):
+        coord_ext: Array,
+        atype_ext: Array,
+        nlist: Array,
+        mapping: Array | None = None,
+        fparam: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+    ) -> tuple[Array, Array, Array, Array, Array]:
         """Compute the descriptor.
 
         Parameters
@@ -809,6 +954,11 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             The neighbor list. shape: nf x nloc x nnei
         mapping
             The index mapping, maps extended region index to local region.
+        comm_dict
+            MPI communication metadata for parallel inference. Forwarded to
+            the repformer block (the message-passing part). The repinit
+            sub-block does no message passing and does not receive it.
+            ``None`` for non-parallel inference (default).
 
         Returns
         -------
@@ -827,6 +977,366 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             The smooth switch function. shape: nf x nloc x nnei
 
         """
+        # The dense ``call`` always runs the legacy dense body -- it is the
+        # cross-backend consistency reference and must match the tf/pt/pd/jax
+        # dense descriptors bit-for-bit. Unlike ``DescrptDPA1.call`` (whose
+        # graph adapter is bit-exact because its default repinit uses
+        # ``attn_layer > 0``, where the real attention masks padding), DPA2's
+        # repinit is hardwired to ``attn_layer == 0``. There the dense
+        # se_atten body leaks a phantom padding-neighbor ``-davg/dstd``
+        # residual that the graph path deliberately does NOT reproduce (see
+        # :meth:`call_graph`'s Notes; the graph output is the
+        # physically-correct one). That makes ``_call_graph_adapter`` diverge
+        # from ``_call_dense`` for any model with non-trivial statistics
+        # (nonzero ``davg`` or non-unit ``dstd``) -- an accepted graph/dense
+        # divergence (see ``KNOWN_GRAPH_DENSE_DIVERGENT``). The graph-native
+        # route is therefore reached exclusively through :meth:`call_graph`
+        # (pt_expt ``forward_atomic_graph`` and the C++ graph ``.pt2``), never
+        # through ``call``. ``_call_graph_adapter`` is retained as the
+        # bit-exact-regime reference exercised by ``TestDPA2AdapterBitExact``.
+        return self._call_dense(
+            coord_ext,
+            atype_ext,
+            nlist,
+            mapping=mapping,
+            fparam=fparam,
+            comm_dict=comm_dict,
+            charge_spin=charge_spin,
+        )
+
+    def _call_graph_adapter(
+        self,
+        coord_ext: Array,
+        atype_ext: Array,
+        nlist: Array,
+        mapping: Array | None,
+    ) -> tuple[Array, Array, None, None, Array]:
+        """Dense-quartet -> shape-static graph -> call_graph -> dense-ABI 5-tuple.
+
+        Builds a NeighborGraph from the dense quartet with the SHAPE-STATIC
+        converter (``compact=False``, jit/export-traceable -- no
+        ``nonzero``), runs :meth:`call_graph`, and reconstructs the dense
+        5-tuple ABI. The per-block edge masks in :meth:`call_graph` (dist
+        filter + slot filter against ``static_nnei``) replicate
+        ``build_multiple_neighbor_list``'s ``nlist[:, :, :ns]`` slicing.
+
+        Bit-exact vs :meth:`_call_dense` **only in the trivial-statistics
+        regime** (``davg == 0`` and ``dstd == 1``, i.e. ``set_davg_zero`` with
+        actually-zero stats). For any model with nonzero ``davg`` or non-unit
+        ``dstd`` this adapter DIFFERS from ``_call_dense``: DPA2's repinit is
+        always ``attn_layer == 0``, where the dense body leaks a phantom
+        padding-neighbor ``-davg/dstd`` residual that the graph path
+        deliberately omits (see :meth:`call_graph`'s Notes). This is why the
+        default dense :meth:`call` does NOT route here -- the graph-native
+        route lives in :meth:`call_graph`. This method is retained as the
+        bit-exact-regime reference exercised by ``TestDPA2AdapterBitExact``.
+
+        Parameters
+        ----------
+        coord_ext
+            The extended coordinates of atoms. shape: nf x (nall x 3)
+        atype_ext
+            The extended atom types. shape: nf x nall
+        nlist
+            The neighbor list. shape: nf x nloc x nnei
+        mapping
+            The index mapping from extended to local region. shape: nf x nall.
+            ``None`` is allowed only when nall == nloc (identity mapping).
+
+        Returns
+        -------
+        descriptor
+            The descriptor. shape: nf x nloc x (ng x axis_neuron)
+        gr
+            The rotationally equivariant single-particle representation.
+            shape: nf x nloc x ng x 3
+        g2
+            ``None`` for this descriptor (graph-native repformers carries g2
+            internally; the dense 5-tuple ABI never surfaces it for dpa2).
+        h2
+            ``None`` for this descriptor.
+        sw
+            The smooth switch function, at the REPFORMER block's own
+            ``nsel`` width (matching :meth:`_call_dense`, whose ``sw`` comes
+            from the repformer sub-nlist, narrower than the outer ``nlist``).
+            shape: nf x nloc x repformers.get_nsel()
+        """
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            graph_from_dense_quartet,
+        )
+
+        xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
+        nframes, nloc, nnei = nlist.shape
+        graph, atype_local = graph_from_dense_quartet(
+            coord_ext, atype_ext, nlist, mapping
+        )
+        g1, rot_mat, sw = self.call_graph(
+            graph, atype_local, static_nnei=nnei, return_sw=True
+        )
+        g1 = xp.reshape(g1, (nframes, nloc, *g1.shape[1:]))
+        rot_mat = xp.reshape(rot_mat, (nframes, nloc, *rot_mat.shape[1:]))
+        # call_graph's per-block truncation already narrows the repformer
+        # edge axis to the repformer block's own nsel width (matching the
+        # dense body's sw, which comes from a nlist already truncated to
+        # repformers.get_nsel() columns) -- a plain reshape suffices.
+        sw = xp.reshape(sw, (nframes, nloc, -1))
+        return g1, rot_mat, None, None, sw
+
+    def call_graph(
+        self,
+        graph: Any,
+        atype: Array,
+        type_embedding: Array | None = None,
+        static_nnei: int | None = None,
+        comm_dict: dict | None = None,
+        return_sw: bool = False,
+    ) -> tuple[Array, Array] | tuple[Array, Array, Array]:
+        """Descriptor-level graph-native forward: one carry-all graph at the
+        model rcut (== repinit rcut), per-block edge masks in place of
+        ``build_multiple_neighbor_list``.
+
+        This is what :meth:`~deepmd.dpmodel.atomic_model.dp_atomic_model.
+        DPAtomicModel.forward_atomic_graph` calls. Geometry enters only
+        through ``graph.edge_vec``; the descriptor is graph-native from
+        repinit through repformers (three-body repinit is graph-ineligible
+        and gated out by :meth:`uses_graph_lower`).
+
+        Notes
+        -----
+        **Dense's ``attn_layer=0`` padding-slot leak is intentionally NOT
+        reproduced here.** When ``set_davg_zero=False`` (nonzero ``mean``)
+        AND ``exclude_types == []``, the dense
+        :meth:`DescrptBlockSeAtten.call` that backs ``repinit`` (always
+        ``attn_layer=0`` in DPA2) leaks a data-dependent residual from its
+        padding neighbor slots into the output: ``PairExcludeMask.
+        build_type_exclude_mask`` short-circuits to an all-ones mask when no
+        types are excluded, which is the *only* real/padding mask that code
+        path applies at ``attn_layer=0`` (the identity ``NeighborGatedAttention``
+        with zero layers masks nothing). The padding rows' geometry is
+        already weight-zeroed inside ``_make_env_mat``, but ``EnvMat.call``
+        subtracts ``davg`` AFTER that zeroing, so every padding slot carries
+        a deterministic ``-davg/dstd`` residual (padding-count/sel-dependent)
+        that nothing re-masks before it reaches ``gr``. This graph path
+        masks/zeros every
+        padding and excluded edge before each ``segment_sum``, so it does NOT
+        reproduce that leak. In this regime :meth:`call_graph` (and the dense
+        adapter, :meth:`_call_graph_adapter`) deliberately DIFFER from
+        :meth:`_call_dense` -- the graph output is the physically correct
+        one, and the divergence is a pre-existing dense-body bug (present
+        since ``attn_layer=0`` was introduced, not caused by this task) that
+        is documented, not bit-matched, here. Bit-exactness vs the dense body
+        (as exercised by ``TestDPA2AdapterBitExact``) holds in every OTHER
+        regime: ``set_davg_zero=True``, or non-empty ``exclude_types`` (which
+        supplies a real mask independent of ``davg``), or configurations with
+        no padding slots within ``rcut``.
+
+        Parameters
+        ----------
+        graph
+            A :class:`~deepmd.dpmodel.utils.neighbor_graph.NeighborGraph`.
+        atype
+            (N,) flat LOCAL atom types where ``N = sum(n_node)``.
+        type_embedding
+            (ntypes_with_padding, tebd_dim) type-embedding table. Defaults
+            to ``self.type_embedding.call()`` when not provided.
+        static_nnei
+            When the graph uses the shape-static center-major layout
+            (``graph_from_dense_quartet`` / ``from_dense_quartet(compact=
+            False)``, ``E = n_center * nnei``), pass ``nnei`` so the
+            per-block edge masks and the repformer attention edge-pair
+            enumeration stay jit/export-traceable (no ``nonzero``). ``None``
+            (carry-all / compact graphs) selects the dynamic eager form
+            (sel is normalization-only there, decision #9).
+        comm_dict
+            MPI communication metadata forwarded to the repformer block
+            (the message-passing part). ``None`` for non-parallel inference
+            (default).
+        return_sw
+            When True, also return the repformer block's smooth switch
+            function on the flat edge axis.
+
+        Returns
+        -------
+        g1 : Array
+            (N, dim_out) descriptor, flat node axis.
+        rot_mat : Array
+            (N, dim_emb, 3) equivariant single-particle representation,
+            flat node axis.
+        sw : Array
+            (E,) smooth switch, zeroed on padding/ineligible edges. Only
+            returned when ``return_sw`` is True.
+        """
+        import dataclasses
+
+        from deepmd.dpmodel.utils.safe_gradient import (
+            safe_for_vector_norm,
+        )
+
+        xp = array_api_compat.array_namespace(graph.edge_vec, atype)
+        dev = array_api_compat.device(graph.edge_vec)
+        # manual @cast_precision: the decorator casts array ARGUMENTS, but
+        # the graph's only float input (edge_vec) is inside the
+        # NeighborGraph dataclass, invisible to it. Cast edge_vec down to
+        # the descriptor precision on entry and the outputs back to the
+        # caller's dtype on exit (dpa1 precedent).
+        in_dtype = graph.edge_vec.dtype
+        prec = get_xp_precision(xp, self.precision)
+        if in_dtype != prec:
+            graph = dataclasses.replace(graph, edge_vec=xp.astype(graph.edge_vec, prec))
+        dist = safe_for_vector_norm(graph.edge_vec, axis=-1)  # (E,)
+        e_ax = graph.edge_mask.shape[0]
+
+        def _block_graph(rc: float, ns: int) -> tuple[Any, int | None]:
+            """Per-block view of the model graph (local closure).
+
+            Graph analogue of ``build_multiple_neighbor_list``
+            (nlist.py:408): dist mask always; slot TRUNCATION only in the
+            shape-static dense-adapter layout, replicating the dense
+            ``nlist[:, :, :ns]`` slicing.
+
+            Parameters
+            ----------
+            rc
+                The block cutoff radius.
+            ns
+                The block sel (dense sub-nlist width).
+
+            Returns
+            -------
+            block_graph : NeighborGraph
+                The block-restricted graph view.
+            block_static_nnei : int | None
+                The block's static width (``ns``) in the shape-static
+                layout, ``None`` for carry-all graphs.
+
+            Notes
+            -----
+            The genuine array-width SLICE (rather than an edge_mask AND)
+            keeps the shape-static pair enumeration
+            (``center_edge_pairs``/``static_nnei``) at exactly the dense
+            sub-nlist width ``ns``: the pair count stays minimal, and the
+            attention softmax sees the same present-slot layout as the
+            dense body. (Before the fixed-phantom-count compensation in
+            ``segment_softmax`` this width-match was also required for
+            numeric parity -- extra always-masked pairs each contributed
+            ``exp(-attnw_shift)`` to the denominator; the compensation has
+            since made the denominator width-independent.) Carry-all graphs
+            (``static_nnei is None``) have no static width at all: sel is
+            normalization-only there (spec decision #9), and the compact
+            attention pairing groups per-center dynamically, so no
+            truncation is needed or possible.
+            """
+            if static_nnei is None or ns >= static_nnei:
+                m = graph.edge_mask & (dist <= rc)
+                return dataclasses.replace(graph, edge_mask=m), static_nnei
+            n_center = e_ax // static_nnei
+            ei = xp.reshape(graph.edge_index, (2, n_center, static_nnei))[:, :, :ns]
+            ei = xp.reshape(ei, (2, n_center * ns))
+            ev = xp.reshape(graph.edge_vec, (n_center, static_nnei, 3))[:, :ns, :]
+            ev = xp.reshape(ev, (n_center * ns, 3))
+            em = xp.reshape(graph.edge_mask, (n_center, static_nnei))[:, :ns]
+            em = xp.reshape(em, (n_center * ns,))
+            dd = xp.reshape(dist, (n_center, static_nnei))[:, :ns]
+            dd = xp.reshape(dd, (n_center * ns,))
+            em = em & (dd <= rc)
+            sliced = dataclasses.replace(
+                graph, edge_index=ei, edge_vec=ev, edge_mask=em
+            )
+            return sliced, ns
+
+        tebd_table = (
+            type_embedding if type_embedding is not None else self.type_embedding.call()
+        )
+        # NB: no xp.asarray(..., device=) wrap -- it detaches the
+        # type-embedding gradient under torch (the dpa1 lesson).
+        atype_local = xp.asarray(atype, device=dev)
+        g1_inp = xp.take(tebd_table, atype_local, axis=0)  # (N, tebd_dim)
+        # repinit (attn_layer == 0 se_atten block; call_graph exists since PR-A)
+        repinit_graph, repinit_static_nnei = _block_graph(
+            self.repinit.get_rcut(), self.repinit.get_nsel()
+        )
+        g1, _ = self.repinit.call_graph(
+            repinit_graph,
+            atype,
+            type_embedding=tebd_table,
+            static_nnei=repinit_static_nnei,
+        )
+        # three-body is graph-ineligible (uses_graph_lower gates it out)
+        g1 = self.g1_shape_tranform(g1)
+        if self.add_tebd_to_repinit_out:
+            assert self.tebd_transform is not None
+            g1 = g1 + self.tebd_transform(g1_inp)
+        # dense does the mapping gather to g1_ext here; the graph has ONE
+        # flat node space -- nothing to do (extended multi-rank ghost refresh
+        # happens inside the repformer layer loop via
+        # `_exchange_ghosts_graph`).
+        repformer_graph, repformer_static_nnei = _block_graph(
+            self.repformers.get_rcut(), self.repformers.get_nsel()
+        )
+        g1, g2, h2, rot_mat, sw = self.repformers.call_graph(
+            repformer_graph,
+            atype,
+            g1,
+            comm_dict=comm_dict,
+            static_nnei=repformer_static_nnei,
+        )
+        if self.concat_output_tebd:
+            g1 = xp.concat([g1, g1_inp], axis=-1)
+        if in_dtype != prec:
+            g1 = xp.astype(g1, in_dtype)
+            rot_mat = xp.astype(rot_mat, in_dtype)
+            sw = xp.astype(sw, in_dtype)
+        if return_sw:
+            return g1, rot_mat, sw
+        return g1, rot_mat
+
+    def _call_dense(
+        self,
+        coord_ext: Array,
+        atype_ext: Array,
+        nlist: Array,
+        mapping: Array | None = None,
+        fparam: Array | None = None,
+        comm_dict: dict | None = None,
+        charge_spin: Array | None = None,
+    ) -> tuple[Array, Array, Array, Array, Array]:
+        """Legacy dense descriptor body (the ineligible/no-mapping-ghost
+        ``call`` path).
+
+        Parameters
+        ----------
+        coord_ext
+            The extended coordinates of atoms. shape: nf x (nallx3)
+        atype_ext
+            The extended aotm types. shape: nf x nall
+        nlist
+            The neighbor list. shape: nf x nloc x nnei
+        mapping
+            The index mapping, maps extended region index to local region.
+        comm_dict
+            MPI communication metadata for parallel inference. Forwarded to
+            the repformer block (the message-passing part). The repinit
+            sub-block does no message passing and does not receive it.
+            ``None`` for non-parallel inference (default).
+
+        Returns
+        -------
+        descriptor
+            The descriptor. shape: nf x nloc x (ng x axis_neuron)
+        gr
+            The rotationally equivariant and permutationally invariant single particle
+            representation. shape: nf x nloc x ng x 3
+        g2
+            The rotationally invariant pair-partical representation.
+            shape: nf x nloc x nnei x ng
+        h2
+            The rotationally equivariant pair-partical representation.
+            shape: nf x nloc x nnei x 3
+        sw
+            The smooth switch function. shape: nf x nloc x nnei
+
+        """
+        del fparam, charge_spin
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         use_three_body = self.use_three_body
         nframes, nloc, nnei = nlist.shape
@@ -841,10 +1351,10 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         type_embedding = self.type_embedding.call()
         # repinit
         g1_ext = xp.reshape(
-            xp.take(type_embedding, xp.reshape(atype_ext, [-1]), axis=0),
+            take_type_embedding(type_embedding, xp.reshape(atype_ext, (-1,))),
             (nframes, nall, self.tebd_dim),
         )
-        g1_inp = g1_ext[:, :nloc, :]
+        g1_inp = xp_take_first_n(g1_ext, 1, nloc)
         g1, _, _, _, _ = self.repinit(
             nlist_dict[
                 get_multiple_nlist_key(self.repinit.get_rcut(), self.repinit.get_nsel())
@@ -877,11 +1387,23 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             assert self.tebd_transform is not None
             g1 = g1 + self.tebd_transform(g1_inp)
         # mapping g1
-        assert mapping is not None
-        mapping_ext = xp.tile(
-            xp.reshape(mapping, (nframes, nall, 1)), (1, 1, g1.shape[-1])
-        )
-        g1_ext = xp_take_along_axis(g1, mapping_ext, axis=1)
+        if comm_dict is None:
+            # non-parallel: gather g1 -> g1_ext via mapping, hand the
+            # nall-sized embedding to the repformer block.
+            assert mapping is not None
+            mapping_ext = xp.tile(
+                xp.expand_dims(mapping, axis=-1), (1, 1, g1.shape[-1])
+            )
+            mapping_mask = mapping_ext >= 0
+            mapping_ext = xp.where(
+                mapping_mask, mapping_ext, xp.zeros_like(mapping_ext)
+            )
+            g1_ext = xp_take_along_axis(g1, mapping_ext, axis=1)
+            g1_ext = xp.where(mapping_mask, g1_ext, xp.zeros_like(g1_ext))
+        else:
+            # parallel mode: hand the local-only g1 to the repformer block;
+            # its per-layer override fills ghosts via the MPI exchange.
+            g1_ext = g1
         # repformer
         g1, g2, h2, rot_mat, sw = self.repformers(
             nlist_dict[
@@ -893,10 +1415,15 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             atype_ext,
             g1_ext,
             mapping,
+            comm_dict=comm_dict,
         )
         if self.concat_output_tebd:
             g1 = xp.concat([g1, g1_inp], axis=-1)
         return g1, rot_mat, g2, h2, sw
+
+    def get_geo_compress(self) -> bool:
+        """Return whether geometric tabulated compression is active."""
+        return self.geo_compress
 
     def serialize(self) -> dict:
         repinit = self.repinit
@@ -905,7 +1432,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         data = {
             "@class": "Descriptor",
             "type": "dpa2",
-            "@version": 3,
+            "@version": 4 if self.compress else 3,
             "ntypes": self.ntypes,
             "repinit_args": self.repinit_args.serialize(),
             "repformer_args": self.repformer_args.serialize(),
@@ -940,6 +1467,21 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             repinit_variable.update(
                 {"embeddings_strip": repinit.embeddings_strip.serialize()}
             )
+        if self.compress:
+            compress_dict: dict = {
+                "@variables": {
+                    "type_embd_data": to_numpy_array(self.type_embd_data),
+                },
+                "geo_compress": self.geo_compress,
+            }
+            if self.geo_compress:
+                compress_dict["@variables"]["compress_data"] = [
+                    to_numpy_array(d) for d in self.compress_data
+                ]
+                compress_dict["@variables"]["compress_info"] = [
+                    to_numpy_array(i) for i in self.compress_info
+                ]
+            repinit_variable["compress"] = compress_dict
         repformers_variable = {
             "g2_embd": repformers.g2_embd.serialize(),
             "repformer_layers": [layer.serialize() for layer in repformers.layers],
@@ -983,7 +1525,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
     def deserialize(cls, data: dict) -> "DescrptDPA2":
         data = data.copy()
         version = data.pop("@version")
-        check_version_compatibility(version, 3, 1)
+        check_version_compatibility(version, 4, 1)
         data.pop("@class")
         data.pop("type")
         repinit_variable = data.pop("repinit_variable").copy()
@@ -1007,6 +1549,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         # compat with version 1
         if "use_tebd_bias" not in data:
             data["use_tebd_bias"] = True
+        compress = repinit_variable.pop("compress", None)
         obj = cls(**data)
         obj.type_embedding = TypeEmbedNet.deserialize(type_embedding)
         if add_tebd_to_repinit_out:
@@ -1056,15 +1599,27 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         obj.repformers.layers = [
             RepformerLayer.deserialize(layer) for layer in repformer_layers
         ]
+        if compress is not None:
+            obj._load_compress_data(compress)
         return obj
+
+    def _load_compress_data(self, compress: dict) -> None:
+        """Load compression state from serialized data."""
+        variables = compress["@variables"]
+        self.type_embd_data = variables["type_embd_data"]
+        self.geo_compress = compress.get("geo_compress", False)
+        if self.geo_compress:
+            self.compress_data = variables["compress_data"]
+            self.compress_info = variables["compress_info"]
+        self.compress = True
 
     @classmethod
     def update_sel(
         cls,
         train_data: DeepmdDataSystem,
-        type_map: Optional[list[str]],
+        type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[dict, Optional[float]]:
+    ) -> tuple[Array, Array]:
         """Update the selection and perform neighbor statistics.
 
         Parameters
@@ -1084,7 +1639,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             The minimum distance between two atoms
         """
         local_jdata_cpy = local_jdata.copy()
-        update_sel = UpdateSel()
+        update_sel = cls._update_sel_cls()
         min_nbor_dist, repinit_sel = update_sel.update_one_sel(
             train_data,
             type_map,

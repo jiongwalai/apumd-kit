@@ -5,12 +5,14 @@ from abc import (
     ABC,
     abstractmethod,
 )
-from typing import (
+from collections.abc import (
     Callable,
+)
+from typing import (
+    Any,
 )
 
 import array_api_compat
-import numpy as np
 
 from deepmd.utils.errors import (
     OutOfMemoryError,
@@ -19,9 +21,19 @@ from deepmd.utils.errors import (
 log = logging.getLogger(__name__)
 
 
+class RetrySignal(Exception):
+    """Signal to retry execution after OOM error."""
+
+
 class AutoBatchSize(ABC):
-    """This class allows DeePMD-kit to automatically decide the maximum
-    batch size that will not cause an OOM error.
+    """Grow inference batches and reuse the learned out-of-memory bound.
+
+    Successful full batches grow geometrically. After OOM, growth beyond the
+    failed bound resumes after two successful full batches; repeated recovery probes
+    extend that interval to four, then eight batches. This deliberately favors
+    recovering capacity over permanently avoiding OOM. Short tails and changes
+    in the number of atoms do not reset the learned state. No allocator profiling
+    or exact maximum search is needed.
 
     Notes
     -----
@@ -38,6 +50,8 @@ class AutoBatchSize(ABC):
         is not set
     factor : float, default: 2.
         increased factor
+    silent : bool, default: False
+        whether to suppress auto batch size informational logs
 
     Attributes
     ----------
@@ -49,34 +63,51 @@ class AutoBatchSize(ABC):
         minimal not working batch size
     """
 
-    def __init__(self, initial_batch_size: int = 1024, factor: float = 2.0) -> None:
+    def __init__(
+        self,
+        initial_batch_size: int = 1024,
+        factor: float = 2.0,
+        *,
+        silent: bool = False,
+    ) -> None:
         # See also PyTorchLightning/pytorch-lightning#1638
+        self.silent = silent
         self.current_batch_size = initial_batch_size
         DP_INFER_BATCH_SIZE = int(os.environ.get("DP_INFER_BATCH_SIZE", 0))
+        self._auto_growth = DP_INFER_BATCH_SIZE <= 0 and self.is_gpu_available()
+        self._successful_batches = 0
+        self._reprobe_interval = 2
         if DP_INFER_BATCH_SIZE > 0:
             self.current_batch_size = DP_INFER_BATCH_SIZE
             self.maximum_working_batch_size = DP_INFER_BATCH_SIZE
             self.minimal_not_working_batch_size = self.maximum_working_batch_size + 1
         else:
             self.maximum_working_batch_size = initial_batch_size
-            if self.is_gpu_available():
+            if self._auto_growth:
                 self.minimal_not_working_batch_size = 2**31
             else:
                 self.minimal_not_working_batch_size = (
                     self.maximum_working_batch_size + 1
                 )
-                log.warning(
-                    "You can use the environment variable DP_INFER_BATCH_SIZE to"
-                    "control the inference batch size (nframes * natoms). "
-                    f"The default value is {initial_batch_size}."
-                )
+                if not self.silent:
+                    log.warning(
+                        "You can use the environment variable DP_INFER_BATCH_SIZE to"
+                        "control the inference batch size (nframes * natoms). "
+                        f"The default value is {initial_batch_size}."
+                    )
 
         self.factor = factor
+        self.oom_retry_mode = False
 
     def execute(
-        self, callable: Callable, start_index: int, natoms: int
-    ) -> tuple[int, tuple]:
-        """Excuate a method with given batch size.
+        self,
+        callable: Callable[[int, int], tuple[int, Any]],
+        start_index: int,
+        natoms: int,
+        *,
+        max_nframes: int | None = None,
+    ) -> tuple[int, Any]:
+        """Execute one batch, growing on success and backing off on OOM.
 
         Parameters
         ----------
@@ -86,68 +117,95 @@ class AutoBatchSize(ABC):
         start_index : int
             start index
         natoms : int
-            natoms
+            Number of atoms per frame; non-positive values use frame units.
+        max_nframes : int or None, optional
+            Number of frames remaining in the input, when known.
 
         Returns
         -------
         int
-            executed batch size * number of atoms
-        tuple
-            result from callable, None if failing to execute
+            Number of frames evaluated, or zero after a recoverable OOM.
+        Any
+            Result from callable, or None after a recoverable OOM.
 
         Raises
         ------
         OutOfMemoryError
             OOM when batch size is 1
         """
-        if natoms > 0:
-            batch_nframes = self.current_batch_size // natoms
-        else:
-            batch_nframes = self.current_batch_size
+        if max_nframes is not None and max_nframes <= 0:
+            raise ValueError("max_nframes must be positive")
+        units_per_frame = max(natoms, 1)
+        batch_nframes = max(self.current_batch_size // units_per_frame, 1)
+        if max_nframes is not None:
+            batch_nframes = min(batch_nframes, max_nframes)
         try:
-            n_batch, result = callable(max(batch_nframes, 1), start_index)
+            n_batch, result = callable(batch_nframes, start_index)
         except Exception as e:
             if not self.is_oom_error(e):
-                raise e
+                raise
+            attempted_size = batch_nframes * units_per_frame
+            self._successful_batches = 0
             self.minimal_not_working_batch_size = min(
-                self.minimal_not_working_batch_size, self.current_batch_size
+                self.minimal_not_working_batch_size, attempted_size
             )
             if self.maximum_working_batch_size >= self.minimal_not_working_batch_size:
                 self.maximum_working_batch_size = int(
                     self.minimal_not_working_batch_size / self.factor
                 )
-            if self.minimal_not_working_batch_size <= natoms:
+            if batch_nframes == 1:
                 raise OutOfMemoryError(
                     "The callable still throws an out-of-memory (OOM) error even when batch size is 1!"
                 ) from e
-            # adjust the next batch size
-            self._adjust_batch_size(1.0 / self.factor)
-            return 0, None
-        else:
-            n_tot = n_batch * natoms
-            self.maximum_working_batch_size = max(
-                self.maximum_working_batch_size, n_tot
+            self._set_batch_size(
+                max(units_per_frame, int(attempted_size / self.factor))
             )
-            # adjust the next batch size
-            if (
-                n_tot + natoms > self.current_batch_size
-                and self.current_batch_size * self.factor
-                < self.minimal_not_working_batch_size
-            ):
-                self._adjust_batch_size(self.factor)
-            return n_batch, result
+            if self.oom_retry_mode:
+                raise RetrySignal from e
+            return 0, None
 
-    def _adjust_batch_size(self, factor: float) -> None:
-        old_batch_size = self.current_batch_size
-        self.current_batch_size = int(self.current_batch_size * factor)
-        log.info(
-            f"Adjust batch size from {old_batch_size} to {self.current_batch_size}"
+        n_tot = n_batch * units_per_frame
+        self.maximum_working_batch_size = max(self.maximum_working_batch_size, n_tot)
+        # A successful *actual* batch can disprove an old OOM bound. A
+        # truncated probe cannot: the proposed size was not actually tested.
+        if self._auto_growth and n_tot >= self.minimal_not_working_batch_size:
+            self.minimal_not_working_batch_size = 2**31
+        if self._auto_growth and n_tot + units_per_frame > self.current_batch_size:
+            self._successful_batches += 1
+            self._grow_batch_size(n_tot, allow_reprobe=not self.oom_retry_mode)
+        return n_batch, result
+
+    def _grow_batch_size(self, successful_size: int, *, allow_reprobe: bool) -> None:
+        """Grow below the failed bound, or schedule an allowed recovery probe."""
+        # Large mandatory single frames also justify immediate growth.
+        next_batch_size = int(
+            max(self.current_batch_size, successful_size) * self.factor
         )
+        if next_batch_size >= self.minimal_not_working_batch_size:
+            if not allow_reprobe or self._successful_batches < self._reprobe_interval:
+                return
+            # Dampen repeated recovery probes, including oscillating workloads.
+            self._reprobe_interval = min(2 * self._reprobe_interval, 8)
+        self._set_batch_size(next_batch_size)
+        self._successful_batches = 0
+
+    def _set_batch_size(self, batch_size: int) -> None:
+        old_batch_size = self.current_batch_size
+        self.current_batch_size = batch_size
+        if not self.silent and self.current_batch_size != old_batch_size:
+            log.info(
+                f"Adjust batch size from {old_batch_size} to {self.current_batch_size}"
+            )
 
     def execute_all(
-        self, callable: Callable, total_size: int, natoms: int, *args, **kwargs
-    ) -> tuple[np.ndarray]:
-        """Excuate a method with all given data.
+        self,
+        callable: Callable,
+        total_size: int,
+        natoms: int,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute a method with all given data.
 
         This method is compatible with Array API.
 
@@ -167,9 +225,8 @@ class AutoBatchSize(ABC):
 
         def execute_with_batch_size(
             batch_size: int, start_index: int
-        ) -> tuple[int, tuple[np.ndarray]]:
+        ) -> tuple[int, Any]:
             end_index = start_index + batch_size
-            end_index = min(end_index, total_size)
             return (end_index - start_index), callable(
                 *[
                     (
@@ -199,7 +256,12 @@ class AutoBatchSize(ABC):
         results = None
         returned_dict = None
         while index < total_size:
-            n_batch, result = self.execute(execute_with_batch_size, index, natoms)
+            n_batch, result = self.execute(
+                execute_with_batch_size,
+                index,
+                natoms,
+                max_nframes=total_size - index,
+            )
             if n_batch == 0:
                 continue
             returned_dict = (
@@ -209,7 +271,7 @@ class AutoBatchSize(ABC):
                 result = (result,) if not isinstance(result, tuple) else result
             index += n_batch
 
-            def append_to_list(res_list, res):
+            def append_to_list(res_list: list[Any], res: Any) -> list[Any]:
                 if n_batch:
                     res_list.append(res)
                 return res_list
@@ -223,7 +285,7 @@ class AutoBatchSize(ABC):
         assert results is not None
         assert returned_dict is not None
 
-        def concate_result(r):
+        def concate_result(r: list[Any]) -> Any:
             if array_api_compat.is_array_api_obj(r[0]):
                 xp = array_api_compat.array_namespace(r[0])
                 ret = xp.concat(r, axis=0)
@@ -240,13 +302,22 @@ class AutoBatchSize(ABC):
             return ret
 
         if not returned_dict:
-            r_list = [concate_result(r) for r in zip(*results)]
+            r_list = [concate_result(r) for r in zip(*results, strict=True)]
             r = tuple(r_list)
             if len(r) == 1:
                 # avoid returning tuple if callable doesn't return tuple
                 r = r[0]
         else:
             r = {kk: concate_result(vv) for kk, vv in results.items()}
+        # Retry-mode callers discard all hook outputs on OOM and restart this
+        # entire input. Probing a known failure mid-pass could restart forever.
+        # Defer that probe until the pass is complete, for the next invocation.
+        if (
+            self._auto_growth
+            and self.oom_retry_mode
+            and self._successful_batches >= self._reprobe_interval
+        ):
+            self._grow_batch_size(0, allow_reprobe=True)
         return r
 
     @abstractmethod
@@ -273,3 +344,24 @@ class AutoBatchSize(ABC):
         bool
             True if the exception is an OOM error
         """
+
+    def set_oom_retry_mode(self, enable: bool) -> None:
+        """Set OOM retry mode.
+
+        In OOM retry mode, an OOM during execution may reduce the current
+        batch size and raise :class:`RetrySignal` to indicate that execution
+        should be retried.
+
+        Callers that want all data to be re-executed must catch
+        :class:`RetrySignal` and restart the full evaluation themselves.
+        Recovery probes beyond a known failed size are deferred until
+        :meth:`execute_all` has assembled its complete result, for the next
+        invocation. Direct :meth:`execute` calls have no completion boundary
+        and therefore do not schedule those probes in retry mode.
+
+        Parameters
+        ----------
+        enable : bool
+            True to enable OOM retry mode
+        """
+        self.oom_retry_mode = enable

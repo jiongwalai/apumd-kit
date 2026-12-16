@@ -2,22 +2,24 @@
 import collections
 import logging
 import warnings
+from collections.abc import (
+    Callable,
+)
 from functools import (
     cached_property,
 )
+from types import (
+    SimpleNamespace,
+)
 from typing import (
     Any,
-    Optional,
-    Union,
 )
 
 import numpy as np
 
 import deepmd.utils.random as dp_random
 from deepmd.common import (
-    expand_sys_str,
     make_default_mesh,
-    rglob_sys_str,
 )
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -25,6 +27,25 @@ from deepmd.env import (
 from deepmd.utils.data import (
     DataRequirementItem,
     DeepmdData,
+)
+from deepmd.utils.data_config import (
+    DataConfig,
+    check_type_map_consistency,
+    resolve_data_groups,
+    resolve_data_sources,
+)
+from deepmd.utils.data_path import (
+    is_lmdb,
+)
+from deepmd.utils.data_path import process_systems as process_systems
+from deepmd.utils.data_sampling import (
+    data_child_seeds,
+)
+from deepmd.utils.data_sampling import prob_sys_size_ext as prob_sys_size_ext
+from deepmd.utils.data_sampling import process_sys_probs as process_sys_probs
+from deepmd.utils.data_sampling import (
+    system_probabilities,
+    uniform_sampling_weights,
 )
 from deepmd.utils.out_stat import (
     compute_stats_from_redu,
@@ -44,15 +65,15 @@ class DeepmdDataSystem:
         systems: list[str],
         batch_size: int,
         test_size: int,
-        rcut: Optional[float] = None,
+        rcut: float | None = None,
         set_prefix: str = "set",
         shuffle_test: bool = True,
-        type_map: Optional[list[str]] = None,
+        type_map: list[str] | None = None,
         optional_type_map: bool = True,
-        modifier=None,
-        trn_all_set=False,
-        sys_probs=None,
-        auto_prob_style="prob_sys_size",
+        modifier: Any | None = None,
+        trn_all_set: bool = False,
+        sys_probs: list[float] | None = None,
+        auto_prob_style: str = "prob_sys_size",
         sort_atoms: bool = True,
     ) -> None:
         """Constructor.
@@ -86,7 +107,7 @@ class DeepmdDataSystem:
                 automatically by the number of batches in the system.
         auto_prob_style : str
             Determine the probability of systems automatically. The method is assigned by this key and can be
-            - "prob_uniform"  : the probability all the systems are equal, namely 1.0/self.get_nsystems()
+            - "prob_uniform" : every system supplies the same sampled frame share.
             - "prob_sys_size" : the probability of a system is proportional to the number of batches in the system
             - "prob_sys_size;stt_idx:end_idx:weight;stt_idx:end_idx:weight;..." :
                                 the list of systems is divided into blocks. A block is specified by `stt_idx:end_idx:weight`,
@@ -152,6 +173,59 @@ class DeepmdDataSystem:
                 else:
                     raise RuntimeError("batch size must be specified for mixed systems")
                 self.batch_size = rule * np.ones(self.nsystems, dtype=int)
+            elif "max" == words[0]:
+                # Determine batch size so that batch_size * natoms <= rule, at least 1
+                if len(words) != 2:
+                    raise RuntimeError("batch size must be specified for max systems")
+                rule = int(words[1])
+                bs = []
+                for ii in self.data_systems:
+                    ni = ii.get_natoms()
+                    bsi = rule // ni
+                    if bsi == 0:
+                        bsi = 1
+                    bs.append(bsi)
+                self.batch_size = bs
+            elif "filter" == words[0]:
+                # Remove systems with natoms > rule, then set batch size like "max:rule"
+                if len(words) != 2:
+                    raise RuntimeError(
+                        "batch size must be specified for filter systems"
+                    )
+                rule = int(words[1])
+                filtered_data_systems = []
+                filtered_system_dirs = []
+                for sys_dir, data_sys in zip(
+                    self.system_dirs, self.data_systems, strict=True
+                ):
+                    if data_sys.get_natoms() <= rule:
+                        filtered_data_systems.append(data_sys)
+                        filtered_system_dirs.append(sys_dir)
+                if len(filtered_data_systems) == 0:
+                    raise RuntimeError(
+                        f"No system left after removing systems with more than {rule} atoms"
+                    )
+                if len(filtered_data_systems) != len(self.data_systems):
+                    warnings.warn(
+                        f"Remove {len(self.data_systems) - len(filtered_data_systems)} systems with more than {rule} atoms"
+                    )
+                self.data_systems = filtered_data_systems
+                self.system_dirs = filtered_system_dirs
+                self.nsystems = len(self.data_systems)
+                bs = []
+                for ii in self.data_systems:
+                    ni = ii.get_natoms()
+                    bsi = rule // ni
+                    if bsi == 0:
+                        bsi = 1
+                    bs.append(bsi)
+                self.batch_size = bs
+            elif words[0] == "mix":
+                raise RuntimeError(
+                    "the 'mix' batch_size rule packs frames of unequal atom "
+                    "count into one batch and is only available for LMDB "
+                    "datasets on the pt and pt_expt backends"
+                )
             else:
                 raise RuntimeError("unknown batch_size rule " + words[0])
         elif isinstance(self.batch_size, list):
@@ -179,7 +253,7 @@ class DeepmdDataSystem:
                 self.data_systems[ii].get_sys_numb_batch(self.batch_size[ii])
             )
             type_map_list.append(self.data_systems[ii].get_type_map())
-        self.type_map = self._check_type_map_consistency(type_map_list)
+        self.type_map = check_type_map_consistency(type_map_list)
 
         # ! altered by Marián Rynik
         # test size
@@ -224,7 +298,7 @@ class DeepmdDataSystem:
                     f"system {self.system_dirs[ii]} required test size is larger than the size of the dataset {chk_ret[0]} ({self.test_size[ii]} > {chk_ret[1]})"
                 )
 
-    def _load_test(self, ntests=-1) -> None:
+    def _load_test(self, ntests: int = -1) -> None:
         self.test_data = collections.defaultdict(list)
         for ii in range(self.nsystems):
             test_system_data = self.data_systems[ii].get_test(ntests=ntests)
@@ -241,7 +315,9 @@ class DeepmdDataSystem:
             for ii in range(self.nsystems)
         ]
 
-    def compute_energy_shift(self, rcond=None, key="energy"):
+    def compute_energy_shift(
+        self, rcond: float | None = None, key: str = "energy"
+    ) -> tuple[np.ndarray, np.ndarray]:
         sys_ener = []
         for ss in self.data_systems:
             sys_ener.append(ss.avg(key))
@@ -286,6 +362,7 @@ class DeepmdDataSystem:
                 output_natoms_for_type_sel=adict[kk].get(
                     "output_natoms_for_type_sel", False
                 ),
+                special_shape=adict[kk].get("special_shape"),
             )
 
     def add_data_requirements(
@@ -301,11 +378,12 @@ class DeepmdDataSystem:
         atomic: bool = False,
         must: bool = False,
         high_prec: bool = False,
-        type_sel: Optional[list[int]] = None,
+        type_sel: list[int] | None = None,
         repeat: int = 1,
         default: float = 0.0,
-        dtype: Optional[np.dtype] = None,
+        dtype: np.dtype | None = None,
         output_natoms_for_type_sel: bool = False,
+        special_shape: str | None = None,
     ) -> None:
         """Add a data item that to be loaded.
 
@@ -334,6 +412,8 @@ class DeepmdDataSystem:
             The dtype of data, overwrites `high_prec` if provided
         output_natoms_for_type_sel : bool
             If True and type_sel is True, the atomic dimension will be natoms instead of nsel
+        special_shape : str, optional
+            Name of a loader-defined non-standard shape contract.
         """
         for ii in self.data_systems:
             ii.add(
@@ -347,9 +427,10 @@ class DeepmdDataSystem:
                 default=default,
                 dtype=dtype,
                 output_natoms_for_type_sel=output_natoms_for_type_sel,
+                special_shape=special_shape,
             )
 
-    def reduce(self, key_out, key_in) -> None:
+    def reduce(self, key_out: str, key_in: str) -> None:
         """Generate a new item from the reduction of another atom.
 
         Parameters
@@ -366,27 +447,47 @@ class DeepmdDataSystem:
         return self.data_systems[ii].get_data_dict()
 
     def set_sys_probs(
-        self, sys_probs=None, auto_prob_style: str = "prob_sys_size"
+        self,
+        sys_probs: list[float] | None = None,
+        auto_prob_style: str = "prob_sys_size",
     ) -> None:
-        if sys_probs is None:
-            if auto_prob_style == "prob_uniform":
-                prob_v = 1.0 / float(self.nsystems)
-                probs = [prob_v for ii in range(self.nsystems)]
-            elif auto_prob_style[:13] == "prob_sys_size":
-                if auto_prob_style == "prob_sys_size":
-                    prob_style = f"prob_sys_size;0:{self.get_nsystems()}:1.0"
-                else:
-                    prob_style = auto_prob_style
-                probs = prob_sys_size_ext(
-                    prob_style, self.get_nsystems(), self.nbatches
-                )
-            else:
-                raise RuntimeError("Unknown auto prob style: " + auto_prob_style)
-        else:
-            probs = process_sys_probs(sys_probs, self.nbatches)
-        self.sys_probs = probs
+        self.sys_probs = system_probabilities(
+            self.nbatches,
+            sys_probs=sys_probs,
+            auto_prob=auto_prob_style,
+            batch_nframes=(
+                self.mean_batch_nframes
+                if sys_probs is None and auto_prob_style == "prob_uniform"
+                else None
+            ),
+        )
 
-    def get_batch(self, sys_idx: Optional[int] = None) -> dict:
+    @cached_property
+    def mean_batch_nframes(self) -> np.ndarray:
+        """Return native mean batch sizes for per-system selection."""
+        if self.mixed_systems:
+            return np.ones(self.nsystems, dtype=np.float64)
+        return np.asarray(
+            [
+                system.get_mean_batch_nframes(size)
+                for system, size in zip(self.data_systems, self.batch_size, strict=True)
+            ],
+            dtype=np.float64,
+        )
+
+    @cached_property
+    def uniform_sampling_mass(self) -> float:
+        """Return the summed systems-per-frame weights of the native streams."""
+        if self.mixed_systems:
+            return float(self.nsystems / self.batch_size[0])
+        return float(uniform_sampling_weights(self.mean_batch_nframes).sum())
+
+    @property
+    def uniform_nominal_mass(self) -> float:
+        """Return the systems-per-frame weight averaged over native passes."""
+        return self.uniform_sampling_mass
+
+    def get_batch(self, sys_idx: int | None = None) -> dict:
         # batch generation style altered by Ziyao Li:
         # one should specify the "sys_prob" and "auto_prob_style" params
         # via set_sys_prob() function. The sys_probs this function uses is
@@ -413,7 +514,64 @@ class DeepmdDataSystem:
             b_data = self.get_batch_mixed()
         return b_data
 
-    def get_batch_standard(self, sys_idx: Optional[int] = None) -> dict:
+    def state_dict(self) -> dict[str, Any]:
+        """Return logical sampling progress for all systems.
+
+        The caller must save the shared ``dp_random`` state separately,
+        once for all training and validation data sources.
+        """
+        return {
+            "version": 1,
+            "batch_size": [int(size) for size in self.batch_size],
+            "sys_probs": np.asarray(self.sys_probs).tolist(),
+            "mixed_systems": self.mixed_systems,
+            "pick_idx": int(self.pick_idx),
+            "systems": [data.state_dict() for data in self.data_systems],
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore progress without materializing any frame data."""
+        if state.get("version") != 1:
+            raise ValueError("Unsupported DeepmdDataSystem progress version")
+        if state.get("batch_size") != [int(size) for size in self.batch_size]:
+            raise ValueError("DeepmdDataSystem progress has different batch sizes")
+        try:
+            saved_probs = np.array(state.get("sys_probs"), dtype=float, copy=True)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "DeepmdDataSystem progress has invalid probabilities"
+            ) from error
+        if (
+            saved_probs.shape != (self.nsystems,)
+            or not np.all(np.isfinite(saved_probs))
+            or np.any(saved_probs < 0)
+            or not np.allclose(saved_probs, self.sys_probs, rtol=1e-12, atol=0)
+        ):
+            raise ValueError("DeepmdDataSystem progress has different probabilities")
+        if state.get("mixed_systems") != self.mixed_systems:
+            raise ValueError("DeepmdDataSystem progress has a different batching mode")
+        states = state.get("systems", [])
+        if len(states) != self.nsystems:
+            raise ValueError("DeepmdDataSystem progress has different systems")
+        pick_idx = state.get("pick_idx")
+        if type(pick_idx) is not int or not 0 <= pick_idx < self.nsystems:
+            raise ValueError("Invalid DeepmdDataSystem progress pick_idx")
+        # Validate every system before changing any reader's progress.
+        for data, data_state in zip(self.data_systems, states, strict=True):
+            data._validate_state_dict(data_state)
+        for data, data_state in zip(self.data_systems, states, strict=True):
+            data.load_state_dict(data_state)
+        # Tolerate recomputation roundoff, but retain the checkpoint's exact
+        # selection thresholds so the restored RNG resumes the same stream.
+        # Preserve an exactly matching dtype too: NumPy uses it to choose
+        # the tolerance for checking whether probabilities sum to one.
+        if np.array_equal(saved_probs, self.sys_probs):
+            saved_probs = np.array(self.sys_probs, copy=True)
+        self.sys_probs = saved_probs
+        self.pick_idx = pick_idx
+        self.__dict__.pop("test_data", None)
+
+    def get_batch_standard(self, sys_idx: int | None = None) -> dict:
         """Get a batch of data from the data systems in the standard way.
 
         Parameters
@@ -431,7 +589,6 @@ class DeepmdDataSystem:
         if sys_idx is not None:
             self.pick_idx = sys_idx
         else:
-            # prob = self._get_sys_probs(sys_probs, auto_prob_style)
             self.pick_idx = dp_random.choice(
                 np.arange(self.nsystems, dtype=np.int32), p=self.sys_probs
             )
@@ -500,7 +657,34 @@ class DeepmdDataSystem:
             if kk not in batch_data[0]:
                 continue
             b_data["find_" + kk] = batch_data[0]["find_" + kk]
-            if not vv["atomic"]:
+            if vv.get("special_shape") == "hessian" or kk == "hessian":
+                # A Hessian is a (3 * natoms, 3 * natoms) matrix, so neither
+                # branch below pads it correctly: concatenating raises on
+                # ragged systems and copying a flat prefix would scatter the
+                # rows. Embed each frame's block in the top-left corner of the
+                # padded square instead; the padded rows and columns stay zero
+                # and are dropped by the loss mask.
+                padded_dof = max_natoms * 3
+                merged = np.zeros(
+                    (len(batch_data), padded_dof, padded_dof),
+                    dtype=batch_data[0][kk].dtype,
+                )
+                for ii, bb in enumerate(batch_data):
+                    frame_dof = bb["natoms_vec"][0] * 3
+                    merged[ii, :frame_dof, :frame_dof] = bb[kk][0].reshape(
+                        frame_dof, frame_dof
+                    )
+                b_data[kk] = merged.reshape(len(batch_data), -1)
+            elif not vv["atomic"]:
+                if vv.get("special_shape") == "frame_major":
+                    extents = {bb[kk].shape[1:] for bb in batch_data}
+                    if len(extents) > 1:
+                        raise ValueError(
+                            f"The frame-major data {kk} has inconsistent "
+                            f"extents {sorted(extents)} across systems; "
+                            "mixed batching requires the same extent in "
+                            "every system"
+                        )
                 b_data[kk] = np.concatenate([bb[kk] for bb in batch_data], axis=0)
             else:
                 b_data[kk] = np.zeros(
@@ -512,7 +696,9 @@ class DeepmdDataSystem:
         return b_data
 
     # ! altered by Marián Rynik
-    def get_test(self, sys_idx: Optional[int] = None, n_test: int = -1):  # depreciated
+    def get_test(
+        self, sys_idx: int | None = None, n_test: int = -1
+    ) -> dict[str, np.ndarray]:  # depreciated
         """Get test data from the the data systems.
 
         Parameters
@@ -537,7 +723,7 @@ class DeepmdDataSystem:
         test_system_data["default_mesh"] = self.default_mesh[idx]
         return test_system_data
 
-    def get_sys_ntest(self, sys_idx=None):
+    def get_sys_ntest(self, sys_idx: int | None = None) -> int:
         """Get number of tests for the currently selected system,
         or one defined by sys_idx.
         """
@@ -570,6 +756,22 @@ class DeepmdDataSystem:
         """Get the batch size."""
         return self.batch_size
 
+    def get_batch_pass_length(self) -> int:
+        """Return the local sampling-pass length, including system probabilities.
+
+        NumPy data systems are replicated across ranks, so a reader's pass
+        length is independent of the distributed optimizer's world size.
+        """
+        from deepmd.dpmodel.utils.training_utils import (
+            compute_total_numb_batch,
+        )
+
+        return compute_total_numb_batch(self.nbatches, self.sys_probs)
+
+    def get_epoch_batch_counts(self, world_size: int) -> np.ndarray:
+        """Return optimizer workloads for the replicated NumPy data reader."""
+        return np.asarray(self.nbatches, dtype=np.float64) / world_size
+
     def print_summary(self, name: str) -> None:
         print_summary(
             name,
@@ -582,7 +784,7 @@ class DeepmdDataSystem:
             [ii.pbc for ii in self.data_systems],
         )
 
-    def _make_auto_bs(self, rule):
+    def _make_auto_bs(self, rule: int) -> list[int]:
         bs = []
         for ii in self.data_systems:
             ni = ii.get_natoms()
@@ -593,7 +795,7 @@ class DeepmdDataSystem:
         return bs
 
     # ! added by Marián Rynik
-    def _make_auto_ts(self, percent):
+    def _make_auto_ts(self, percent: float) -> list[int]:
         ts = []
         for ii in range(self.nsystems):
             ni = self.batch_size[ii] * self.nbatches[ii]
@@ -602,24 +804,8 @@ class DeepmdDataSystem:
 
         return ts
 
-    def _check_type_map_consistency(self, type_map_list):
-        ret = []
-        for ii in type_map_list:
-            if ii is not None:
-                min_len = min([len(ii), len(ret)])
-                for idx in range(min_len):
-                    if ii[idx] != ret[idx]:
-                        raise RuntimeError(
-                            f"Inconsistent type map: {ret!s} {ii!s} in different data systems. "
-                            "If you didn't set model/type_map, please set it, "
-                            "since the type map of the model cannot be decided by data."
-                        )
-                if len(ii) > len(ret):
-                    ret = ii
-        return ret
 
-
-def _format_name_length(name, width):
+def _format_name_length(name: str, width: int) -> str:
     if len(name) <= width:
         return "{: >{}}".format(name, width)
     else:
@@ -637,6 +823,7 @@ def print_summary(
     nbatches: list[int],
     sys_probs: list[float],
     pbc: list[bool],
+    e_max: list[int] | None = None,
 ) -> None:
     """Print summary of systems.
 
@@ -658,118 +845,83 @@ def print_summary(
         The probabilities
     pbc : list of bool
         The periodic boundary conditions
+    e_max : list of int, optional
+        The maximal number of valid edges per frame for each system.
     """
     # width 65
     sys_width = 42
     log.info(
-        f"---Summary of DataSystem: {name:13s}-----------------------------------------------"
+        f"---Summary of DataSystem: {name.capitalize():13s}-----------------------------------------------"
     )
-    log.info("found %d system(s):", nsystems)
-    log.info(
-        "%s  %6s  %6s  %6s  %9s  %3s",
-        _format_name_length("system", sys_width),
-        "natoms",
-        "bch_sz",
-        "n_bch",
-        "prob",
-        "pbc",
-    )
-    for ii in range(nsystems):
+    log.info("Found %d System(s):", nsystems)
+    use_e_max = e_max is not None and len(e_max) == nsystems
+    if use_e_max:
+        emax_width = max(5, len(str(max(e_max))))
         log.info(
-            "%s  %6d  %6d  %6d  %9.3e  %3s",
-            _format_name_length(system_dirs[ii], sys_width),
-            natoms[ii],
-            batch_size[ii],
-            nbatches[ii],
-            sys_probs[ii],
-            "T" if pbc[ii] else "F",
+            "%s  %-6s  %-*s  %-6s  %-6s  %-9s  %-3s",
+            _format_name_length("system", sys_width),
+            "natoms",
+            emax_width,
+            "e_max",
+            "bch_sz",
+            "n_bch",
+            "prob",
+            "pbc",
         )
+    else:
+        log.info(
+            "%s  %-6s  %-6s  %-6s  %-9s  %-3s",
+            _format_name_length("system", sys_width),
+            "natoms",
+            "bch_sz",
+            "n_bch",
+            "prob",
+            "pbc",
+        )
+    for ii in range(nsystems):
+        if use_e_max:
+            log.info(
+                "%s  %6d  %*d  %6d  %6d  %9.3e  %3s",
+                _format_name_length(system_dirs[ii], sys_width),
+                natoms[ii],
+                emax_width,
+                e_max[ii],
+                batch_size[ii],
+                nbatches[ii],
+                sys_probs[ii],
+                "T" if pbc[ii] else "F",
+            )
+        else:
+            log.info(
+                "%s  %6d  %6d  %6d  %9.3e  %3s",
+                _format_name_length(system_dirs[ii], sys_width),
+                natoms[ii],
+                batch_size[ii],
+                nbatches[ii],
+                sys_probs[ii],
+                "T" if pbc[ii] else "F",
+            )
     log.info(
         "--------------------------------------------------------------------------------------"
     )
 
 
-def process_sys_probs(sys_probs, nbatch):
-    sys_probs = np.array(sys_probs)
-    type_filter = sys_probs >= 0
-    assigned_sum_prob = np.sum(type_filter * sys_probs)
-    # 1e-8 is to handle floating point error; See #1917
-    assert assigned_sum_prob <= 1.0 + 1e-8, (
-        "the sum of assigned probability should be less than 1"
-    )
-    rest_sum_prob = 1.0 - assigned_sum_prob
-    if not np.isclose(rest_sum_prob, 0):
-        rest_nbatch = (1 - type_filter) * nbatch
-        rest_prob = rest_sum_prob * rest_nbatch / np.sum(rest_nbatch)
-        ret_prob = rest_prob + type_filter * sys_probs
-    else:
-        ret_prob = sys_probs
-    assert np.isclose(np.sum(ret_prob), 1), "sum of probs should be 1"
-    return ret_prob
-
-
-def prob_sys_size_ext(keywords, nsystems, nbatch):
-    block_str = keywords.split(";")[1:]
-    block_stt = []
-    block_end = []
-    block_weights = []
-    for ii in block_str:
-        stt = int(ii.split(":")[0])
-        end = int(ii.split(":")[1])
-        weight = float(ii.split(":")[2])
-        assert weight >= 0, "the weight of a block should be no less than 0"
-        block_stt.append(stt)
-        block_end.append(end)
-        block_weights.append(weight)
-    nblocks = len(block_str)
-    block_probs = np.array(block_weights) / np.sum(block_weights)
-    sys_probs = np.zeros([nsystems], dtype=np.float64)
-    for ii in range(nblocks):
-        nbatch_block = nbatch[block_stt[ii] : block_end[ii]]
-        tmp_prob = [float(i) for i in nbatch_block] / np.sum(nbatch_block)
-        sys_probs[block_stt[ii] : block_end[ii]] = tmp_prob * block_probs[ii]
-    return sys_probs
-
-
-def process_systems(
-    systems: Union[str, list[str]], patterns: Optional[list[str]] = None
-) -> list[str]:
-    """Process the user-input systems.
-
-    If it is a single directory, search for all the systems in the directory.
-    Check if the systems are valid.
-
-    Parameters
-    ----------
-    systems : str or list of str
-        The user-input systems
-    patterns : list of str, optional
-        The patterns to match the systems, by default None
-
-    Returns
-    -------
-    list of str
-        The valid systems
-    """
-    if isinstance(systems, str):
-        if patterns is None:
-            systems = expand_sys_str(systems)
-        else:
-            systems = rglob_sys_str(systems, patterns)
-    elif isinstance(systems, list):
-        systems = systems.copy()
-    return systems
-
-
 def get_data(
-    jdata: dict[str, Any], rcut, type_map, modifier, multi_task_mode=False
-) -> DeepmdDataSystem:
-    """Get the data system.
+    jdata: DataConfig,
+    rcut: float,
+    type_map: list[str] | None,
+    modifier: Any | None,
+    multi_task_mode: bool = False,
+    *,
+    lmdb_factory: Callable[[str, int | str, str | None], Any] | None = None,
+    seed: int | None = None,
+) -> Any:
+    """Build native data readers and compose independently configured groups.
 
     Parameters
     ----------
     jdata
-        The json data
+        A data dictionary or a nonempty list of group dictionaries.
     rcut
         The cut-off radius, not used
     type_map
@@ -778,33 +930,121 @@ def get_data(
         The data modifier
     multi_task_mode
         If in multi task mode
+    lmdb_factory
+        Optional backend adapter accepting an LMDB path, batch size, and
+        internal auto-probability rule. Without it, only NPY/HDF5 sources
+        are discovered.
+    seed
+        Seed for group selection. If omitted, draws from the shared training
+        random generator seed the group-selection streams.
 
     Returns
     -------
-    DeepmdDataSystem
-        The data system
+    object
+        A native data system for a single source, or a grouped data system
+        with the same batch, statistics, and sampling-metadata interface.
     """
-    systems = jdata["systems"]
-    rglob_patterns = jdata.get("rglob_patterns", None)
-    systems = process_systems(systems, patterns=rglob_patterns)
-
-    batch_size = jdata["batch_size"]
-    sys_probs = jdata.get("sys_probs", None)
-    auto_prob = jdata.get("auto_prob", "prob_sys_size")
-    optional_type_map = not multi_task_mode
-
-    data = DeepmdDataSystem(
-        systems=systems,
-        batch_size=batch_size,
-        test_size=1,  # to satisfy the old api
-        shuffle_test=True,  # to satisfy the old api
-        rcut=rcut,
-        type_map=type_map,
-        optional_type_map=optional_type_map,
-        modifier=modifier,
-        trn_all_set=True,  # sample from all sets
-        sys_probs=sys_probs,
-        auto_prob_style=auto_prob,
+    from deepmd.utils.data_group import (
+        GroupedDataSystem,
     )
 
-    return data
+    groups = resolve_data_groups(
+        jdata, formats=("deepmd", "lmdb") if lmdb_factory is not None else ("deepmd",)
+    )
+    needs_composition = len(groups) > 1 or any(
+        len(group.systems) > 1 and any(is_lmdb(path) for path in group.systems)
+        for group in groups
+    )
+    seeds = (
+        iter(data_child_seeds(seed, len(groups) + 1)) if needs_composition else iter(())
+    )
+    group_sources = []
+    for group in groups:
+        sources = resolve_data_sources(group)
+        has_lmdb = any(source.format == "lmdb" for source in sources)
+        children = []
+        for source in sources:
+            if source.format == "deepmd":
+                child = DeepmdDataSystem(
+                    systems=list(source.systems),
+                    batch_size=source.batch_size,
+                    test_size=1,
+                    shuffle_test=True,
+                    rcut=rcut,
+                    type_map=type_map,
+                    optional_type_map=not multi_task_mode,
+                    modifier=modifier,
+                    trn_all_set=True,
+                    sys_probs=group.sys_probs if not has_lmdb else None,
+                    auto_prob_style=group.auto_prob or "prob_sys_size",
+                )
+            else:
+                assert lmdb_factory is not None
+                child = lmdb_factory(
+                    source.systems[0], source.batch_size, group.auto_prob
+                )
+            children.append(child)
+        group_sources.append(children)
+
+    sources = [source for children in group_sources for source in children]
+    numpy_sources = [
+        source for source in sources if isinstance(source, DeepmdDataSystem)
+    ]
+    if len({source.mixed_type for source in numpy_sources}) > 1:
+        raise ValueError("All NumPy data systems must agree on mixed_type.")
+    ntypes = max(source.get_ntypes() for source in sources)
+    for source in numpy_sources:
+        source.sys_ntypes = ntypes
+        source.natoms_vec = [
+            system.get_natoms_vec(ntypes).astype(int) for system in source.data_systems
+        ]
+    datasets = [
+        (
+            children[0]
+            if len(children) == 1
+            else GroupedDataSystem(
+                children,
+                [None] * len(children),
+                seed=next(seeds),
+                uniform=group.auto_prob == "prob_uniform",
+            )
+        )
+        for group, children in zip(groups, group_sources, strict=True)
+    ]
+    return (
+        datasets[0]
+        if len(datasets) == 1
+        else GroupedDataSystem(
+            datasets, [group.prob for group in groups], seed=next(seeds)
+        )
+    )
+
+
+def get_neighbor_stat_data(jdata: DataConfig, type_map: list[str] | None) -> Any:
+    """Expose every discovered source to backend neighbor-statistic kernels."""
+    sources = []
+    for group in resolve_data_groups(jdata):
+        for source in resolve_data_sources(group):
+            if source.format == "deepmd":
+                sources.append(
+                    DeepmdDataSystem(
+                        list(source.systems),
+                        source.batch_size,
+                        1,
+                        type_map=type_map,
+                        trn_all_set=True,
+                    )
+                )
+            else:
+                from deepmd.dpmodel.utils.lmdb_data import (
+                    make_neighbor_stat_data,
+                )
+
+                sources.append(make_neighbor_stat_data(source.systems[0], type_map))
+    return SimpleNamespace(
+        data_systems=[system for source in sources for system in source.data_systems],
+        system_dirs=[path for source in sources for path in source.system_dirs],
+        mixed_type=any(source.mixed_type for source in sources),
+        get_ntypes=lambda: max(source.get_ntypes() for source in sources),
+        get_batch=lambda: None,
+    )

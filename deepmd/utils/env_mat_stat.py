@@ -8,10 +8,8 @@ from collections import (
     defaultdict,
 )
 from collections.abc import (
+    Callable,
     Iterator,
-)
-from typing import (
-    Optional,
 )
 
 import numpy as np
@@ -28,7 +26,7 @@ class StatItem:
 
     Parameters
     ----------
-    number : int
+    number : float
         The total size of given array.
     sum : float
         The sum value of the matrix.
@@ -36,7 +34,9 @@ class StatItem:
         The sum squared value of the matrix.
     """
 
-    def __init__(self, number: int = 0, sum: float = 0, squared_sum: float = 0) -> None:
+    def __init__(
+        self, number: float = 0, sum: float = 0, squared_sum: float = 0
+    ) -> None:
         self.number = number
         self.sum = sum
         self.squared_sum = squared_sum
@@ -46,6 +46,13 @@ class StatItem:
             number=self.number + other.number,
             sum=self.sum + other.sum,
             squared_sum=self.squared_sum + other.squared_sum,
+        )
+
+    def __mul__(self, scalar: float) -> "StatItem":
+        return StatItem(
+            number=self.number * scalar,
+            sum=self.sum * scalar,
+            squared_sum=self.squared_sum * scalar,
         )
 
     def compute_avg(self, default: float = 0) -> float:
@@ -83,8 +90,12 @@ class StatItem:
         if self.number == 0:
             return default
         val = np.sqrt(
-            self.squared_sum / self.number
-            - np.multiply(self.sum / self.number, self.sum / self.number)
+            np.clip(
+                self.squared_sum / self.number
+                - np.multiply(self.sum / self.number, self.sum / self.number),
+                a_min=0,
+                a_max=None,
+            )
         )
         if np.abs(val) < protection:
             val = protection
@@ -127,6 +138,10 @@ class EnvMatStat(ABC):
             The statistics of the environment matrix.
         """
 
+    def get_stat_keys(self) -> list[str]:
+        """Get the dataset names required for a complete statistics cache."""
+        return []
+
     def save_stats(self, path: DPPath) -> None:
         """Save the statistics of the environment matrix.
 
@@ -160,25 +175,52 @@ class EnvMatStat(ABC):
             )
 
     def load_or_compute_stats(
-        self, data: list[dict[str, np.ndarray]], path: Optional[DPPath] = None
+        self,
+        data: (Callable[[], list[dict[str, np.ndarray]]] | list[dict[str, np.ndarray]]),
+        path: DPPath | None = None,
     ) -> None:
         """Load the statistics of the environment matrix if it exists, otherwise compute and save it.
 
         Parameters
         ----------
+        data : Callable or list[dict[str, np.ndarray]]
+            The environment-matrix data or a lazy callable that returns it.
         path : DPPath
             The path to load the statistics of the environment matrix.
-        data : list[dict[str, np.ndarray]]
-            The environment matrix.
+
+        Raises
+        ------
+        FileNotFoundError
+            If a read-only cache is missing its statistics group or any
+            required dataset.
         """
-        if path is not None and path.is_dir():
+        cache_exists = path is not None and path.is_dir()
+        missing = (
+            [key for key in self.get_stat_keys() if not (path / key).is_file()]
+            if cache_exists
+            else []
+        )
+        if cache_exists and not missing:
             self.load_stats(path)
             log.info(f"Load stats from {path}.")
-        else:
-            self.compute_stats(data)
-            if path is not None:
-                self.save_stats(path)
-                log.info(f"Save stats to {path}.")
+            return
+        if path is not None and getattr(path, "mode", None) == "r":
+            if not cache_exists:
+                raise FileNotFoundError(
+                    f"Read-only statistics cache {path} is missing the required "
+                    "environment statistics group."
+                )
+            missing_items = ", ".join(repr(item) for item in missing)
+            raise FileNotFoundError(
+                f"Read-only statistics cache {path} is missing required "
+                f"environment statistics item(s): {missing_items}."
+            )
+
+        sampled = data() if callable(data) else data
+        self.compute_stats(sampled)
+        if path is not None:
+            self.save_stats(path)
+            log.info(f"Save stats to {path}.")
 
     def get_avg(self, default: float = 0) -> dict[str, float]:
         """Get the average of the environment matrix.

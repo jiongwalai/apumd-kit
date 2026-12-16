@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     TYPE_CHECKING,
-    Optional,
-    Union,
 )
 
 import numpy as np
 
+from deepmd.dpmodel.array_api import (
+    Array,
+)
 from deepmd.dpmodel.common import (
     DEFAULT_PRECISION,
     to_numpy_array,
 )
 from deepmd.dpmodel.fitting.invar_fitting import (
     InvarFitting,
+)
+from deepmd.dpmodel.output_def import (
+    FittingOutputDef,
+    OutputVariableDef,
 )
 
 if TYPE_CHECKING:
@@ -27,6 +32,12 @@ from deepmd.utils.version import (
 
 @InvarFitting.register("dos")
 class DOSFittingNet(InvarFitting):
+    # Compose rather than replace the base documentation so AutoAPI/numpydoc
+    # retains the fitting equations and complete Parameters section.
+    __doc__ = r"""Fit DOS vectors :math:`\mathbf D_i=F_\theta(\mathcal D_i)`.
+
+        """ + (InvarFitting.__doc__ or "")
+
     def __init__(
         self,
         ntypes: int,
@@ -37,15 +48,17 @@ class DOSFittingNet(InvarFitting):
         numb_fparam: int = 0,
         numb_aparam: int = 0,
         dim_case_embd: int = 0,
-        bias_dos: Optional[np.ndarray] = None,
-        rcond: Optional[float] = None,
-        trainable: Union[bool, list[bool]] = True,
+        bias_dos: Array | None = None,
+        rcond: float | None = None,
+        trainable: bool | list[bool] = True,
         activation_function: str = "tanh",
         precision: str = DEFAULT_PRECISION,
         mixed_types: bool = False,
         exclude_types: list[int] = [],
-        type_map: Optional[list[str]] = None,
-        seed: Optional[Union[int, list[int]]] = None,
+        vacuum_ref: bool = False,
+        type_map: list[str] | None = None,
+        seed: int | list[int] | None = None,
+        default_fparam: list | None = None,
     ) -> None:
         if bias_dos is not None:
             self.bias_dos = bias_dos
@@ -68,14 +81,30 @@ class DOSFittingNet(InvarFitting):
             precision=precision,
             mixed_types=mixed_types,
             exclude_types=exclude_types,
+            vacuum_ref=vacuum_ref,
             type_map=type_map,
             seed=seed,
+            default_fparam=default_fparam,
+        )
+
+    def output_def(self) -> FittingOutputDef:
+        return FittingOutputDef(
+            [
+                OutputVariableDef(
+                    self.var_name,
+                    [self.dim_out],
+                    reducible=True,
+                    r_differentiable=False,
+                    c_differentiable=False,
+                ),
+                *self._middle_output_def(),
+            ]
         )
 
     @classmethod
     def deserialize(cls, data: dict) -> "GeneralFitting":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 3, 1)
+        check_version_compatibility(data.pop("@version", 1), 5, 1)
         data["numb_dos"] = data.pop("dim_out")
         data.pop("tot_ener_zero", None)
         data.pop("var_name", None)
