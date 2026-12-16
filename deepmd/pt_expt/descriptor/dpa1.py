@@ -599,6 +599,12 @@ class DescrptDPA1(DescrptDPA1DP):
 
         if apumd_quantize_active():
             return quantize_forward(self, nlist, coord_ext, atype_ext)
+        if getattr(self.se_atten, "_apumd_pad_slots", False):
+            # The empty neighbor slots of the TF backend are carried by the
+            # dpmodel reference only; the fused dense paths do not have them.
+            return DescrptDPA1DP.call.__wrapped__(
+                self, coord_ext, atype_ext, nlist, mapping
+            )
         # Compressed descriptors take the tabulated dense path.
         if self.compress:
             return self._call_compressed(coord_ext, atype_ext, nlist)
@@ -647,7 +653,12 @@ class DescrptDPA1(DescrptDPA1DP):
         # Fused kernels apply to inference with a type embedding; backend
         # capability is decided by :meth:`_fused_eligible`, and this method only
         # routes among the eligible implementations.
-        fused = not self.training and type_embedding is not None
+        fused = (
+            not self.training
+            and type_embedding is not None
+            # the empty neighbor slots of the TF backend live in the references
+            and not getattr(self.se_atten, "_apumd_pad_slots", False)
+        )
         # CUDA consumes the fp64 leaf directly. Eligibility already encodes the
         # compressed / MLP rule split; dispatch selects the matching kernel.
         cuda_graph_eligible = not self.geo_compress or _has_graph_fields(
@@ -1097,6 +1108,11 @@ class DescrptDPA1(DescrptDPA1DP):
         )
         gr.index_add_(0, dst, outer)
         gr = gr / se.nnei
+        if getattr(se, "_apumd_pad_slots", False):
+            n_pad = se.nnei - gr.new_zeros(n_total).index_add_(
+                0, dst, graph.edge_mask.to(gr.dtype)
+            )
+            gr = gr + se.apumd_pad_moment()[atype.clamp_min(0)] * n_pad[:, None, None]
         gr_perm = gr.permute(0, 2, 1)
         rot_mat = gr_perm[:, :, 1:4]
         gr_sub = gr[:, :, : se.axis_neuron]

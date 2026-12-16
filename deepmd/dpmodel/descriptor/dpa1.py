@@ -437,6 +437,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         # consistent with argcheck, not used though
         apumd_enable: bool = False,
         apumd_two_side_strip: bool = False,
+        apumd_pad_slots: bool = False,
     ) -> None:
         ## seed, uniform_seed, not included.
         # Ensure compatibility with the deprecated stripped_type_embedding option.
@@ -484,6 +485,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             lmax=lmax,
             apumd_enable=apumd_enable,
             apumd_two_side_strip=apumd_two_side_strip,
+            apumd_pad_slots=apumd_pad_slots,
         )
         self.use_econf_tebd = use_econf_tebd
         self.use_tebd_bias = use_tebd_bias
@@ -1200,6 +1202,8 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         if obj._apumd_enable or obj._apumd_force_two_side_strip:
             data["apumd_enable"] = obj._apumd_enable
             data["apumd_two_side_strip"] = obj._apumd_force_two_side_strip
+        if getattr(obj, "_apumd_pad_slots", False):
+            data["apumd_pad_slots"] = True
         if obj.lmax != 1:
             data["lmax"] = obj.lmax
             data["@variables"]["degree_gain_raw"] = to_numpy_array(
@@ -1448,6 +1452,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         # consistent with argcheck, not used though
         apumd_enable: bool = False,
         apumd_two_side_strip: bool = False,
+        apumd_pad_slots: bool = False,
     ) -> None:
         self.rcut = rcut
         self.rcut_smth = rcut_smth
@@ -1471,6 +1476,17 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         self.type_one_side = type_one_side
         self._apumd_enable = bool(apumd_enable)
         self._apumd_force_two_side_strip = bool(apumd_two_side_strip)
+        # The empty neighbor slots of the TF backend (``apumd_pad_slots``): a
+        # TF-APUMD graph evaluates every slot of the neighbor list, and a
+        # slot beyond the real neighbors of a center adds the environment of
+        # a raw zero, -avg / std, paired with the output of the geometric
+        # net there, to the moment. A PT training has no such term.
+        self._apumd_pad_slots = bool(apumd_pad_slots)
+        if self._apumd_pad_slots and not (self._apumd_enable and smooth):
+            raise ValueError(
+                "apumd_pad_slots is defined for an APUMD descriptor with a "
+                "smooth type-embedding switch only"
+            )
         self.attn = attn
         self.attn_layer = attn_layer
         self.attn_dotr = attn_dotr
@@ -1729,6 +1745,30 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         # nfnl x nnei x ng
         gg = self.embeddings_strip[embedding_idx].call(ss)
         return gg
+
+    def apumd_pad_moment(self) -> Array:
+        """The moment row an empty neighbor slot adds, per center type.
+
+        ``(ntypes, 4, ng)``: the environment of a raw zero -- the padding
+        value of the TF backend, ``-avg / std`` once normalized -- scaled by
+        ``1 / nnei`` and paired with the output of the geometric net there.
+        A padded slot carries no switch, so the type-pair gate leaves the
+        output unscaled. Defined for a descriptor with ``apumd_pad_slots``.
+        """
+        xp = array_api_compat.array_namespace(self.mean)
+        # ntypes x 4
+        pad_env = -self.mean[:, 0, :] / self.stddev[:, 0, :]
+        # the net reads (rows, nnei, features)
+        pad_gg = self.cal_g(pad_env[:, None, :1], 0)[:, 0, :]
+        return pad_env[:, :, None] / self.nnei * pad_gg[:, None, :]
+
+    def _apumd_pad_addend(self, n_pad: Array, center_type: Array) -> Array:
+        """The moment ``n_pad`` empty slots add to each center: (rows, 4, ng)."""
+        xp = array_api_compat.array_namespace(self.mean)
+        # the moment of this block is (rows, ng, 4); the padding row comes
+        # as (types, 4, ng)
+        row = xp.permute_dims(self.apumd_pad_moment(), (0, 2, 1))
+        return row[center_type] * n_pad[:, None, None]
 
     def enable_compression(
         self,
@@ -2017,6 +2057,16 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             gr = xp.permute_dims(geo_gr, (0, 2, 1))
             g2 = None
         gr /= self.nnei
+        if self._apumd_pad_slots:
+            # Every slot of the dense list beyond the real neighbors of the
+            # center adds its row, as the TF backend evaluates them.
+            n_pad = self.nnei - xp.sum(xp.astype(valid_edge, gr.dtype), axis=1)
+            # the center types come as (frames, atoms) here; the rows of the
+            # moment as (frames * atoms)
+            center_type = xp.reshape(
+                xp.where(atype >= 0, atype, xp.zeros_like(atype)), (-1,)
+            )
+            gr = gr + self._apumd_pad_addend(n_pad, center_type)
         gr1 = gr[:, : self.axis_neuron, :]
         if self.lmax > 1:
             degree_weights = build_dpa1_degree_weights(
@@ -2194,6 +2244,16 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         outer = gg[:, :, None] * moment_basis[:, None, :]  # (E, ng, moment_dim)
         # neighbor-axis reduction -> segment_sum over centers; divide by nnei
         gr = segment_sum(outer, dst, n_total) / self.nnei
+        if self._apumd_pad_slots:
+            # The slots the TF backend would hold beyond the real edges of
+            # the center; an excluded edge is not a real neighbor either.
+            n_pad = self.nnei - xp.reshape(
+                segment_sum(
+                    xp.astype(graph.edge_mask[:, None], gr.dtype), dst, n_total
+                ),
+                (-1,),
+            )
+            gr = gr + self._apumd_pad_addend(n_pad, safe_real_atype)
         gr1 = gr[:, : self.axis_neuron, :]
         if self.lmax > 1:
             degree_weights = build_dpa1_degree_weights(
@@ -2479,6 +2539,8 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         if obj._apumd_enable or obj._apumd_force_two_side_strip:
             data["apumd_enable"] = obj._apumd_enable
             data["apumd_two_side_strip"] = obj._apumd_force_two_side_strip
+        if getattr(obj, "_apumd_pad_slots", False):
+            data["apumd_pad_slots"] = True
         if obj.lmax != 1:
             data["lmax"] = obj.lmax
             data["@variables"]["degree_gain_raw"] = to_numpy_array(
