@@ -9,6 +9,9 @@
 #include <string>
 
 #include "AtomMap.h"
+#ifndef BUILD_TENSORFLOW
+#include "BackendPlugin.h"
+#endif
 #include "device.h"
 #if defined(_WIN32)
 #if defined(_WIN32_WINNT)
@@ -181,13 +184,22 @@ void deepmd::select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
   nloc_real = nall_real - nghost_real;
   dcoord.resize(static_cast<size_t>(nframes) * nall_real * 3);
   datype.resize(nall_real);
-  // fwd map
-  select_map<VALUETYPE>(dcoord, dcoord_, fwd_map, 3, nframes, nall_real, nall);
+  // Coordinate buffers can contain an extended atom set while aparam keeps
+  // the caller's original atom stride (for example DeepSpin virtual atoms).
+  // Infer the coordinate stride from its own frame-major buffer instead of
+  // reusing the aparam atom count supplied through ``nall``.
+  const int coord_nall = dcoord_.size() / static_cast<size_t>(nframes) / 3;
+  assert(static_cast<size_t>(nframes) * coord_nall * 3 == dcoord_.size());
+  select_map<VALUETYPE>(dcoord, dcoord_, fwd_map, 3, nframes, nall_real,
+                        coord_nall);
   select_map<int>(datype, datype_, fwd_map, 1);
   // aparam
   if (daparam > 0) {
+    // Atomic parameters store ``daparam`` consecutive components per atom.
+    // Keep the allocation consistent with the stride passed to ``select_map``
+    // below so every remapped component has a valid destination element.
     aparam.resize(static_cast<size_t>(nframes) *
-                  (aparam_nall ? nall_real : nloc_real));
+                  (aparam_nall ? nall_real : nloc_real) * daparam);
     select_map<VALUETYPE>(aparam, aparam_, fwd_map, daparam, nframes,
                           (aparam_nall ? nall_real : nloc_real),
                           (aparam_nall ? nall : (nall - nghost)));
@@ -232,18 +244,76 @@ template void deepmd::select_real_atoms_coord<float>(
     const int& nall,
     const bool aparam_nall);
 
+void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
+                                 std::vector<int>& new_sendnum,
+                                 std::vector<int>& new_recvnum,
+                                 const InputNlist& lmp_list,
+                                 const std::vector<int>& fwd_map) {
+  int nswap = lmp_list.nswap;
+  new_sendlist.resize(nswap);
+  new_sendnum.resize(nswap);
+  new_recvnum.resize(nswap);
+
+  for (int s = 0; s < nswap; ++s) {
+    int orig_sendnum = lmp_list.sendnum[s];
+    new_sendlist[s].clear();
+    new_sendlist[s].reserve(orig_sendnum);
+
+    for (int k = 0; k < orig_sendnum; ++k) {
+      int orig_idx = lmp_list.sendlist[s][k];
+      int real_idx = fwd_map[orig_idx];
+      if (real_idx >= 0) {
+        new_sendlist[s].push_back(real_idx);
+      }
+    }
+    new_sendnum[s] = static_cast<int>(new_sendlist[s].size());
+
+    // Independently compute recvnum using firstrecv range.
+    // In MPI, sendnum and recvnum are independent per process.
+    int firstrecv = lmp_list.firstrecv[s];
+    int orig_recvnum = lmp_list.recvnum[s];
+    int recv_count = 0;
+    for (int k = 0; k < orig_recvnum; ++k) {
+      int orig_idx = firstrecv + k;
+      if (fwd_map[orig_idx] >= 0) {
+        ++recv_count;
+      }
+    }
+    new_recvnum[s] = recv_count;
+  }
+}
+
+std::vector<std::intptr_t> deepmd::pack_comm_sendlist_pointers(
+    int* const* sendlist, int nswap) {
+  std::vector<std::intptr_t> pointer_addresses;
+  pointer_addresses.reserve(nswap);
+  for (int iswap = 0; iswap < nswap; ++iswap) {
+    pointer_addresses.push_back(
+        reinterpret_cast<std::intptr_t>(sendlist[iswap]));
+  }
+  return pointer_addresses;
+}
+
 void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
                                                const int natoms) {
   int inum = natoms >= 0 ? natoms : inlist.inum;
   ilist.resize(inum);
   jlist.resize(inum);
-  memcpy(&ilist[0], inlist.ilist, inum * sizeof(int));
+  // Guard against an empty subdomain (inum == 0) and atoms with zero
+  // neighbours (jnum == 0): `&vec[0]` is undefined behaviour for an
+  // empty vector and libstdc++ debug-mode asserts on it. Use data()
+  // and skip the copy when the count is zero.
+  if (inum > 0) {
+    memcpy(ilist.data(), inlist.ilist, inum * sizeof(int));
+  }
   for (int ii = 0; ii < inum; ++ii) {
     int jnum = inlist.numneigh[ii];
     jlist[ii].resize(jnum);
-    memcpy(&jlist[ii][0], inlist.firstneigh[ii], jnum * sizeof(int));
-    for (int jj = 0; jj < jnum; ++jj) {
-      jlist[ii][jj] &= inlist.mask;
+    if (jnum > 0) {
+      memcpy(jlist[ii].data(), inlist.firstneigh[ii], jnum * sizeof(int));
+      for (int jj = 0; jj < jnum; ++jj) {
+        jlist[ii][jj] &= inlist.mask;
+      }
     }
   }
 }
@@ -256,13 +326,13 @@ void deepmd::NeighborListData::shuffle(const AtomMap& map) {
 void deepmd::NeighborListData::shuffle(const std::vector<int>& fwd_map) {
   int nloc = fwd_map.size();
   for (unsigned ii = 0; ii < ilist.size(); ++ii) {
-    if (ilist[ii] < nloc) {
+    if (ilist[ii] >= 0 && ilist[ii] < nloc) {
       ilist[ii] = fwd_map[ilist[ii]];
     }
   }
   for (unsigned ii = 0; ii < jlist.size(); ++ii) {
     for (unsigned jj = 0; jj < jlist[ii].size(); ++jj) {
-      if (jlist[ii][jj] < nloc) {
+      if (jlist[ii][jj] >= 0 && jlist[ii][jj] < nloc) {
         jlist[ii][jj] = fwd_map[jlist[ii][jj]];
       }
     }
@@ -314,12 +384,16 @@ void deepmd::NeighborListData::make_inlist(InputNlist& inlist) {
   firstneigh.resize(nloc);
   for (int ii = 0; ii < nloc; ++ii) {
     numneigh[ii] = jlist[ii].size();
-    firstneigh[ii] = &jlist[ii][0];
+    // `&vec[0]` is undefined behaviour for empty vectors (libstdc++
+    // debug mode asserts on it).  When numneigh[ii] is 0 the pointer is
+    // never dereferenced; use vector::data() which is well-defined for
+    // empty vectors.  Mirrors the fix in convert_nlist.
+    firstneigh[ii] = jlist[ii].data();
   }
   inlist.inum = nloc;
-  inlist.ilist = &ilist[0];
-  inlist.numneigh = &numneigh[0];
-  inlist.firstneigh = &firstneigh[0];
+  inlist.ilist = ilist.data();
+  inlist.numneigh = numneigh.data();
+  inlist.firstneigh = firstneigh.data();
 }
 
 #ifdef BUILD_TENSORFLOW
@@ -409,13 +483,7 @@ static inline void _load_single_op_library(std::string library_name) {
   _load_library_path(dso_path);
 }
 
-void deepmd::load_op_library() {
-#ifdef BUILD_TENSORFLOW
-  _load_single_op_library("deepmd_op");
-#endif
-#ifdef BUILD_PYTORCH
-  _load_single_op_library("deepmd_op_pt");
-#endif
+static inline void _load_customized_plugins() {
   // load customized plugins
   const char* env_customized_plugins = std::getenv("DP_PLUGIN_PATH");
   if (env_customized_plugins) {
@@ -433,6 +501,31 @@ void deepmd::load_op_library() {
       _load_library_path(plugin);
     }
   }
+}
+
+void deepmd::load_op_library() {
+#ifdef BUILD_TENSORFLOW
+  _load_single_op_library("deepmd_op");
+#endif
+#ifdef BUILD_PYTORCH
+  _load_single_op_library("deepmd_op_pt");
+#endif
+#ifdef BUILD_PADDLE
+  _load_single_op_library("deepmd_op_pd");
+#endif
+  _load_customized_plugins();
+}
+
+void deepmd::load_op_library(DPBackend backend) {
+  if (deepmd::DPBackend::TensorFlow == backend) {
+    _load_single_op_library("deepmd_op");
+  } else if (deepmd::DPBackend::PyTorch == backend ||
+             deepmd::DPBackend::PyTorchExportable == backend) {
+    _load_single_op_library("deepmd_op_pt");
+  } else if (deepmd::DPBackend::Paddle == backend) {
+    _load_single_op_library("deepmd_op_pd");
+  }
+  _load_customized_plugins();
 }
 
 std::string deepmd::name_prefix(const std::string& scope) {
@@ -1204,8 +1297,7 @@ void deepmd::convert_pbtxt_to_pb(std::string fn_pb_txt, std::string fn_pb) {
                       std::ios::out | std::ios::trunc | std::ios::binary);
   graph_def.SerializeToOstream(&output);
 #else
-  throw deepmd::deepmd_exception(
-      "convert_pbtxt_to_pb: TensorFlow backend is not enabled.");
+  convert_pbtxt_to_pb_from_plugin(fn_pb_txt, fn_pb);
 #endif
 }
 
@@ -1411,15 +1503,24 @@ void deepmd::print_summary(const std::string& pre) {
 }
 
 deepmd::DPBackend deepmd::get_backend(const std::string& model) {
+  auto has_suffix = [](const std::string& value, const std::string& suffix) {
+    return value.length() >= suffix.length() &&
+           value.substr(value.length() - suffix.length()) == suffix;
+  };
   if (model.length() >= 4 && model.substr(model.length() - 4) == ".pth") {
     return deepmd::DPBackend::PyTorch;
+  } else if (model.length() >= 4 &&
+             model.substr(model.length() - 4) == ".pt2") {
+    return deepmd::DPBackend::PyTorchExportable;
   } else if (model.length() >= 3 && model.substr(model.length() - 3) == ".pb") {
     return deepmd::DPBackend::TensorFlow;
-  } else if (model.length() >= 11 &&
-             model.substr(model.length() - 11) == ".savedmodel") {
+  } else if (has_suffix(model, ".savedmodel") ||
+             has_suffix(model, ".savedmodeltf")) {
     return deepmd::DPBackend::JAX;
   } else if ((model.length() >= 5 &&
-              model.substr(model.length() - 5) == ".json")) {
+              model.substr(model.length() - 5) == ".json") ||
+             (model.length() >= 8 &&
+              model.substr(model.length() - 8) == ".pdmodel")) {
     return deepmd::DPBackend::Paddle;
   }
   throw deepmd::deepmd_exception("Unsupported model file format");

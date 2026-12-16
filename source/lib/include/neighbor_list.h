@@ -46,6 +46,15 @@ struct InputNlist {
   int mask = 0xFFFFFFFF;
   /// mapping from all atoms to real atoms, in the size of nall
   int* mapping = nullptr;
+  /// number of MPI ranks (1 = single-rank).  Settable only via the
+  /// trailing ``nprocs_`` argument of the comm-aware constructor (LAMMPS
+  /// pair styles pass ``comm->nprocs``).  The lightweight constructors
+  /// leave it at 1 by construction — they carry no comm metadata
+  /// (``world``, ``sendlist``, ...), so they cannot drive the with-comm
+  /// dispatch path even if a non-1 value were forced here.  Use this —
+  /// NOT ``nswap > 0`` — as the "is multi-rank?" predicate: ``atom_style
+  /// spin`` populates ``nswap`` even in single-rank.
+  int nprocs = 1;
   InputNlist()
       : inum(0),
         ilist(NULL),
@@ -83,7 +92,8 @@ struct InputNlist {
              int** sendlist,
              int* sendproc,
              int* recvproc,
-             void* world)
+             void* world,
+             int nprocs_ = 1)
       : inum(inum_),
         ilist(ilist_),
         numneigh(numneigh_),
@@ -95,7 +105,8 @@ struct InputNlist {
         sendlist(sendlist),
         sendproc(sendproc),
         recvproc(recvproc),
-        world(world) {};
+        world(world),
+        nprocs(nprocs_) {};
   ~InputNlist() {};
   /**
    * @brief Set mask for this neighbor list.
@@ -133,14 +144,25 @@ int max_numneigh(const InputNlist& to_nlist);
 // build neighbor list.
 // outputs
 //	nlist, max_list_size
+//	nlist contains nframes * nloc rows. Row frame_idx * nloc + atom_idx
+//	stores the neighbors of local atom atom_idx in that frame.
 //	max_list_size is the maximal size of jlist.
 // inputs
-//	c_cpy, nloc, nall, mem_size, rcut, region
-//	mem_size is the size of allocated memory for jlist.
+//	c_cpy, nloc, nall, mem_size, rcut, nframes, type
+//	c_cpy stores nframes coordinate blocks with nall atoms each, including
+//	ghost atoms, laid out as c_cpy[(frame_idx * nall + atom) * 3 + dim].
+//	nloc is the number of local atoms per frame; nall is the total number of
+//	local and ghost atoms per frame.
+//	mem_size is the size of allocated memory for each jlist row.
+//	nframes is the number of coordinate frames.
+//	type may be nullptr/NULL, or a per-atom type array.
+//	The type array uses the same frame-major nall stride as c_cpy:
+//	type[frame_idx * nall + atom].
+//	When the center or neighbor atom has type < 0, that pair is excluded.
 // returns
 //	0: successful
 //	1: the memory is not large enough to hold all neighbors.
-//	   i.e. max_list_size > mem_nall
+//	   i.e. max_list_size > mem_size
 template <typename FPTYPE>
 int build_nlist_cpu(InputNlist& nlist,
                     int* max_list_size,
@@ -148,7 +170,9 @@ int build_nlist_cpu(InputNlist& nlist,
                     const int& nloc,
                     const int& nall,
                     const int& mem_size,
-                    const float& rcut);
+                    const float& rcut,
+                    const int& nframes = 1,
+                    const int* type = nullptr);
 
 void use_nei_info_cpu(int* nlist,
                       int* ntype,
@@ -161,6 +185,21 @@ void use_nei_info_cpu(int* nlist,
                       const bool b_nlist_map);
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+/**
+ * @brief Validate that every host neighbor-list row fits a GPU row buffer.
+ *
+ * GPU neighbor lists are stored in a dense, fixed-width buffer.  Validate the
+ * sparse host rows before any device allocation or copy so an oversized row
+ * cannot overwrite the following row.
+ *
+ * @param nlist Host neighbor list to validate.
+ * @param row_capacity Number of neighbor indices allocated for each GPU row.
+ * @return Maximum neighbor count found in @p nlist.
+ * @throws deepmd_exception If any row exceeds @p row_capacity.
+ */
+int validate_nlist_gpu_capacity(const InputNlist& nlist,
+                                const int row_capacity);
+
 /**
  *@brief              Convert the a host memory InputNlist to a device memory
  *InputNlist
@@ -197,14 +236,27 @@ void use_nlist_map(int* nlist,
 // build neighbor list.
 // outputs
 //	nlist, max_list_size
+//	nlist contains nframes * nloc rows. Row frame_idx * nloc + atom_idx
+//	stores the neighbors of local atom atom_idx in that frame.
 //	max_list_size is the maximal size of jlist.
 // inputs
-//	c_cpy, nloc, nall, mem_size, rcut, region
-//	mem_size is the size of allocated memory for jlist.
+//	nlist_data, c_cpy, nloc, nall, mem_size, rcut, nframes, type
+//	nlist_data is temporary GPU workspace of at least
+//	2 * nframes * nloc * mem_size ints.
+//	c_cpy stores nframes coordinate blocks with nall atoms each, including
+//	ghost atoms, laid out as c_cpy[(frame_idx * nall + atom) * 3 + dim].
+//	nloc is the number of local atoms per frame; nall is the total number of
+//	local and ghost atoms per frame.
+//	mem_size is the size of allocated memory for each jlist row.
+//	nframes is the number of coordinate frames.
+//	type may be nullptr/NULL, or a per-atom type array.
+//	The type array uses the same frame-major nall stride as c_cpy:
+//	type[frame_idx * nall + atom].
+//	When the center or neighbor atom has type < 0, that pair is excluded.
 // returns
 //	0: successful
-//	1: the memory is not large enough to hold all neighbors.
-//	   i.e. max_list_size > mem_nall
+//	1: the temporary row storage is not large enough.
+//	   i.e. mem_size < nall
 template <typename FPTYPE>
 int build_nlist_gpu(InputNlist& nlist,
                     int* max_list_size,
@@ -213,7 +265,9 @@ int build_nlist_gpu(InputNlist& nlist,
                     const int& nloc,
                     const int& nall,
                     const int& mem_size,
-                    const float& rcut);
+                    const float& rcut,
+                    const int& nframes = 1,
+                    const int* type = NULL);
 
 /**
  * @brief Filter the fake atom type.

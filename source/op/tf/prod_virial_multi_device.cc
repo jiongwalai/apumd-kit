@@ -54,39 +54,57 @@ class ProdVirialSeAOp : public OpKernel {
     const Tensor& nlist_tensor = context->input(context_input_index++);
     const Tensor& natoms_tensor = context->input(context_input_index++);
     // set size of the sample
-    OP_REQUIRES(context, (net_deriv_tensor.shape().dims() == 2),
-                errors::InvalidArgument("Dim of net deriv should be 2"));
-    OP_REQUIRES(context, (in_deriv_tensor.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input deriv should be 2"));
+    OP_REQUIRES(
+        context, (net_deriv_tensor.shape().dims() == 2),
+        deepmd::tf_compat::InvalidArgument("Dim of net deriv should be 2"));
+    OP_REQUIRES(
+        context, (in_deriv_tensor.shape().dims() == 2),
+        deepmd::tf_compat::InvalidArgument("Dim of input deriv should be 2"));
     OP_REQUIRES(context, (rij_tensor.shape().dims() == 2),
-                errors::InvalidArgument("Dim of rij should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of rij should be 2"));
     OP_REQUIRES(context, (nlist_tensor.shape().dims() == 2),
-                errors::InvalidArgument("Dim of nlist should be 2"));
-    OP_REQUIRES(context, (natoms_tensor.shape().dims() == 1),
-                errors::InvalidArgument("Dim of natoms should be 1"));
+                deepmd::tf_compat::InvalidArgument("Dim of nlist should be 2"));
+    OP_REQUIRES(
+        context, (natoms_tensor.shape().dims() == 1),
+        deepmd::tf_compat::InvalidArgument("Dim of natoms should be 1"));
     OP_REQUIRES(context, (natoms_tensor.shape().dim_size(0) >= 3),
-                errors::InvalidArgument(
+                deepmd::tf_compat::InvalidArgument(
                     "number of atoms should be larger than (or equal to) 3"));
     const int* natoms = natoms_tensor.flat<int>().data();
     int nloc = natoms[0];
     int nall = natoms[1];
-    int nnei = nloc > 0 ? nlist_tensor.shape().dim_size(1) / nloc : 0;
     int nframes = net_deriv_tensor.shape().dim_size(0);
-    int ndescrpt = nloc > 0 ? net_deriv_tensor.shape().dim_size(1) / nloc : 0;
+    int ndescrpt;
+    int nnei;
+    OP_REQUIRES(context, (nall >= nloc),
+                deepmd::tf_compat::InvalidArgument(
+                    "number of all atoms should be at least nloc"));
+    OP_REQUIRES_OK(context,
+                   deepmd::tf_compat::GetPerAtomWidth(
+                       &ndescrpt, net_deriv_tensor.shape(), nloc, "net deriv"));
+    OP_REQUIRES_OK(context, deepmd::tf_compat::GetPerAtomWidth(
+                                &nnei, nlist_tensor.shape(), nloc, "nlist"));
     // check the sizes
-    OP_REQUIRES(context, (nframes == in_deriv_tensor.shape().dim_size(0)),
-                errors::InvalidArgument("number of samples should match"));
-    OP_REQUIRES(context, (nframes == rij_tensor.shape().dim_size(0)),
-                errors::InvalidArgument("number of samples should match"));
-    OP_REQUIRES(context, (nframes == nlist_tensor.shape().dim_size(0)),
-                errors::InvalidArgument("number of samples should match"));
+    OP_REQUIRES(
+        context, (nframes == in_deriv_tensor.shape().dim_size(0)),
+        deepmd::tf_compat::InvalidArgument("number of samples should match"));
+    OP_REQUIRES(
+        context, (nframes == rij_tensor.shape().dim_size(0)),
+        deepmd::tf_compat::InvalidArgument("number of samples should match"));
+    OP_REQUIRES(
+        context, (nframes == nlist_tensor.shape().dim_size(0)),
+        deepmd::tf_compat::InvalidArgument("number of samples should match"));
     OP_REQUIRES(
         context,
         (int_64(nloc) * ndescrpt * 3 == in_deriv_tensor.shape().dim_size(1)),
-        errors::InvalidArgument("number of descriptors should match"));
-    OP_REQUIRES(context,
-                (int_64(nloc) * nnei * 3 == rij_tensor.shape().dim_size(1)),
-                errors::InvalidArgument("dim of rij should be nnei * 3"));
+        deepmd::tf_compat::InvalidArgument(
+            "number of descriptors should match"));
+    OP_REQUIRES(
+        context, (int_64(nloc) * nnei * 3 == rij_tensor.shape().dim_size(1)),
+        deepmd::tf_compat::InvalidArgument("dim of rij should be nnei * 3"));
+    OP_REQUIRES(context, (static_cast<int64_t>(nnei) * 4 == ndescrpt),
+                deepmd::tf_compat::InvalidArgument(
+                    "descriptor width should be four times neighbor width"));
     // Create an output tensor
     TensorShape virial_shape;
     virial_shape.AddDim(nframes);
@@ -153,39 +171,57 @@ class ProdVirialSeROp : public OpKernel {
     const Tensor& nlist_tensor = context->input(context_input_index++);
     const Tensor& natoms_tensor = context->input(context_input_index++);
     // set size of the sample
-    OP_REQUIRES(context, (net_deriv_tensor.shape().dims() == 2),
-                errors::InvalidArgument("Dim of net deriv should be 2"));
-    OP_REQUIRES(context, (in_deriv_tensor.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input deriv should be 2"));
+    OP_REQUIRES(
+        context, (net_deriv_tensor.shape().dims() == 2),
+        deepmd::tf_compat::InvalidArgument("Dim of net deriv should be 2"));
+    OP_REQUIRES(
+        context, (in_deriv_tensor.shape().dims() == 2),
+        deepmd::tf_compat::InvalidArgument("Dim of input deriv should be 2"));
     OP_REQUIRES(context, (rij_tensor.shape().dims() == 2),
-                errors::InvalidArgument("Dim of rij should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of rij should be 2"));
     OP_REQUIRES(context, (nlist_tensor.shape().dims() == 2),
-                errors::InvalidArgument("Dim of nlist should be 2"));
-    OP_REQUIRES(context, (natoms_tensor.shape().dims() == 1),
-                errors::InvalidArgument("Dim of natoms should be 1"));
+                deepmd::tf_compat::InvalidArgument("Dim of nlist should be 2"));
+    OP_REQUIRES(
+        context, (natoms_tensor.shape().dims() == 1),
+        deepmd::tf_compat::InvalidArgument("Dim of natoms should be 1"));
     OP_REQUIRES(context, (natoms_tensor.shape().dim_size(0) >= 3),
-                errors::InvalidArgument(
+                deepmd::tf_compat::InvalidArgument(
                     "number of atoms should be larger than (or equal to) 3"));
     const int* natoms = natoms_tensor.flat<int>().data();
     int nloc = natoms[0];
     int nall = natoms[1];
-    int nnei = nloc > 0 ? nlist_tensor.shape().dim_size(1) / nloc : 0;
     int nframes = net_deriv_tensor.shape().dim_size(0);
-    int ndescrpt = nloc > 0 ? net_deriv_tensor.shape().dim_size(1) / nloc : 0;
+    int ndescrpt;
+    int nnei;
+    OP_REQUIRES(context, (nall >= nloc),
+                deepmd::tf_compat::InvalidArgument(
+                    "number of all atoms should be at least nloc"));
+    OP_REQUIRES_OK(context,
+                   deepmd::tf_compat::GetPerAtomWidth(
+                       &ndescrpt, net_deriv_tensor.shape(), nloc, "net deriv"));
+    OP_REQUIRES_OK(context, deepmd::tf_compat::GetPerAtomWidth(
+                                &nnei, nlist_tensor.shape(), nloc, "nlist"));
     // check the sizes
-    OP_REQUIRES(context, (nframes == in_deriv_tensor.shape().dim_size(0)),
-                errors::InvalidArgument("number of samples should match"));
-    OP_REQUIRES(context, (nframes == rij_tensor.shape().dim_size(0)),
-                errors::InvalidArgument("number of samples should match"));
-    OP_REQUIRES(context, (nframes == nlist_tensor.shape().dim_size(0)),
-                errors::InvalidArgument("number of samples should match"));
+    OP_REQUIRES(
+        context, (nframes == in_deriv_tensor.shape().dim_size(0)),
+        deepmd::tf_compat::InvalidArgument("number of samples should match"));
+    OP_REQUIRES(
+        context, (nframes == rij_tensor.shape().dim_size(0)),
+        deepmd::tf_compat::InvalidArgument("number of samples should match"));
+    OP_REQUIRES(
+        context, (nframes == nlist_tensor.shape().dim_size(0)),
+        deepmd::tf_compat::InvalidArgument("number of samples should match"));
     OP_REQUIRES(
         context,
         (int_64(nloc) * ndescrpt * 3 == in_deriv_tensor.shape().dim_size(1)),
-        errors::InvalidArgument("number of descriptors should match"));
-    OP_REQUIRES(context,
-                (int_64(nloc) * nnei * 3 == rij_tensor.shape().dim_size(1)),
-                errors::InvalidArgument("dim of rij should be nnei * 3"));
+        deepmd::tf_compat::InvalidArgument(
+            "number of descriptors should match"));
+    OP_REQUIRES(
+        context, (int_64(nloc) * nnei * 3 == rij_tensor.shape().dim_size(1)),
+        deepmd::tf_compat::InvalidArgument("dim of rij should be nnei * 3"));
+    OP_REQUIRES(context, (nnei == ndescrpt),
+                deepmd::tf_compat::InvalidArgument(
+                    "descriptor width should equal neighbor width"));
     // Create an output tensor
     TensorShape virial_shape;
     virial_shape.AddDim(nframes);

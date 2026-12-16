@@ -8,7 +8,7 @@
 #include "errors.h"
 
 template <typename T>
-std::vector<size_t> sort_indexes(const std::vector<T> &v) {
+std::vector<size_t> sort_indexes(const std::vector<T>& v) {
   // https://stackoverflow.com/a/12399290/9567349
   // by Lukasz Wiklendt under CC BY-SA 4.0
   std::vector<size_t> idx(v.size());
@@ -18,8 +18,8 @@ std::vector<size_t> sort_indexes(const std::vector<T> &v) {
   return idx;
 }
 
-void deepmd::group_atoms_cpu(std::vector<std::vector<int>> &fragments,
-                             const std::vector<int> &idxs) {
+void deepmd::group_atoms_cpu(std::vector<std::vector<int>>& fragments,
+                             const std::vector<int>& idxs) {
   int natoms = idxs.size();
   // sort idxs
   std::vector<size_t> idxs_idx = sort_indexes(idxs);
@@ -41,15 +41,15 @@ void deepmd::group_atoms_cpu(std::vector<std::vector<int>> &fragments,
 }
 
 void deepmd::dprc_pairwise_map_cpu(
-    std::vector<int> &forward_qm_map,
-    std::vector<int> &backward_qm_map,
-    std::vector<int> &forward_qmmm_map,
-    std::vector<int> &backward_qmmm_map,
-    int &nloc_qm,
-    int &nloc_qmmm,
-    int &nall_qm,
-    int &nall_qmmm,
-    const std::vector<std::vector<int>> &fragments,
+    std::vector<int>& forward_qm_map,
+    std::vector<int>& backward_qm_map,
+    std::vector<int>& forward_qmmm_map,
+    std::vector<int>& backward_qmmm_map,
+    int& nloc_qm,
+    int& nloc_qmmm,
+    int& nall_qm,
+    int& nall_qmmm,
+    const std::vector<std::vector<int>>& fragments,
     const int nloc,
     const int nall) {
   int nfragments = fragments.size();
@@ -90,21 +90,23 @@ void deepmd::dprc_pairwise_map_cpu(
   }
   int max_fragment_size = max_fragment_real_size + max_fragment_ghost_size;
   int map_size = nqm + max_fragment_real_size + max_fragment_ghost_size;
+  // Count local QM atoms independently of the MM-fragment loop. A frame may
+  // contain only its QM fragment plus ignored -1 placeholders, in which case
+  // there are no QMMM map rows to perform this count later.
+  int nqm_real = static_cast<int>(
+      std::count_if(fragments[0].begin(), fragments[0].end(),
+                    [nloc](int atom_index) { return atom_index < nloc; }));
   // (3, 4, 0, 1, 2, 10, 11),
   // (3, 4, 5, 6, 7, 10, -1),
   // (3, 4, 8, 9, -1, 10, -1)
   forward_qmmm_map.resize(static_cast<size_t>(nfragments - 1) * map_size);
   std::fill(forward_qmmm_map.begin(), forward_qmmm_map.end(), -1);
-  int nqm_real = nloc;  // init for nfragments = 1
   for (int ii = 0; ii < nfragments - 1; ++ii) {
     // real
     for (int jj = 0, kk = 0; jj < nqm; ++jj) {
       if (fragments[0][jj] < nloc) {
         forward_qmmm_map[ii * map_size + kk] = fragments[0][jj];
         kk++;
-      }
-      if (jj == nqm - 1) {
-        nqm_real = kk;
       }
     }
     for (int jj = 0, kk = 0; jj < fragments[ii + 1].size(); ++jj) {
