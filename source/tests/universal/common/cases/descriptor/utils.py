@@ -18,6 +18,7 @@ from .....seed import (
 )
 from ..cases import (
     TestCaseSingleFrameWithNlist,
+    type_map_cases,
 )
 
 
@@ -26,6 +27,42 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
 
     def setUp(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
+
+    def test_capability_contract(self) -> None:
+        """Pin the ``BaseDescriptor`` capability-method contract.
+
+        Every capability query is declared on ``make_base_descriptor`` with a
+        concrete default (never probed via ``getattr(..., <fallback>)`` duck
+        typing), so ALL descriptors must answer direct method calls.
+        Eligibility values differ per descriptor/backend, so the assertions
+        are invariant-based; descriptor-specific ``True`` branches are pinned
+        in the implementing descriptors' own test files.
+        """
+        assert isinstance(self.module.uses_graph_lower(), bool)
+        assert isinstance(self.module.uses_compact_edge_pairs(), bool)
+        assert isinstance(self.module.supports_native_spin(), bool)
+        assert isinstance(self.module.supports_charge_spin(), bool)
+        # Table hook must be callable on every descriptor (``None`` when the
+        # descriptor embeds types internally or has no graph lower).
+        self.module.graph_type_embedding_table()
+        # Pinned postcondition: after the escape hatch, the graph lower is
+        # off -- a no-op on descriptors without one.
+        self.module.disable_graph_lower()
+        assert self.module.uses_graph_lower() is False
+        # chg-spin family: concrete base defaults, never probed (issue #5897).
+        assert isinstance(self.module.get_dim_chg_spin(), int)
+        dcs = self.module.get_default_chg_spin()
+        # Backend-agnostic: dpmodel returns a list, frozen pt returns a
+        # torch.Tensor -- pin the shape contract, not the container type.
+        assert dcs is None or len(dcs) == self.module.get_dim_chg_spin()
+        # has_default_chg_spin was merged into get_default_chg_spin: the
+        # predicate is ``get_default_chg_spin() is not None``. The absence
+        # of ``has_default_chg_spin`` on the dpmodel side is pinned in
+        # source/tests/universal/dpmodel/descriptor/test_descriptor.py --
+        # pt is frozen and still declares the (now-redundant) method.
+        # Geometric-compression state query: base default False, the
+        # dpa1/dpa2 families override from their ``geo_compress`` attribute.
+        assert isinstance(self.module.get_geo_compress(), bool)
 
     def test_forward_consistency(self) -> None:
         ret = []
@@ -108,50 +145,13 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
         mapping_device = self.mapping
         # type_map for data and exclude_types
         original_type_map = ["O", "H"]
-        full_type_map_test = [
-            "H",
-            "He",
-            "Li",
-            "Be",
-            "B",
-            "C",
-            "N",
-            "O",
-            "F",
-            "Ne",
-            "Na",
-            "Mg",
-            "Al",
-            "Si",
-            "P",
-            "S",
-            "Cl",
-            "Ar",
-        ]  # 18 elements
         rng = np.random.default_rng(GLOBAL_SEED)
-        for old_tm, new_tm, em, econf in itertools.product(
-            [
-                full_type_map_test[:],  # 18 elements
-                full_type_map_test[
-                    :16
-                ],  # 16 elements, double of tebd default first dim
-                full_type_map_test[:8],  # 8 elements, tebd default first dim
-                ["H", "O"],  # slimmed types
-            ],  # old_type_map
-            [
-                full_type_map_test[:],  # 18 elements
-                full_type_map_test[
-                    :16
-                ],  # 16 elements, double of tebd default first dim
-                full_type_map_test[:8],  # 8 elements, tebd default first dim
-                ["H", "O"],  # slimmed types
-            ],  # new_type_map
-            [[], [[0, 1]], [[1, 1]]],  # exclude_types for original_type_map
-            [False, True],  # use_econf_tebd
+        for (old_tm, new_tm, econf), em in itertools.product(
+            type_map_cases(), [[], [[0, 1]], [[1, 1]]]
         ):
             # use shuffled type_map
-            rng.shuffle(old_tm)
-            rng.shuffle(new_tm)
+            old_tm = rng.permutation(old_tm).tolist()
+            new_tm = rng.permutation(new_tm).tolist()
             old_tm_index = np.array(
                 [old_tm.index(i) for i in original_type_map], dtype=np.int32
             )
