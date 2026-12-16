@@ -4,13 +4,21 @@ import os
 import queue
 import time
 from collections.abc import (
+    Iterable,
     Iterator,
+)
+from functools import (
+    cached_property,
 )
 from multiprocessing.dummy import (
     Pool,
 )
 from threading import (
+    Event,
     Thread,
+)
+from typing import (
+    Any,
 )
 
 import h5py
@@ -38,22 +46,36 @@ from deepmd.pd.utils.dataset import (
 )
 from deepmd.pd.utils.utils import (
     mix_entropy,
+    to_numpy_array,
 )
 from deepmd.utils import random as dp_random
 from deepmd.utils.data import (
     DataRequirementItem,
 )
+from deepmd.utils.data_config import (
+    DataConfig,
+    data_group_configs,
+    resolve_data_groups,
+)
+from deepmd.utils.data_group import (
+    GroupedDataset,
+    GroupedTrainingDataLoader,
+    TrainingDataLoader,
+)
+from deepmd.utils.data_sampling import (
+    data_child_seeds,
+    global_batch_counts,
+    system_probabilities,
+)
 from deepmd.utils.data_system import (
     print_summary,
-    prob_sys_size_ext,
-    process_sys_probs,
 )
 
 log = logging.getLogger(__name__)
 # paddle.multiprocessing.set_sharing_strategy("file_system")
 
 
-def setup_seed(seed):
+def setup_seed(seed: int | list | tuple) -> None:
     if isinstance(seed, (list, tuple)):
         mixed_seed = mix_entropy(seed)
     else:
@@ -82,12 +104,12 @@ class DpLoaderSet(Dataset):
 
     def __init__(
         self,
-        systems,
-        batch_size,
-        type_map,
-        seed=None,
-        shuffle=True,
-    ):
+        systems: str | list[str],
+        batch_size: int,
+        type_map: list[str],
+        seed: int | None = None,
+        shuffle: bool = True,
+    ) -> None:
         if seed is not None:
             setup_seed(seed)
         if isinstance(systems, str):
@@ -98,7 +120,7 @@ class DpLoaderSet(Dataset):
         if len(systems) >= 100:
             log.info(f"Constructing DataLoaders from {len(systems)} systems")
 
-        def construct_dataset(system):
+        def construct_dataset(system: str) -> DeepmdDataSetForLoader:
             return DeepmdDataSetForLoader(
                 system=system,
                 type_map=type_map,
@@ -203,14 +225,14 @@ class DpLoaderSet(Dataset):
         class LazyIter:
             """Lazy iterator to prevent fetching data when iter(item)."""
 
-            def __init__(self, item):
+            def __init__(self, item: Any) -> None:
                 self.item = item
 
-            def __iter__(self):
+            def __iter__(self) -> "LazyIter":
                 # directly return
                 return self
 
-            def __next__(self):
+            def __next__(self) -> Any:
                 if not isinstance(self.item, Iterator):
                     # make iterator here lazily
                     self.item = iter(self.item)
@@ -221,20 +243,26 @@ class DpLoaderSet(Dataset):
         for item in self.dataloaders:
             self.iters.append(LazyIter(item))
 
-    def set_noise(self, noise_settings):
-        # noise_settings['noise_type'] # "trunc_normal", "normal", "uniform"
-        # noise_settings['noise'] # float, default 1.0
-        # noise_settings['noise_mode'] # "prob", "fix_num"
-        # noise_settings['mask_num'] # if "fix_num", int
-        # noise_settings['mask_prob'] # if "prob", float
-        # noise_settings['same_mask'] # coord and type same mask?
-        for system in self.systems:
-            system.set_noise(noise_settings)
-
     def __len__(self) -> int:
         return len(self.dataloaders)
 
-    def __getitem__(self, idx):
+    @cached_property
+    def mean_batch_nframes(self) -> np.ndarray:
+        """Count frames per native batch, including tails and distributed padding."""
+        return np.asarray(
+            [
+                (
+                    sampler.num_samples
+                    if isinstance(sampler, DistributedBatchSampler)
+                    else len(sampler.sampler)
+                )
+                / count
+                for sampler, count in zip(self.sampler_list, self.index, strict=True)
+            ],
+            dtype=np.float64,
+        )
+
+    def __getitem__(self, idx: int) -> dict:
         # log.warning(str(paddle.distributed.get_rank())+" idx: "+str(idx)+" index: "+str(self.index[idx]))
         try:
             batch = next(self.iters[idx])
@@ -244,7 +272,7 @@ class DpLoaderSet(Dataset):
         batch["sid"] = idx
         return batch
 
-    def add_data_requirement(self, data_requirement: list[DataRequirementItem]):
+    def add_data_requirement(self, data_requirement: list[DataRequirementItem]) -> None:
         """Add data requirement for each system in multiple systems."""
         for system in self.systems:
             system.add_data_requirement(data_requirement)
@@ -253,7 +281,7 @@ class DpLoaderSet(Dataset):
         self,
         name: str,
         prob: list[float],
-    ):
+    ) -> None:
         rank = dist.get_rank() if dist.is_initialized() else 0
         if rank == 0:
             print_summary(
@@ -276,24 +304,45 @@ QUEUESIZE = 32
 
 
 class BackgroundConsumer(Thread):
-    def __init__(self, queue, source, max_len) -> None:
+    def __init__(
+        self, queue: "queue.Queue[Any]", source: Iterable, max_len: int
+    ) -> None:
         Thread.__init__(self)
         self._queue = queue
         self._source = source  # Main DL iterator
-        self._max_len = max_len  #
+        self._max_len = max_len
+        self._stop_requested = Event()
 
     def run(self) -> None:
         for item in self._source:
-            self._queue.put(item)  # Blocking if the queue is full
+            if self._stop_requested.is_set():
+                return
+            if not self._put(item):
+                return
 
         # Signal the consumer we are done.
-        self._queue.put(_sentinel)
+        self._put(_sentinel)
+
+    def _put(self, item: Any) -> bool:
+        """Wait for buffer capacity while allowing the owner to stop loading."""
+        while not self._stop_requested.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def close(self) -> None:
+        """Stop producing batches and wait for the active read to complete."""
+        self._stop_requested.set()
+        self.join()
 
 
 class BufferedIterator:
-    def __init__(self, iterable) -> None:
+    def __init__(self, iterable: Iterable) -> None:
         self._queue = queue.Queue(QUEUESIZE)
-        self._iterable = iterable
+        self._iterable = iter(iterable)
         self._consumer = None
 
         self.start_time = time.time()
@@ -305,13 +354,15 @@ class BufferedIterator:
         self._consumer.daemon = True
         self._consumer.start()
 
-    def __iter__(self):
+    def __iter__(self) -> "BufferedIterator":
         return self
 
     def __len__(self) -> int:
         return self.total
 
-    def __next__(self):
+    def __next__(self) -> Any:
+        if self._iterable is None:
+            raise StopIteration
         # Create consumer if not created yet
         if self._consumer is None:
             self._create_consumer()
@@ -334,11 +385,21 @@ class BufferedIterator:
         if isinstance(item, Exception):
             raise item
         if item is _sentinel:
+            self.close()
             raise StopIteration
         return item
 
+    def close(self) -> None:
+        """Release buffered batches before the owner closes the native loader."""
+        if self._consumer is not None:
+            self._consumer.close()
+            self._consumer = None
+        self._iterable = None
+        while not self._queue.empty():
+            self._queue.get_nowait()
 
-def collate_batch(batch):
+
+def collate_batch(batch: list[dict]) -> dict:
     example = batch[0]
     result = {}
     for key in example.keys():
@@ -356,19 +417,39 @@ def collate_batch(batch):
     return result
 
 
-def get_weighted_sampler(training_data, prob_style, sys_prob=False):
-    if sys_prob is False:
-        if prob_style == "prob_uniform":
-            prob_v = 1.0 / float(training_data.__len__())
-            probs = [prob_v for ii in range(training_data.__len__())]
-        else:  # prob_sys_size;A:B:p1;C:D:p2 or prob_sys_size = prob_sys_size;0:nsys:1.0
-            if prob_style == "prob_sys_size":
-                style = f"prob_sys_size;0:{len(training_data)}:1.0"
-            else:
-                style = prob_style
-            probs = prob_sys_size_ext(style, len(training_data), training_data.index)
-    else:
-        probs = process_sys_probs(prob_style, training_data.index)
+class DpDataLoader(DataLoader):
+    """Own native reader threads and persistent per-system worker cursors."""
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        self._active_iterator = super().__iter__()
+        return self._active_iterator
+
+    def close(self) -> None:
+        """Release native threads or workers, including a partially consumed pass."""
+        iterator = getattr(self, "_active_iterator", None)
+        if iterator is not None:
+            iterator._try_shutdown_all()
+            self._active_iterator = None
+            self._iterator = None
+
+    def __del__(self) -> None:
+        """Release workers if construction or initialization ends before training."""
+        self.close()
+
+
+def get_weighted_sampler(
+    training_data: DpLoaderSet, prob_style: str | list[float], sys_prob: bool = False
+) -> WeightedRandomSampler:
+    probs = system_probabilities(
+        training_data.index,
+        sys_probs=prob_style if sys_prob else None,
+        auto_prob="prob_sys_size" if sys_prob else prob_style,
+        batch_nframes=(
+            training_data.mean_batch_nframes
+            if not sys_prob and prob_style == "prob_uniform"
+            else None
+        ),
+    )
     log.debug("Generated weighted sampler with prob array: " + str(probs))
     # training_data.total_batch is the size of one epoch, you can increase it to avoid too many  rebuilding of iteraters
     len_sampler = training_data.total_batch * max(env.NUM_WORKERS, 1)
@@ -376,7 +457,9 @@ def get_weighted_sampler(training_data, prob_style, sys_prob=False):
     return sampler
 
 
-def get_sampler_from_params(_data, _params):
+def get_sampler_from_params(
+    _data: DpLoaderSet, _params: dict
+) -> WeightedRandomSampler | BatchSampler | DistributedBatchSampler:
     if (
         "sys_probs" in _params and _params["sys_probs"] is not None
     ):  # use sys_probs first
@@ -390,3 +473,65 @@ def get_sampler_from_params(_data, _params):
     else:
         _sampler = get_weighted_sampler(_data, "prob_sys_size")
     return _sampler
+
+
+def create_dataset(
+    config: DataConfig, type_map: list[str], *, seed: int | list[int] | None = None
+) -> DpLoaderSet | GroupedDataset:
+    """Construct NumPy loader groups through the shared path resolver."""
+    groups = resolve_data_groups(config, formats=("deepmd",))
+    datasets = [
+        DpLoaderSet(list(group.systems), group.batch_size, type_map, seed=seed)
+        for group in groups
+    ]
+    return (
+        datasets[0]
+        if len(datasets) == 1
+        else GroupedDataset(
+            datasets, data_group_configs(config), [group.prob for group in groups]
+        )
+    )
+
+
+def create_dataloader(
+    data: DpLoaderSet | GroupedDataset,
+    config: DataConfig,
+    *,
+    seed: int | None = None,
+) -> TrainingDataLoader | GroupedTrainingDataLoader:
+    """Bind native Paddle loaders to the shared batch-composition interface."""
+    if isinstance(data, GroupedDataset):
+        seeds = data_child_seeds(
+            0 if seed is None and dist.get_world_size() > 1 else seed,
+            len(data.children) + 1,
+        )
+        children = [
+            create_dataloader(child, params, seed=child_seed)
+            for child, params, child_seed in zip(
+                data.children, data.configs, seeds[1:], strict=True
+            )
+        ]
+        return GroupedTrainingDataLoader(data, children, seeds[0])
+    params = config[0] if isinstance(config, list) else config
+    sampler = get_sampler_from_params(data, params)
+    num_workers = env.NUM_WORKERS if dist.is_available() else 0
+    loader = DpDataLoader(
+        data,
+        batch_sampler=BatchSampler(sampler=sampler, drop_last=False),
+        num_workers=num_workers,
+        persistent_workers=(
+            num_workers > 0
+            and params.get("auto_prob") == "prob_uniform"
+            and params.get("sys_probs") is None
+        ),
+        collate_fn=lambda batch: batch[0],
+    )
+    return TrainingDataLoader(
+        data,
+        loader,
+        to_numpy_array(sampler.weights),
+        lambda: data.index,
+        sampling_sizes=lambda: global_batch_counts(
+            [len(system) for system in data.systems], data.batch_sizes
+        ),
+    )

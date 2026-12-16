@@ -5,7 +5,7 @@ import json
 import logging
 import os
 from typing import (
-    Optional,
+    Any,
 )
 
 from deepmd.tf.common import (
@@ -27,6 +27,7 @@ from deepmd.tf.utils.errors import (
 )
 from deepmd.tf.utils.graph import (
     get_tensor_by_name_from_graph,
+    is_compressed_model,
     load_graph_def,
 )
 from deepmd.tf.utils.update_sel import (
@@ -58,9 +59,9 @@ def compress(
     checkpoint_folder: str,
     training_script: str,
     mpi_log: str,
-    log_path: Optional[str],
+    log_path: str | None,
     log_level: int,
-    **kwargs,
+    **kwargs: Any,
 ) -> None:
     """Compress model.
 
@@ -97,17 +98,11 @@ def compress(
     """
     graph, _ = load_graph_def(input)
     try:
-        # fix the bug when updadting input script
-        training_script_fn = "" if training_script is None else training_script
-        if os.path.exists(training_script_fn):
-            jdata = j_loader(training_script_fn)
-            jdata = update_deepmd_input(jdata)
-        else:
-            t_jdata = get_tensor_by_name_from_graph(graph, "train_attr/training_script")
-            jdata = json.loads(t_jdata)
+        t_jdata = get_tensor_by_name_from_graph(graph, "train_attr/training_script")
         t_min_nbor_dist = get_tensor_by_name_from_graph(
             graph, "train_attr/min_nbor_dist"
         )
+        jdata = json.loads(t_jdata)
     except GraphWithoutTensorError as e:
         if training_script is None:
             raise RuntimeError(
@@ -137,7 +132,10 @@ def compress(
                 train_data,
             )
 
-    _check_compress_type(graph)
+    if is_compressed_model(graph):
+        raise RuntimeError(
+            "The input frozen model has already been compressed! Please do not compress the model repeatedly. "
+        )
 
     tf.constant(
         t_min_nbor_dist,
@@ -203,16 +201,3 @@ def compress(
             "exceeding protobuf's limitation (2 GB). You should try to "
             "increase the step size."
         ) from e
-
-
-def _check_compress_type(graph: tf.Graph) -> None:
-    try:
-        t_model_type = bytes.decode(get_tensor_by_name_from_graph(graph, "model_type"))
-    except GraphWithoutTensorError as e:
-        # Compatible with the upgraded model, which has no 'model_type' info
-        t_model_type = None
-
-    if t_model_type == "compressed_model":
-        raise RuntimeError(
-            "The input frozen model has already been compressed! Please do not compress the model repeatedly. "
-        )

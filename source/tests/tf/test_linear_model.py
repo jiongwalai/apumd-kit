@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import os
+import unittest
 
 import numpy as np
 
@@ -37,7 +38,7 @@ class TestLinearModel(tf.test.TestCase):
             os.path.join(infer_path, "deeppot-1.pbtxt"),
         ]
         self.graph_dirs = [pbtxt.replace("pbtxt", "pb") for pbtxt in self.pbtxts]
-        for pbtxt, pb in zip(self.pbtxts, self.graph_dirs):
+        for pbtxt, pb in zip(self.pbtxts, self.graph_dirs, strict=True):
             convert_pbtxt_to_pb(pbtxt, pb)
         self.graphs = [DeepPotential(pb) for pb in self.graph_dirs]
 
@@ -121,3 +122,68 @@ class TestLinearModel(tf.test.TestCase):
         for pb in self.graph_dirs:
             os.remove(pb)
         del_data()
+
+
+class TestLinearModelGetLoss(unittest.TestCase):
+    """A non-trainable submodel (frozen/pairtab) returns ``None`` from
+    ``get_loss``; a later trainable submodel must still receive the original
+    loss configuration rather than that ``None``.
+    """
+
+    def test_get_loss_skips_none_returning_submodels(self) -> None:
+        class _NoneLossModel:
+            """Mimics frozen/pairtab submodels, which own no trainable loss."""
+
+            def get_loss(self, loss, lr):
+                return None
+
+        class _EnerLossModel:
+            """Mimics a trainable ener submodel: dereferences loss as a dict
+            (as EnerFitting.get_loss does via ``loss.pop``).
+            """
+
+            def get_loss(self, loss, lr):
+                loss.pop("type", "ener")
+                return "ener-loss"
+
+        # bypass the heavy __init__; get_loss only touches self.models
+        model = object.__new__(LinearEnergyModel)
+        model.models = [_NoneLossModel(), _EnerLossModel()]
+
+        loss_config = {"type": "ener", "start_pref_e": 1.0}
+        result = model.get_loss(loss_config, lr=None)
+
+        self.assertEqual(result, "ener-loss")
+        # the original config must be preserved for other consumers
+        self.assertEqual(loss_config, {"type": "ener", "start_pref_e": 1.0})
+
+
+class TestLinearUpdateSelRejectsInnerPotential(unittest.TestCase):
+    def test_inner_potential_child_raises_cleanly(self) -> None:
+        """The TF backend does not implement analytical bridging: the
+        neighbor-stat phase (the first CLI touchpoint) must say so
+        explicitly instead of dying on a generic unknown-type dispatch.
+        """
+        from deepmd.tf.model.linear import (
+            LinearEnergyModel,
+        )
+
+        cfg = {
+            "type": "linear_ener",
+            "type_map": ["O", "H"],
+            "models": [
+                {
+                    "type": "standard",
+                    "descriptor": {"type": "se_e2_a", "sel": [10, 10], "rcut": 4.0},
+                    "fitting_net": {"neuron": [4]},
+                },
+                {
+                    "type": "inner_potential",
+                    "mode": "ZBL",
+                    "r_inner": 0.5,
+                    "r_outer": 0.8,
+                },
+            ],
+        }
+        with self.assertRaises(NotImplementedError):
+            LinearEnergyModel.update_sel(None, cfg["type_map"], cfg)

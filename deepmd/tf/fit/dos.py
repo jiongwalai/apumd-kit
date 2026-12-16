@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 from typing import (
-    Optional,
+    TYPE_CHECKING,
+    Any,
 )
 
 import numpy as np
@@ -18,17 +19,24 @@ from deepmd.tf.env import (
 from deepmd.tf.fit.fitting import (
     Fitting,
 )
+from deepmd.tf.fit.stat import (
+    load_param_stats,
+    make_aparam_stats,
+    make_fparam_stats,
+    save_param_stats,
+    stats_avg_std,
+)
 from deepmd.tf.loss.dos import (
     DOSLoss,
 )
 from deepmd.tf.loss.loss import (
     Loss,
 )
-from deepmd.tf.apumd.fit.ener import (
-    one_layer_apumd,
+from deepmd.tf.nvnmd.fit.ener import (
+    one_layer_nvnmd,
 )
-from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+from deepmd.tf.nvnmd.utils.config import (
+    nvnmd_cfg,
 )
 from deepmd.tf.utils.errors import (
     GraphWithoutTensorError,
@@ -47,6 +55,14 @@ from deepmd.utils.data import (
 from deepmd.utils.out_stat import (
     compute_stats_from_redu,
 )
+from deepmd.utils.path import (
+    DPPath,
+)
+
+if TYPE_CHECKING:
+    from deepmd.tf.utils.learning_rate import (
+        LearningRateExp,
+    )
 from deepmd.utils.version import (
     check_version_compatibility,
 )
@@ -101,6 +117,9 @@ class DOSFitting(Fitting):
     mixed_types : bool
         If true, use a uniform fitting net for all atom types, otherwise use
         different fitting nets for different atom types.
+    default_fparam: list[float], optional
+        The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
+        this value will be used as the default value for the frame parameter in the fitting net.
     type_map: list[str], Optional
             A list of strings. Give the name to each type of atoms.
     """
@@ -115,17 +134,18 @@ class DOSFitting(Fitting):
         numb_aparam: int = 0,
         dim_case_embd: int = 0,
         numb_dos: int = 300,
-        rcond: Optional[float] = None,
-        trainable: Optional[list[bool]] = None,
-        seed: Optional[int] = None,
+        rcond: float | None = None,
+        trainable: list[bool] | None = None,
+        seed: int | None = None,
         activation_function: str = "tanh",
         precision: str = "default",
         uniform_seed: bool = False,
-        layer_name: Optional[list[Optional[str]]] = None,
+        layer_name: list[str | None] | None = None,
         use_aparam_as_mask: bool = False,
         mixed_types: bool = False,
-        type_map: Optional[list[str]] = None,  # to be compat with input
-        **kwargs,
+        type_map: list[str] | None = None,  # to be compat with input
+        default_fparam: list[float] | None = None,  # to be compat with input
+        **kwargs: Any,
     ) -> None:
         """Constructor."""
         # model param
@@ -136,8 +156,11 @@ class DOSFitting(Fitting):
         self.numb_fparam = numb_fparam
         self.numb_aparam = numb_aparam
         self.dim_case_embd = dim_case_embd
+        self.default_fparam = default_fparam
         if dim_case_embd > 0:
             raise ValueError("dim_case_embd is not supported in TensorFlow.")
+        if default_fparam is not None:
+            raise ValueError("default_fparam is not supported in TensorFlow.")
 
         self.numb_dos = numb_dos
 
@@ -210,7 +233,9 @@ class DOSFitting(Fitting):
             all_stat, rcond=self.rcond, mixed_type=mixed_type
         )
 
-    def _compute_output_stats(self, all_stat, rcond=1e-3, mixed_type=False):
+    def _compute_output_stats(
+        self, all_stat: dict, rcond: float = 1e-3, mixed_type: bool = False
+    ) -> np.ndarray:
         data = all_stat["dos"]
         # data[sys_idx][batch_idx][frame_idx]
         sys_dos = []
@@ -250,7 +275,12 @@ class DOSFitting(Fitting):
 
         return dos_shift
 
-    def compute_input_stats(self, all_stat: dict, protection: float = 1e-2) -> None:
+    def compute_input_stats(
+        self,
+        all_stat: dict,
+        protection: float = 1e-2,
+        stat_file_path: DPPath | None = None,
+    ) -> None:
         """Compute the input statistics.
 
         Parameters
@@ -261,53 +291,44 @@ class DOSFitting(Fitting):
             can be prepared by model.make_stat_input
         protection
             Divided-by-zero protection
+        stat_file_path
+            The path to the stat file.
         """
         # stat fparam
         if self.numb_fparam > 0:
-            cat_data = np.concatenate(all_stat["fparam"], axis=0)
-            cat_data = np.reshape(cat_data, [-1, self.numb_fparam])
-            self.fparam_avg = np.average(cat_data, axis=0)
-            self.fparam_std = np.std(cat_data, axis=0)
-            for ii in range(self.fparam_std.size):
-                if self.fparam_std[ii] < protection:
-                    self.fparam_std[ii] = protection
+            fparam_stats = load_param_stats(stat_file_path, "fparam", self.numb_fparam)
+            if fparam_stats is None:
+                fparam_stats = make_fparam_stats(all_stat, self.numb_fparam)
+                save_param_stats(stat_file_path, "fparam", fparam_stats)
+            self.fparam_avg, self.fparam_std = stats_avg_std(fparam_stats, protection)
             self.fparam_inv_std = 1.0 / self.fparam_std
         # stat aparam
         if self.numb_aparam > 0:
-            sys_sumv = []
-            sys_sumv2 = []
-            sys_sumn = []
-            for ss_ in all_stat["aparam"]:
-                ss = np.reshape(ss_, [-1, self.numb_aparam])
-                sys_sumv.append(np.sum(ss, axis=0))
-                sys_sumv2.append(np.sum(np.multiply(ss, ss), axis=0))
-                sys_sumn.append(ss.shape[0])
-            sumv = np.sum(sys_sumv, axis=0)
-            sumv2 = np.sum(sys_sumv2, axis=0)
-            sumn = np.sum(sys_sumn)
-            self.aparam_avg = (sumv) / sumn
-            self.aparam_std = self._compute_std(sumv2, sumv, sumn)
-            for ii in range(self.aparam_std.size):
-                if self.aparam_std[ii] < protection:
-                    self.aparam_std[ii] = protection
+            aparam_stats = load_param_stats(stat_file_path, "aparam", self.numb_aparam)
+            if aparam_stats is None:
+                aparam_stats = make_aparam_stats(all_stat, self.numb_aparam)
+                save_param_stats(stat_file_path, "aparam", aparam_stats)
+            self.aparam_avg, self.aparam_std = stats_avg_std(aparam_stats, protection)
             self.aparam_inv_std = 1.0 / self.aparam_std
 
-    def _compute_std(self, sumv2, sumv, sumn):
+    def _compute_std(
+        self, sumv2: np.ndarray, sumv: np.ndarray, sumn: np.ndarray
+    ) -> np.ndarray:
         return np.sqrt(sumv2 / sumn - np.multiply(sumv / sumn, sumv / sumn))
 
     @cast_precision
     def _build_lower(
         self,
-        start_index,
-        natoms,
-        inputs,
-        fparam=None,
-        aparam=None,
-        bias_dos=0.0,
-        type_suffix="",
-        suffix="",
-        reuse=None,
-    ):
+        start_index: int,
+        natoms: int,
+        inputs: tf.Tensor,
+        fparam: tf.Tensor | None = None,
+        aparam: tf.Tensor | None = None,
+        bias_dos: float = 0.0,
+        type_suffix: str = "",
+        suffix: str = "",
+        reuse: bool | None = None,
+    ) -> tf.Tensor:
         # cut-out inputs
         inputs_i = tf.slice(inputs, [0, start_index, 0], [-1, natoms, -1])
         inputs_i = tf.reshape(inputs_i, [-1, self.dim_descrpt])
@@ -327,11 +348,11 @@ class DOSFitting(Fitting):
             ext_aparam = tf.cast(ext_aparam, self.fitting_precision)
             layer = tf.concat([layer, ext_aparam], axis=1)
 
-        if apumd_cfg.enable:
-            one_layer = one_layer_apumd
+        if nvnmd_cfg.enable:
+            one_layer = one_layer_nvnmd
         else:
             one_layer = one_layer_deepmd
-        for ii in range(0, len(self.n_neuron)):
+        for ii in range(len(self.n_neuron)):
             if self.layer_name is not None and self.layer_name[ii] is not None:
                 layer_suffix = "share_" + self.layer_name[ii] + type_suffix
                 layer_reuse = tf.AUTO_REUSE
@@ -399,8 +420,8 @@ class DOSFitting(Fitting):
         self,
         inputs: tf.Tensor,
         natoms: tf.Tensor,
-        input_dict: Optional[dict] = None,
-        reuse: Optional[bool] = None,
+        input_dict: dict | None = None,
+        reuse: bool | None = None,
         suffix: str = "",
     ) -> tf.Tensor:
         """Build the computational graph for fitting net.
@@ -431,8 +452,8 @@ class DOSFitting(Fitting):
         if input_dict is None:
             input_dict = {}
         bias_dos = self.bias_dos
-        type_embedding = input_dict.get("type_embedding", None)
-        atype = input_dict.get("atype", None)
+        type_embedding = input_dict.get("type_embedding")
+        atype = input_dict.get("atype")
         if self.numb_fparam > 0:
             if self.fparam_avg is None:
                 self.fparam_avg = 0.0
@@ -633,7 +654,7 @@ class DOSFitting(Fitting):
             # for compatibility, old models has no t_bias_dos
             pass
 
-    def enable_mixed_precision(self, mixed_prec: Optional[dict] = None) -> None:
+    def enable_mixed_precision(self, mixed_prec: dict | None = None) -> None:
         """Receive the mixed precision setting.
 
         Parameters
@@ -644,14 +665,14 @@ class DOSFitting(Fitting):
         self.mixed_prec = mixed_prec
         self.fitting_precision = get_precision(mixed_prec["output_prec"])
 
-    def get_loss(self, loss: dict, lr) -> Loss:
+    def get_loss(self, loss: dict, lr: "LearningRateExp") -> Loss:
         """Get the loss function.
 
         Parameters
         ----------
         loss : dict
             the loss dict
-        lr : LearningRateExp
+        lr : LearningRateSchedule
             the learning rate
 
         Returns
@@ -664,7 +685,7 @@ class DOSFitting(Fitting):
         )
 
     @classmethod
-    def deserialize(cls, data: dict, suffix: str = ""):
+    def deserialize(cls, data: dict, suffix: str = "") -> "DOSFitting":
         """Deserialize the model.
 
         Parameters
@@ -678,7 +699,12 @@ class DOSFitting(Fitting):
             The deserialized model
         """
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 3, 1)
+        version = data.pop("@version", 1)
+        check_version_compatibility(version, 5, 1)
+        if version >= 5 and data.pop("vacuum_ref"):
+            raise NotImplementedError(
+                "vacuum_ref is not supported by the TensorFlow backend"
+            )
         data["numb_dos"] = data.pop("dim_out")
         fitting = cls(**data)
         fitting.fitting_net_variables = cls.deserialize_network(
@@ -705,7 +731,7 @@ class DOSFitting(Fitting):
         data = {
             "@class": "Fitting",
             "type": "dos",
-            "@version": 3,
+            "@version": 5,
             "var_name": "dos",
             "ntypes": self.ntypes,
             "dim_descrpt": self.dim_descrpt,
@@ -716,8 +742,10 @@ class DOSFitting(Fitting):
             "numb_fparam": self.numb_fparam,
             "numb_aparam": self.numb_aparam,
             "dim_case_embd": self.dim_case_embd,
+            "default_fparam": self.default_fparam,
             "rcond": self.rcond,
             "trainable": self.trainable,
+            "vacuum_ref": False,
             "activation_function": self.activation_function,
             "precision": self.fitting_precision.name,
             "exclude_types": [],
@@ -730,6 +758,7 @@ class DOSFitting(Fitting):
                 activation_function=self.activation_function,
                 resnet_dt=self.resnet_dt,
                 variables=self.fitting_net_variables,
+                trainable=self.trainable,
                 suffix=suffix,
             ),
             "@variables": {
@@ -741,6 +770,11 @@ class DOSFitting(Fitting):
                 "case_embd": None,
             },
             "type_map": self.type_map,
+            "tot_ener_zero": False,
+            "layer_name": None,
+            "use_aparam_as_mask": False,
+            "spin": None,
+            "atom_ener": None,
         }
         return data
 

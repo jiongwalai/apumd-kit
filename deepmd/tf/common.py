@@ -2,16 +2,19 @@
 """Collection of functions and classes used throughout the whole package."""
 
 import warnings
+from collections.abc import (
+    Callable,
+)
 from functools import (
     wraps,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Union,
 )
 
+import numpy as np
 import tensorflow
 from packaging.version import (
     Version,
@@ -71,14 +74,6 @@ PRECISION_DICT = {
 }
 assert VALID_PRECISION.issubset(PRECISION_DICT.keys())
 
-def tanh4(x):
-    with tf.name_scope("tanh4"):
-        sign = tf.sign(x)
-        xclp = tf.clip_by_value(x, -2, 2)
-        xabs = tf.abs(xclp)
-        y1 = (1.0 / 16.0) * tf.pow(xabs, 4) + (-1.0 / 4.0) * tf.pow(xabs, 3) + xabs
-        y2 = y1 * sign
-        return y2
 
 def gelu(x: tf.Tensor) -> tf.Tensor:
     """Gaussian Error Linear Unit.
@@ -124,7 +119,7 @@ def gelu_tf(x: tf.Tensor) -> tf.Tensor:
     https://arxiv.org/abs/1606.08415
     """
 
-    def gelu_wrapper(x):
+    def gelu_wrapper(x: tf.Tensor) -> tf.Tensor:
         try:
             return tensorflow.nn.gelu(x, approximate=True)
         except AttributeError:
@@ -152,16 +147,14 @@ def silu(x: tf.Tensor) -> tf.Tensor:
     return x * tf.sigmoid(x)
 
 
-def get_silut(activation_function: str = "silut"):
-    import numpy as np
-
-    def sigmoid(x):
+def get_silut(activation_function: str = "silut") -> Callable[[tf.Tensor], tf.Tensor]:
+    def sigmoid(x: float | np.ndarray) -> float | np.ndarray:
         return 1 / (1 + np.exp(-x))
 
-    def silu(x):
+    def silu(x: float | np.ndarray) -> float | np.ndarray:
         return x * sigmoid(x)
 
-    def silu_grad(x):
+    def silu_grad(x: float | np.ndarray) -> float | np.ndarray:
         sig = sigmoid(x)
         return sig + x * sig * (1 - sig)
 
@@ -193,8 +186,32 @@ def get_silut(activation_function: str = "silut"):
     return silut
 
 
+def gelu_erf(x: tf.Tensor) -> tf.Tensor:
+    """Exact Gaussian Error Linear Unit.
+
+    Unlike :func:`gelu` and :func:`gelu_tf`, which are the tanh approximation,
+    this evaluates ``x * Phi(x)`` through the error function. The two forms
+    differ by up to 4.7e-4 per element.
+
+    Parameters
+    ----------
+    x : tf.Tensor
+        float Tensor to perform activation
+
+    Returns
+    -------
+    tf.Tensor
+        `x` with the exact GELU activation applied
+
+    References
+    ----------
+    Original paper
+    https://arxiv.org/abs/1606.08415
+    """
+    return 0.5 * x * (1.0 + tf.math.erf(x / tf.sqrt(tf.cast(2.0, x.dtype))))
+
+
 ACTIVATION_FN_DICT = {
-    "tanh4": tanh4,
     "relu": tf.nn.relu,
     "relu6": tf.nn.relu6,
     "softplus": tf.nn.softplus,
@@ -202,6 +219,7 @@ ACTIVATION_FN_DICT = {
     "tanh": tf.nn.tanh,
     "gelu": gelu,
     "gelu_tf": gelu_tf,
+    "gelu_erf": gelu_erf,
     "silu": silu,
     "silut": get_silut("silut"),
     "linear": lambda x: x,
@@ -240,7 +258,7 @@ def get_activation_func(
     return ACTIVATION_FN_DICT[activation_fn.lower()]
 
 
-def get_precision(precision: "_PRECISION") -> Any:
+def get_precision(precision: "_PRECISION") -> tf.DType:
     """Convert str to TF DType constant.
 
     Parameters
@@ -326,7 +344,7 @@ def cast_precision(func: Callable) -> Callable:
     """
 
     @wraps(func)
-    def wrapper(self, *args, **kwargs):
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         # only convert tensors
         returned_tensor = func(
             self,

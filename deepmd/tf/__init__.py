@@ -2,9 +2,6 @@
 """Root of the deepmd package, exposes all public classes and submodules."""
 
 import deepmd.tf.utils.network as network
-from deepmd import (
-    __version__,
-)
 from deepmd.utils.entry_point import (
     load_entry_point,
 )
@@ -14,7 +11,7 @@ from . import (
     descriptor,
     fit,
     loss,
-    apumd,
+    nvnmd,
     utils,
 )
 from .env import (
@@ -30,6 +27,13 @@ from .modifier import (
 
 set_mkl()
 
+try:
+    from deepmd._version import version as __version__
+except ImportError:
+    from .__about__ import (
+        __version__,
+    )
+
 # load third-party plugins
 load_entry_point("deepmd")
 
@@ -43,6 +47,6 @@ __all__ = [
     "fit",
     "loss",
     "network",
-    "apumd",
+    "nvnmd",
     "utils",
 ]

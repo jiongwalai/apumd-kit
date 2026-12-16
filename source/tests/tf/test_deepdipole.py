@@ -12,6 +12,9 @@ from deepmd.tf.env import (
 from deepmd.tf.infer import (
     DeepDipole,
 )
+from deepmd.tf.infer.deep_dipole import (
+    DeepDipoleOld,
+)
 from deepmd.tf.utils.convert import (
     convert_pbtxt_to_pb,
 )
@@ -545,6 +548,27 @@ class TestDeepDipoleNewPBC(unittest.TestCase):
             vv.reshape([-1]), self.expected_gv.reshape([-1]), decimal=default_places
         )
 
+    def test_1frame_eval_shuffle(self) -> None:
+        i_sf = [2, 1, 3, 0, 5, 4]
+        isel_sf = [1, 0]
+        at = self.dp.eval(
+            self.coords.reshape(-1, 3)[i_sf].reshape(-1),
+            self.box,
+            self.atype[i_sf],
+        )
+        at = at[:, self.sel_mask[i_sf]]
+        # check shape
+        nframes = 1
+        nsel = 2
+        self.assertEqual(at.shape, (nframes, nsel, self.nout))
+        # recover the shuffled result
+        nat = np.empty_like(at)
+        nat[:, isel_sf] = at
+        # check values match unshuffled reference
+        np.testing.assert_almost_equal(
+            nat.reshape([-1]), self.expected_t.reshape([-1]), decimal=default_places
+        )
+
     def test_1frame_full_atm_shuffle(self) -> None:
         i_sf = [2, 1, 3, 0, 5, 4]
         isel_sf = [1, 0]
@@ -587,6 +611,78 @@ class TestDeepDipoleNewPBC(unittest.TestCase):
         np.testing.assert_almost_equal(
             vv.reshape([-1]), self.expected_gv.reshape([-1]), decimal=default_places
         )
+
+    def test_label_order_via_deepmd_data(self) -> None:
+        """Verify that labels loaded via DeepmdData(sort_atoms=False) +
+        output_natoms_for_type_sel=True align with dp.eval() output, replicating
+        the dptest code path.  atype=[0,1,1,0,1,1] is intentionally NOT
+        type-sorted so ordering bugs in either the model or data loading are
+        detectable.
+        """
+        import shutil
+        import tempfile
+
+        from deepmd.utils.data import (
+            DeepmdData,
+        )
+
+        natoms = len(self.atype)
+        sel_mask = np.isin(self.atype, self.dp.get_sel_type())
+        tmpdir = tempfile.mkdtemp()
+        try:
+            set_dir = os.path.join(tmpdir, "set.000")
+            os.makedirs(set_dir)
+            np.savetxt(os.path.join(tmpdir, "type.raw"), self.atype, fmt="%d")
+            np.save(
+                os.path.join(set_dir, "coord.npy"),
+                self.coords.reshape(1, -1),
+            )
+            np.save(
+                os.path.join(set_dir, "box.npy"),
+                self.box.reshape(1, -1),
+            )
+            # Labels: nsel=2 atoms in original atom order (atoms 0 then 3)
+            np.save(
+                os.path.join(set_dir, "atomic_dipole.npy"),
+                self.expected_t.reshape(1, -1),
+            )
+
+            data = DeepmdData(
+                tmpdir,
+                set_prefix="set",
+                shuffle_test=False,
+                type_map=self.dp.get_type_map(),
+                sort_atoms=False,
+            )
+            data.add(
+                "atomic_dipole",
+                3,
+                atomic=True,
+                must=True,
+                high_prec=False,
+                type_sel=self.dp.get_sel_type(),
+                output_natoms_for_type_sel=True,
+            )
+            test_data = data.get_test()
+
+            # Loaded label shape: [1, natoms*3]. Filter to sel atoms.
+            label_sel = test_data["atom_dipole"].reshape(1, natoms, 3)[
+                :, sel_mask, :
+            ]  # [1, nsel, 3]
+
+            # Label order must match expected_t (atoms 0 then 3, not type-sorted)
+            np.testing.assert_almost_equal(
+                label_sel.reshape(-1), self.expected_t.reshape(-1), default_places
+            )
+
+            # Model output must also align with label order
+            pred = self.dp.eval(self.coords, self.box, self.atype, atomic=True)
+            pred_sel = pred[:, sel_mask, :]  # [1, nsel, 3]
+            np.testing.assert_almost_equal(
+                pred_sel.reshape(-1), label_sel.reshape(-1), decimal=default_places
+            )
+        finally:
+            shutil.rmtree(tmpdir)
 
     def test_1frame_num_deriv(self) -> None:
         # numerical force
@@ -1069,3 +1165,47 @@ class TestDeepDipoleNewPBCNeighborList(TestDeepDipoleNewPBC):
     @unittest.skip("multiple frames not supported")
     def test_2frame_old_atm(self) -> None:
         pass
+
+    def test_nopbc_matches_native_neighbor_building(self) -> None:
+        """ASE and native tensor inference must agree for an open system."""
+
+        def assert_evaluators_match(external, native) -> None:
+            actual_tensor = external.eval(self.coords, None, self.atype, atomic=True)
+            expected_tensor = native.eval(self.coords, None, self.atype, atomic=True)
+            np.testing.assert_almost_equal(
+                actual_tensor,
+                expected_tensor,
+                default_places,
+            )
+
+            actual_full = external.eval_full(
+                self.coords,
+                None,
+                self.atype,
+                atomic=True,
+            )
+            expected_full = native.eval_full(
+                self.coords,
+                None,
+                self.atype,
+                atomic=True,
+            )
+            for actual, expected in zip(actual_full, expected_full, strict=True):
+                np.testing.assert_almost_equal(actual, expected, default_places)
+
+        # The public wrapper reaches deepmd/tf/infer/deep_eval.py.
+        with DeepDipole("deepdipole_new.pb") as native:
+            assert_evaluators_match(self.dp, native)
+
+        # Exercise the legacy TF-specific deep_tensor.py path separately; the
+        # public DeepDipole wrapper does not instantiate this implementation.
+        with (
+            DeepDipoleOld(
+                "deepdipole_new.pb",
+                neighbor_list=ase.neighborlist.NewPrimitiveNeighborList(
+                    cutoffs=6, bothways=True
+                ),
+            ) as external_old,
+            DeepDipoleOld("deepdipole_new.pb") as native_old,
+        ):
+            assert_evaluators_match(external_old, native_old)
