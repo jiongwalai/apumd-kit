@@ -13,20 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.pt.apumd.entrypoints.freeze import (
-    save_weight_pt,
-)
-from deepmd.pt.apumd.entrypoints.mapt import (
-    MapTable,
-)
-from deepmd.pt.apumd.entrypoints.wrap import (
-    Wrap,
-)
-
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
+REF_DIR = Path(__file__).resolve().parents[1] / "tf" / "nvnmd" / "ref"
 
 
 class _DummyModel:
@@ -37,10 +24,25 @@ class _DummyModel:
         return self._state
 
 
+@pytest.fixture(autouse=True)
+def _apumd_cpu():
+    """Limit the CPU device override to this test instead of the full suite."""
+    with torch.device("cpu"):
+        yield
+
+
 def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
-    ref_weight = np.load(
-        "source/tests/tf/apumd/ref/weight_v0_cnn.npy", allow_pickle=True
-    )[0]
+    from deepmd.pt.apumd.entrypoints.freeze import (
+        save_weight_pt,
+    )
+    from deepmd.pt.apumd.entrypoints.mapt import (
+        MapTable,
+    )
+    from deepmd.pt.apumd.entrypoints.wrap import (
+        Wrap,
+    )
+
+    ref_weight = np.load(REF_DIR / "weight_v1_cnn.npy", allow_pickle=True)[0]
     state = OrderedDict()
     for key, val in ref_weight.items():
         if isinstance(val, np.ndarray):
@@ -50,7 +52,7 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     out_weight = tmp_path / "weight_pt.npy"
     out_map = tmp_path / "map_pt.npy"
     out_model = tmp_path / "model.pb"
-    config_file = "source/tests/tf/apumd/ref/config_v0_cnn.npy"
+    config_file = str(REF_DIR / "config_v1_cnn.npy")
 
     dic = save_weight_pt(model, str(out_weight))
     assert "train_attr.min_nbor_dist" in dic
@@ -68,13 +70,11 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
 
 
 def test_normalized_input_qnn_lr_and_type_one_side(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            normalized_input,
-            normalized_input_qnn,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
+    from deepmd.pt.apumd.entrypoints.train import (
+        normalized_input,
+        normalized_input_qnn,
+    )
+
     input_json = tmp_path / "train.json"
     jdata = {
         "model": {
@@ -117,17 +117,14 @@ def test_normalized_input_qnn_lr_and_type_one_side(tmp_path: Path):
         str(tmp_path / "cnn/weight.npy"),
         str(tmp_path / "cnn/map.npy"),
     )
-    assert qnn["learning_rate"]["start_lr"] == 1e-8
-    assert qnn["learning_rate"]["stop_lr"] == 1e-8
+    # Without an explicit QNN override, preserve the input schedule as TF does.
+    assert qnn["learning_rate"] == jdata["learning_rate"]
 
 
 def test_make_qnn_step0_input(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            _make_qnn_step0_input,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
+    from deepmd.pt.apumd.entrypoints.train import (
+        _make_qnn_step0_input,
+    )
 
     j = {
         "learning_rate": {

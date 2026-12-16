@@ -1,27 +1,37 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import numpy as np
-
-from deepmd.pt.apumd.entrypoints.mapt import (
-    MapTable,
+from pathlib import (
+    Path,
 )
 
+import numpy as np
+import pytest
+import torch
 
-def test_mapt_init_only():
-    # smoke test for object construction; full reference parity is covered by integration tests.
-    obj = MapTable(
-        "source/tests/tf/apumd/ref/config_v0_cnn.npy",
-        "source/tests/tf/apumd/ref/weight_v0_cnn.npy",
-        "source/tests/tf/apumd/out/map_v0_cnn_pt.npy",
-    )
+REF_DIR = Path(__file__).resolve().parents[1] / "tf" / "nvnmd" / "ref"
+
+
+@pytest.fixture
+def map_table(tmp_path: Path):
+    """Use the version 1 APUMD fixture and write to a private output path."""
+    with torch.device("cpu"):
+        from deepmd.pt.apumd.entrypoints.mapt import (
+            MapTable,
+        )
+
+        yield MapTable(
+            str(REF_DIR / "config_v1_cnn.npy"),
+            str(REF_DIR / "weight_v1_cnn.npy"),
+            str(tmp_path / "map.npy"),
+        )
+
+
+def test_mapt_init_only(map_table):
+    obj = map_table
     assert obj is not None
 
 
-def test_cal_coef4_shape():
-    obj = MapTable(
-        "source/tests/tf/apumd/ref/config_v0_cnn.npy",
-        "source/tests/tf/apumd/ref/weight_v0_cnn.npy",
-        "source/tests/tf/apumd/out/map_v0_cnn_pt.npy",
-    )
+def test_cal_coef4_shape(map_table):
+    obj = map_table
     x = np.array([0.0, 1.0, 2.0], dtype=np.float64)
     y = np.array([1.0, 2.0, 3.0], dtype=np.float64)
     dy = np.array([0.0, 0.0, 0.0], dtype=np.float64)
@@ -29,29 +39,25 @@ def test_cal_coef4_shape():
     assert coef.shape[1] == 4
 
 
-def test_mapt_mapping2_matches_tf_reference_subset():
-    obj = MapTable(
-        "source/tests/tf/apumd/ref/config_v0_cnn.npy",
-        "source/tests/tf/apumd/ref/weight_v0_cnn.npy",
-        "source/tests/tf/apumd/out/map_v0_cnn_pt.npy",
-    )
+def test_mapt_mapping2_matches_tf_reference_subset(map_table):
+    obj = map_table
     mapt = obj.build_map()
 
-    # Same sampling strategy as TF test, but compare a compact subset.
+    # Samples from TF MapTable.mapping2 on the version 1 CNN fixture.
     n = 32
     x = np.reshape(np.arange(n) / n * (8.0**2), [-1, 1])
     pred_s = obj.mapping2(x, {"s": mapt["s"]}, mapt["cfg_u2s"])
     pred_s = np.reshape(pred_s["s"], [-1])
     ref_s_head = np.array(
         [
-            -0.36629248,
-            11.73139954,
-            7.64562607,
-            5.61323166,
-            4.28568649,
-            3.31836700,
-            2.57386971,
-            1.98331738,
+            0.0,
+            0.69134998,
+            0.45785928,
+            0.34171343,
+            0.26584792,
+            0.21056819,
+            0.16802216,
+            0.13427377,
         ],
         dtype=np.float64,
     )
@@ -64,13 +70,13 @@ def test_mapt_mapping2_matches_tf_reference_subset():
     ref_g_head = np.array(
         [
             -2.07704735,
-            -0.97188997,
-            0.62244987,
-            0.13949633,
-            -2.37506294,
+            -0.97189045,
+            0.62244892,
+            0.13949502,
+            -2.37506485,
             0.87449265,
-            0.45126176,
-            1.25518703,
+            0.45126199,
+            1.25518513,
         ],
         dtype=np.float64,
     )
