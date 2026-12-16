@@ -7,6 +7,7 @@ from deepmd.utils.compat import (
     convert_optimizer_v31_to_v32,
     deprecate_numb_test,
     update_deepmd_input,
+    update_deepmd_input_for_compression,
 )
 
 __all__ = [
@@ -15,4 +16,5 @@ __all__ = [
     "convert_optimizer_v31_to_v32",
     "deprecate_numb_test",
     "update_deepmd_input",
+    "update_deepmd_input_for_compression",
 ]

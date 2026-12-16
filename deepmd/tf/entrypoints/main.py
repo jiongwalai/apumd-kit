@@ -28,6 +28,11 @@ from deepmd.tf.entrypoints import (
 from deepmd.tf.loggers import (
     set_log_handles,
 )
+from deepmd.tf.apumd.entrypoints.train import (
+    mapt,
+    train_apumd,
+    wrap,
+)
 from deepmd.tf.nvnmd.entrypoints.train import (
     train_nvnmd,
 )
@@ -87,6 +92,12 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
         change_bias(**dict_args)
     elif args.command == "train-nvnmd":  # nvnmd
         train_nvnmd(**dict_args)
+    elif args.command == "train-apumd":  # apumd
+        train_apumd(**dict_args)
+    elif args.command == "mapt":  # apumd
+        mapt(**dict_args)
+    elif args.command == "wrap":  # apumd
+        wrap(**dict_args)
     elif args.command is None:
         pass
     else:

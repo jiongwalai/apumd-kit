@@ -44,6 +44,17 @@ from deepmd.tf.nvnmd.descriptor.se_atten import (
     filter_GR2D,
     filter_lower_R42GR,
 )
+from deepmd.tf.apumd.descriptor.se_atten import (
+    build_davg_dstd as build_davg_dstd_apumd,
+    build_op_descriptor as build_op_descriptor_apumd,
+    build_recovered,
+    check_switch_range as check_switch_range_apumd,
+    filter_GR2D as filter_GR2D_apumd,
+    filter_lower_R42GR as filter_lower_R42GR_apumd,
+)
+from deepmd.tf.apumd.utils.config import (
+    apumd_cfg,
+)
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
 )
@@ -95,6 +106,29 @@ from .stat import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _filter_neuron_from_graph(matrix: dict[str, Any]) -> list[int]:
+    """Read the embedding output widths from frozen graph weight matrices."""
+    neuron = []
+    previous_width = None
+    for layer in range(1, len(matrix) + 1):
+        value = matrix[f"layer_{layer}"]
+        array = tf.make_ndarray(value)
+        if array.ndim != 2:
+            raise RuntimeError(
+                f"APUMD compression expected a rank-2 filter matrix for layer {layer}, "
+                f"got shape {array.shape}."
+            )
+        if previous_width is not None and int(array.shape[0]) != previous_width:
+            raise RuntimeError(
+                "APUMD compression filter matrix width mismatch between layers: "
+                f"layer {layer - 1} outputs {previous_width}, "
+                f"layer {layer} consumes {array.shape[0]}."
+            )
+        previous_width = int(array.shape[1])
+        neuron.append(previous_width)
+    return neuron
 
 
 @Descriptor.register("dpa1")
@@ -256,10 +290,11 @@ class DescrptSeAtten(DescrptSeA):
         """
         Constructor
         """
-        if not (nvnmd_cfg.enable and (nvnmd_cfg.version == 1)):
-            assert Version(TF_VERSION) > Version("2"), (
-                "se_atten only support tensorflow version 2.0 or higher."
-            )
+        if not apumd_cfg.enable:
+            if not (nvnmd_cfg.enable and (nvnmd_cfg.version == 1)):
+                assert Version(TF_VERSION) > Version("2"), (
+                    "se_atten only support tensorflow version 2.0 or higher."
+                )
         if ntypes == 0:
             raise ValueError("`model/type_map` is not set or empty!")
         self.stripped_type_embedding = stripped_type_embedding
@@ -498,6 +533,25 @@ class DescrptSeAtten(DescrptSeA):
                 f"can not find variables of embedding net `*{get_extra_embedding_net_suffix(type_one_side=False)}` from graph_def, maybe it is not a compressible model."
             )
 
+        type_side_suffix = get_extra_embedding_net_suffix(type_one_side=False)
+        matrix = get_extra_side_embedding_net_variable(
+            self, graph_def, type_side_suffix, "matrix", suffix
+        )
+        bias = get_extra_side_embedding_net_variable(
+            self, graph_def, type_side_suffix, "bias", suffix
+        )
+        if apumd_cfg.enable:
+            graph_filter_neuron = _filter_neuron_from_graph(matrix)
+            if graph_filter_neuron != self.filter_neuron:
+                log.warning(
+                    "APUMD compression restored descriptor neuron sizes from the "
+                    "frozen graph: config=%s, graph=%s",
+                    self.filter_neuron,
+                    graph_filter_neuron,
+                )
+                self.filter_neuron = graph_filter_neuron
+                self.layer_size = len(graph_filter_neuron)
+
         self.compress = True
         self.table = DPTabulate(
             self,
@@ -522,13 +576,8 @@ class DescrptSeAtten(DescrptSeA):
         self.final_type_embedding = get_two_side_type_embedding(
             self, graph, suffix=tebd_suffix
         )
-        type_side_suffix = get_extra_embedding_net_suffix(type_one_side=False)
-        self.matrix = get_extra_side_embedding_net_variable(
-            self, graph_def, type_side_suffix, "matrix", suffix
-        )
-        self.bias = get_extra_side_embedding_net_variable(
-            self, graph_def, type_side_suffix, "bias", suffix
-        )
+        self.matrix = matrix
+        self.bias = bias
         self.two_embd = make_data(self, self.final_type_embedding)
 
         self.davg = get_tensor_by_name_from_graph(graph, f"descrpt_attr{suffix}/t_avg")
@@ -578,6 +627,11 @@ class DescrptSeAtten(DescrptSeA):
         """
         davg = self.davg
         dstd = self.dstd
+        if apumd_cfg.enable:
+            apumd_cfg.set_ntype(self.ntypes)
+            if apumd_cfg.restore_descriptor:
+                davg, dstd = build_davg_dstd_apumd()
+            check_switch_range_apumd(davg, dstd)
         if nvnmd_cfg.enable:
             nvnmd_cfg.set_ntype(self.ntypes)
             if nvnmd_cfg.restore_descriptor:
@@ -625,7 +679,9 @@ class DescrptSeAtten(DescrptSeA):
         self.attn_weight_final = [None for i in range(self.attn_layer)]
 
         op_descriptor = (
-            build_op_descriptor() if nvnmd_cfg.enable else op_module.prod_env_mat_a_mix
+            (build_op_descriptor_apumd() if apumd_cfg.enable else build_op_descriptor())
+            if (apumd_cfg.enable or nvnmd_cfg.enable)
+            else op_module.prod_env_mat_a_mix
         )
         (
             self.descrpt,
@@ -670,42 +726,49 @@ class DescrptSeAtten(DescrptSeA):
         )  ## lammps will have error without this
         self._identity_tensors(suffix=suffix)
         if self.smooth:
-            self.sliced_avg = tf.reshape(
-                tf.slice(
-                    tf.reshape(self.t_avg, [self.ntypes, -1, 4]), [0, 0, 0], [-1, 1, 1]
-                ),
-                [self.ntypes, 1],
-            )
-            self.sliced_std = tf.reshape(
-                tf.slice(
-                    tf.reshape(self.t_std, [self.ntypes, -1, 4]), [0, 0, 0], [-1, 1, 1]
-                ),
-                [self.ntypes, 1],
-            )
-            self.avg_looked_up = tf.reshape(
-                tf.nn.embedding_lookup(self.sliced_avg, self.atype_nloc),
-                [-1, natoms[0], 1],
-            )
-            self.std_looked_up = tf.reshape(
-                tf.nn.embedding_lookup(self.sliced_std, self.atype_nloc),
-                [-1, natoms[0], 1],
-            )
-            self.recovered_r = (
-                tf.reshape(
+            if not (apumd_cfg.enable and apumd_cfg.quantize_descriptor):
+                self.sliced_avg = tf.reshape(
                     tf.slice(
-                        tf.reshape(self.descrpt_reshape, [-1, 4]), [0, 0], [-1, 1]
+                        tf.reshape(self.t_avg, [self.ntypes, -1, 4]),
+                        [0, 0, 0],
+                        [-1, 1, 1],
                     ),
-                    [-1, natoms[0], self.sel_all_a[0]],
+                    [self.ntypes, 1],
                 )
-                * self.std_looked_up
-                + self.avg_looked_up
-            )
-            uu = 1 - self.rcut_r_smth * self.recovered_r
-            self.recovered_switch = -uu * uu * uu + 1
-            self.recovered_switch = tf.clip_by_value(self.recovered_switch, 0.0, 1.0)
-            self.recovered_switch = tf.cast(
-                self.recovered_switch, self.filter_precision
-            )
+                self.sliced_std = tf.reshape(
+                    tf.slice(
+                        tf.reshape(self.t_std, [self.ntypes, -1, 4]),
+                        [0, 0, 0],
+                        [-1, 1, 1],
+                    ),
+                    [self.ntypes, 1],
+                )
+                self.avg_looked_up = tf.reshape(
+                    tf.nn.embedding_lookup(self.sliced_avg, self.atype_nloc),
+                    [-1, natoms[0], 1],
+                )
+                self.std_looked_up = tf.reshape(
+                    tf.nn.embedding_lookup(self.sliced_std, self.atype_nloc),
+                    [-1, natoms[0], 1],
+                )
+                self.recovered_r = (
+                    tf.reshape(
+                        tf.slice(
+                            tf.reshape(self.descrpt_reshape, [-1, 4]), [0, 0], [-1, 1]
+                        ),
+                        [-1, natoms[0], self.sel_all_a[0]],
+                    )
+                    * self.std_looked_up
+                    + self.avg_looked_up
+                )
+                uu = 1 - self.rcut_r_smth * self.recovered_r
+                self.recovered_switch = -uu * uu * uu + 1
+                self.recovered_switch = tf.clip_by_value(
+                    self.recovered_switch, 0.0, 1.0
+                )
+                self.recovered_switch = tf.cast(
+                    self.recovered_switch, self.filter_precision
+                )
 
         self.dout, self.qmat = self._pass_filter(
             self.descrpt_reshape,
@@ -741,6 +804,19 @@ class DescrptSeAtten(DescrptSeA):
         inputs_i = inputs
         inputs_i = tf.reshape(inputs_i, [-1, self.ndescrpt])
         type_i = -1
+
+        # descrpt and recovered_switch for apumd
+        if apumd_cfg.enable and apumd_cfg.quantize_descriptor:
+            inputs_i, self.recovered_switch = build_recovered(
+                inputs_i,
+                self.t_avg,
+                self.t_std,
+                self.atype_nloc,
+                natoms[0],
+                self.ntypes,
+                self.rcut_r_smth,
+                self.filter_precision,
+            )
         if len(self.exclude_types):
             mask = self.build_type_exclude_mask_mixed(
                 self.exclude_types,
@@ -1182,6 +1258,21 @@ class DescrptSeAtten(DescrptSeA):
                         log.info(
                             "use the non-compressible model with stripped type embedding"
                         )
+                    if apumd_cfg.enable:
+                        if apumd_cfg.quantize_descriptor:
+                            return filter_lower_R42GR_apumd(
+                                inputs_i,
+                                atype,
+                                self.nei_type_vec,
+                                self.recovered_switch,
+                            )
+                        elif apumd_cfg.restore_descriptor:
+                            self.embedding_net_variables = (
+                                apumd_cfg.get_dp_init_weights()
+                            )
+                            self.two_side_embeeding_net_variables = (
+                                apumd_cfg.get_dp_init_weights()
+                            )
                     if nvnmd_cfg.enable:
                         if nvnmd_cfg.quantize_descriptor:
                             return filter_lower_R42GR(
@@ -1366,6 +1457,8 @@ class DescrptSeAtten(DescrptSeA):
             reuse=reuse,
             atype=atype,
         )
+        if apumd_cfg.enable:
+            return filter_GR2D_apumd(xyz_scatter_1)
         if nvnmd_cfg.enable:
             return filter_GR2D(xyz_scatter_1)
         # natom x nei x outputs_size
