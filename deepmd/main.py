@@ -1133,12 +1133,12 @@ def main_parser() -> argparse.ArgumentParser:
         "s2 = QNN fine-tune (only with qnn_numb_steps > 0), all = both.",
     )
     parser_train_apumd.add_argument(
+        "-t",
         "--finetune",
         type=str,
         default=None,
-        help="(Supported backend: PyTorch) initialize from an APUMD .pt checkpoint "
-        "that carries model metadata (_extra_state.model_params). "
-        "TorchScript (.pth) and device packages (.pb) are rejected.",
+        help="Initialize from a training checkpoint. For PyTorch, use a .pt "
+        "file or a .pt2 package prepared with attach-finetune-state.",
     )
     parser_train_apumd.add_argument(
         "--force-load",
@@ -1167,6 +1167,23 @@ def main_parser() -> argparse.ArgumentParser:
         "--offline",
         action="store_true",
         help="(Supported backend: PyTorch) never access the network while training.",
+    )
+
+    parser_attach = subparsers.add_parser(
+        "attach-finetune-state",
+        parents=[parser_log],
+        help="(Supported backend: PyTorch) attach model weights to a .pt2 package",
+    )
+    parser_attach.add_argument(
+        "-c", "--ckpt", required=True, help="Matching training checkpoint (.pt)."
+    )
+    parser_attach.add_argument(
+        "-m", "--model", required=True, help="Compiled deployment package (.pt2)."
+    )
+    parser_attach.add_argument(
+        "-o",
+        "--output",
+        help="Output .pt2 path. Defaults to updating the model in place.",
     )
 
     # * mapt script ******************************************************************
@@ -1436,6 +1453,12 @@ def main(args: list[str] | None = None) -> None:
     if args.backend not in BACKEND_TABLE:
         raise ValueError(f"Unknown backend {args.backend}")
 
+    if (
+        args.command == "attach-finetune-state"
+        and BACKEND_TABLE[args.backend] != "pytorch"
+    ):
+        raise ValueError("attach-finetune-state requires the PyTorch backend (--pt).")
+
     # PyTorch-only train-apumd options: reject them for other backends instead
     # of letting **kwargs swallow them silently.  The PyTorch-Exportable
     # (pt_expt) backend supports the common subset (init-model/restart/step/
@@ -1486,6 +1509,7 @@ def main(args: list[str] | None = None) -> None:
         "convert-from",
         "train-nvnmd",
         "train-apumd",
+        "attach-finetune-state",
         "mapt",
         "wrap",
         "change-bias",

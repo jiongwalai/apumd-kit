@@ -36,6 +36,9 @@ from deepmd.pt.apumd.utils.dmin import (
 from deepmd.pt.apumd.utils.fio import (
     FioDic,
 )
+from deepmd.pt.utils.finetune_state import (
+    load_finetune_state,
+)
 from deepmd.utils.argcheck_apumd import (
     validate_apumd_target_type_map,
 )
@@ -117,7 +120,7 @@ def _validate_apumd_finetune(path: str | None) -> str | None:
     """Accept a DeePMD-kit checkpoint with model parameters as a fine-tune source.
 
     This deliberately accepts APUMD or ordinary DPA1-L0 ``.pt`` checkpoints,
-    including 89-element pretrained DPA1-L0 sources.  The target type map is
+    including checkpoints attached to a compiled PT2 package. The target type map is
     restricted to at most 31 elements by the APUMD model guard.
     """
     if not path:
@@ -131,20 +134,12 @@ def _validate_apumd_finetune(path: str | None) -> str | None:
             f"got {path}. TorchScript (.pth) and device packages (.pb) cannot "
             f"seed a finetune run."
         )
-    if suffix != ".pt":
-        raise ValueError(f"--finetune expects an APUMD .pt checkpoint, got {path}.")
-    try:
-        state = torch.load(path, map_location="cpu", weights_only=True)
-    except Exception:
-        state = torch.load(path, map_location="cpu", weights_only=False)
-    if isinstance(state, dict) and "model" in state:
-        state = state["model"]
-    extra = state.get("_extra_state", None) if isinstance(state, dict) else None
-    if not (isinstance(extra, dict) and "model_params" in extra):
+    if suffix not in (".pt", ".pt2"):
         raise ValueError(
-            f"{path} is not a valid DeePMD-kit fine-tuning checkpoint: "
-            "missing _extra_state.model_params."
+            f"--finetune expects a .pt checkpoint or a .pt2 package with an "
+            f"embedded fine-tuning state, got {path}."
         )
+    load_finetune_state(path)
     return path
 
 

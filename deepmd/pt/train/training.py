@@ -103,6 +103,9 @@ from deepmd.pt.utils.env import (
 from deepmd.pt.utils.finetune import (
     migrate_apumd_concat_to_strip,
 )
+from deepmd.pt.utils.finetune_state import (
+    load_finetune_state,
+)
 from deepmd.pt.utils.learning_rate import (
     BaseLR,
 )
@@ -760,9 +763,12 @@ class Trainer:
         ema_state_dict = None
         if resuming:
             log.info(f"Resuming from {resume_model}.")
-            state_dict = torch.load(
-                resume_model, map_location=DEVICE, weights_only=True
-            )
+            if finetune_model is not None:
+                state_dict = load_finetune_state(finetune_model)
+            else:
+                state_dict = torch.load(
+                    resume_model, map_location=DEVICE, weights_only=True
+                )
             if "model" in state_dict:
                 ema_state_dict = (
                     state_dict.get(EMA_CHECKPOINT_KEY)

@@ -7,8 +7,8 @@ from typing import (
 
 import torch
 
-from deepmd.pt.utils import (
-    env,
+from deepmd.pt.utils.finetune_state import (
+    load_finetune_state,
 )
 from deepmd.utils.finetune import (
     FinetuneRuleItem,
@@ -126,7 +126,7 @@ def get_finetune_rules(
     change_model_params: bool = True,
 ) -> tuple[dict[str, Any], dict[str, FinetuneRuleItem]]:
     """Get fine-tuning rules for a single-task or multi-task PyTorch model."""
-    state_dict = torch.load(finetune_model, map_location=env.DEVICE, weights_only=True)
+    state_dict = load_finetune_state(finetune_model)
     if "model" in state_dict:
         state_dict = state_dict["model"]
     return get_finetune_rules_from_model_params(
