@@ -102,12 +102,16 @@ def canonical_lower_evaluator(model: Any) -> str | None:
     Returns
     -------
     str or None
-        ``"dpa4c"`` or ``"dpa1"`` for fused operators, ``"graph"`` for the
-        graph forward, or ``None`` when the compact canonical lower does not
-        serve the model.
+        ``"dpa4c"`` or ``"dpa1"`` for fused operators, ``"dpa1_zbl"`` for the
+        fused DPA1 operator bracketed by the ZBL switch operators of a
+        DP+ZBL composition, ``"graph"`` for the graph forward, or ``None``
+        when the compact canonical lower does not serve the model.
     """
-    from deepmd.pt_expt.kernels.cuda.dpa1.canonical import (
+    from deepmd.kernels.cuda.dpa1.canonical import (
         canonical_model_eligible as dpa1_eligible,
+    )
+    from deepmd.kernels.cuda.dpa1.zbl_switch import (
+        dpzbl_canonical_eligible,
     )
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         canonical_model_eligible as dpa4c_eligible,
@@ -123,6 +127,13 @@ def canonical_lower_evaluator(model: Any) -> str | None:
         return "dpa4c"
     if dpa1_eligible(model):
         return "dpa1"
+    reads_no_frame_input = (
+        model.get_dim_fparam() == 0
+        and model.get_dim_aparam() == 0
+        and not model.atomic_model.required_topologies()
+    )
+    if dpzbl_canonical_eligible(model) and reads_no_frame_input:
+        return "dpa1_zbl"
     if (
         backend_device_type() == "cuda"
         and model_uses_graph_lower(model)

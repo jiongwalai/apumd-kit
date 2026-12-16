@@ -16,6 +16,9 @@ from deepmd.dpmodel.model.dp_model import (
     DPModelCommon,
 )
 
+from .ener_model import (
+    EnergyModel,
+)
 from .make_model import (
     _pad_nlist_for_export,
     make_model,
@@ -29,6 +32,19 @@ DPZBLModel_ = make_model(DPZBLLinearEnergyAtomicModel, T_Bases=(BaseModel,))
 
 @BaseModel.register("zbl")
 class DPZBLModel(DPModelCommon, DPZBLModel_):
+    # The graph and the compact canonical lowers read the atomic model alone,
+    # so the switched composition takes those of the energy model.
+    _to_public_keys = EnergyModel._to_public_keys
+    _translate_eager_call = EnergyModel._translate_eager_call
+    forward_lower_canonical_graph = EnergyModel.forward_lower_canonical_graph
+    forward_lower_canonical_graph_exportable = (
+        EnergyModel.forward_lower_canonical_graph_exportable
+    )
+    forward_lower_graph_exportable = EnergyModel.forward_lower_graph_exportable
+    forward_lower_graph_exportable_with_comm = (
+        EnergyModel.forward_lower_graph_exportable_with_comm
+    )
+
     def __init__(
         self,
         *args: Any,

@@ -63,6 +63,13 @@ runs its charge network through the same routes, by a table of its own. The
 measurement times that network in place of the energy fitting of the fused
 operator without a module, which runs the same kernels on runs of the same
 sizes; a charge network of the key of the energy fitting shares its table.
+
+The fused energy-force operator of compressed DPA1 takes the routes of its
+own fused shapes, those of the isolated kernels_cuda library
+(:func:`tune_dpa1_fitting_routes`). :mod:`deepmd.kernels.cuda.fitting_routes`
+measures them on the route-selecting twin of that operator, at both ends of
+every band of run sizes without trains, and the table is installed for the
+``dpa1_canonical_energy_force`` call of the trace to bake in.
 """
 
 from __future__ import (
@@ -798,9 +805,139 @@ def tune_fitting_routes(
         _tune_network(model, fitting, atom_bias, device)
 
 
+def tune_dpa1_fitting_routes(
+    model: torch.nn.Module, level: int, device: torch.device
+) -> None:
+    """Measure the fitting routes of a compressed DPA1 model on ``device``.
+
+    The fused energy-force operator of compressed DPA1, and of the DP+ZBL
+    composition that brackets it with the ZBL switch operators, evaluate the
+    fitting network through the fused shapes of the isolated kernels_cuda
+    library. Its rules serve a small run through them on a device of compute
+    capability 8.0 or later alone, and never through the small panels of S4,
+    which the runs of a small system leave to the per-layer kernels. The
+    measurement of :mod:`deepmd.kernels.cuda.fitting_routes` times those
+    shapes on the route-selecting twin of the operator at both ends of every
+    band of run sizes; the table it returns is installed here for the
+    ``dpa1_canonical_energy_force`` call of the next trace to bake in as a
+    literal, as :func:`tune_fitting_routes` does for DPA4C. The network is
+    read as the canonical chain reads it, through
+    :mod:`deepmd.kernels.cuda.graph_fitting`, whose fused operator admits the
+    tanh4 activation of the APUMD models that the fused operator of DPA4C
+    does not. A no-op for a model that another evaluator serves, for a
+    network that operator cannot reproduce, and where the environment names
+    a table through ``DP_FITTING_ROUTE_TABLE``, which is the choice of the
+    deployment.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        The model about to be frozen.
+    level : int
+        The ``DP_TRITON_INFER`` level, which the measurement does not read.
+    device : torch.device
+        The CUDA device the frozen model is compiled for.
+    """
+    del level
+    import dataclasses
+    import os
+
+    from deepmd.kernels.cuda import fitting_routes as measurement
+    from deepmd.kernels.cuda.dpa1.canonical import (
+        set_fitting_route_table,
+    )
+    from deepmd.kernels.cuda.graph_fitting import (
+        fitting_eligible,
+        fitting_operator_arguments,
+        node_tile,
+        set_fitting_route_table as set_graph_route_table,
+    )
+    from deepmd.pt_expt.model.graph_lower import (
+        canonical_lower_evaluator,
+    )
+    from deepmd.pt_expt.model.make_model import (
+        fused_atom_bias,
+    )
+
+    evaluator = canonical_lower_evaluator(model)
+    if evaluator not in ("dpa1", "dpa1_zbl"):
+        return
+    if os.environ.get("DP_FITTING_ROUTE_TABLE") or measurement._route_ops() is None:
+        return
+    if evaluator == "dpa1_zbl":
+        learned = model.atomic_model.models[0]
+        atomic_model = learned
+    else:
+        learned, _ = model.atomic_model.fused_decomposition()
+        atomic_model = model.atomic_model
+    if not fitting_eligible(learned.fitting_net):
+        return
+    cpu = fitting_operator_arguments(learned.fitting_net)
+    key = (
+        int(cpu.weights[0].shape[0]),
+        tuple(int(weight.shape[1]) for weight in cpu.weights),
+        tuple(int(residual) for residual in cpu.residuals),
+        int(cpu.activation),
+    )
+    fingerprint = _fingerprint(device)
+    if (fingerprint, key) not in _ROUTE_TABLES:
+        start = time.perf_counter()
+        # The measurement acts on the device of the freeze, like the searches
+        # of its samples.
+        with torch.cuda.device(device), torch.no_grad():
+            network = dataclasses.replace(
+                cpu,
+                weights=[weight.to(device) for weight in cpu.weights],
+                biases=[bias.to(device) for bias in cpu.biases],
+                head_weight=cpu.head_weight.to(device),
+                head_bias=cpu.head_bias.to(device),
+            )
+            bias = fused_atom_bias(atomic_model, learned).to(
+                device=device, dtype=torch.float64
+            )
+            table = tuple(
+                measurement.tune_fitting_routes(
+                    network,
+                    bias,
+                    ntypes=int(learned.descriptor.get_ntypes()),
+                    max_nodes=node_tile(),
+                )
+            )
+        if table:
+            _ROUTE_TABLES[(fingerprint, key)] = table
+        # The layout of the table (graph_fitting.cu): the magic word, the
+        # fingerprint, the interval count, the bounds of all but the last
+        # interval and one choice per interval. ``head`` counts the words up
+        # to and including the count.
+        head = 2 + len(fingerprint)
+        count = table[head - 1] if table else 0
+        log.info(
+            "Measured the fitting routes of hidden width %d on %s in %.1f s: "
+            "%d intervals, bounds %s, choices %s",
+            key[1][0],
+            torch.cuda.get_device_name(device),
+            time.perf_counter() - start,
+            count,
+            table[head : head + count - 1],
+            table[head + count - 1 :],
+        )
+    table = _ROUTE_TABLES.get((fingerprint, key), ())
+    # The canonical operator reads the table that dpa1.canonical holds; the
+    # route-selecting entry point of the measurement reads the one of
+    # graph_fitting. Both take the same table.
+    set_fitting_route_table(list(table))
+    set_graph_route_table(list(table))
+
+
 register_autotuner(
     "dpa4c_fitting_routes",
     tune_fitting_routes,
+    min_level=0,
+    lower_kinds=(CANONICAL_LOWER_KIND,),
+)
+register_autotuner(
+    "dpa1_fitting_routes",
+    tune_dpa1_fitting_routes,
     min_level=0,
     lower_kinds=(CANONICAL_LOWER_KIND,),
 )

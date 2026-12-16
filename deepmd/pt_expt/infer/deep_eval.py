@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import importlib
 import json
 import warnings
 from collections.abc import (
@@ -532,6 +533,11 @@ class DeepEval(DeepEvalBackend):
         mode via :meth:`_init_from_metadata`.  ``metadata.json`` is the
         only contract the inference path actually requires.
         """
+        # torch.export resolves custom-op targets while loading the graph,
+        # before model.json can reconstruct a descriptor. Register the Python
+        # Triton operators first; otherwise an accelerated archive fails to
+        # deserialize in a fresh inference process.
+        importlib.import_module("deepmd.pt_expt.descriptor.dpa1")
         extra_files = {
             "model.json": "",
             "model_def_script.json": "",
