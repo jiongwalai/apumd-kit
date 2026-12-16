@@ -89,3 +89,31 @@ def test_mapt_mapping2_matches_tf_reference_subset(tmp_path):
         dtype=np.float64,
     )
     np.testing.assert_almost_equal(pred_g[:8], ref_g_head, decimal=6)
+
+
+
+def test_s2g_reference_batches_keep_both_derivatives(tmp_path, monkeypatch):
+    """All columns, including the last partial batch, retain float64 values."""
+    table = MapTable(CONFIG, WEIGHT, str(tmp_path / "map.npy"))
+    table.shift_Gs = 0
+    samples = np.linspace(-0.5, 1.5, 11, dtype=np.float64)[:, None]
+    expected = table._run_s2g_batch(samples)
+    original = table._run_s2g_batch
+    sizes = []
+
+    def record_batch(rows):
+        sizes.append(len(rows))
+        return original(rows)
+
+    monkeypatch.setattr(table, "_run_s2g_batch", record_batch)
+    monkeypatch.setenv("APUMD_MAP_S2G_BATCH", "4")
+    actual = table._run_s2g_reference(samples)
+    assert sizes == [4, 4, 3]
+    np.testing.assert_array_equal(actual["s"], samples)
+    for key in ("g", "g_grad", "g_grad_grad"):
+        assert all(array.dtype == np.float64 for array in actual[key])
+        np.testing.assert_allclose(actual[key], expected[key], rtol=1e-12, atol=1e-12)
+
+    monkeypatch.setenv("APUMD_MAP_S2G_BATCH", "0")
+    with pytest.raises(ValueError, match="APUMD_MAP_S2G_BATCH must be positive"):
+        table._run_s2g_reference(samples)
