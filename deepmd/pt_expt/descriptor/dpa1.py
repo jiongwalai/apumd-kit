@@ -589,15 +589,12 @@ class DescrptDPA1(DescrptDPA1DP):
         comm_dict: dict | None = None,
         charge_spin: torch.Tensor | None = None,
     ) -> Any:
-        # APUMD QNN: fixed-table quantized descriptor forward (no attention,
-        # no trainable descriptor params).  Gate is the module-level
-        # ``apumd_cfg``; inert unless a pt_expt APUMD flow initialized it.
-        from deepmd.pt_expt.apumd.descriptor import (
-            apumd_quantize_active,
-            quantize_forward,
-        )
+        # Only the descriptor selected by install_apumd_hooks uses QNN tables.
+        if getattr(self, "_apumd_quantize_descriptor", False):
+            from deepmd.pt_expt.apumd.descriptor import (
+                quantize_forward,
+            )
 
-        if apumd_quantize_active():
             return quantize_forward(self, nlist, coord_ext, atype_ext)
         # Compressed descriptors take the tabulated dense path.
         if self.compress:

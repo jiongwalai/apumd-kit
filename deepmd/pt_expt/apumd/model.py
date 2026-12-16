@@ -190,8 +190,14 @@ def install_apumd_hooks(model: Any) -> None:
     )
 
     if apumd_quantize_active():
-        # QNN forward is dispatched inside DescrptDPA1.call via
-        # ``apumd_quantize_active()``; nothing to pre-install.
+        from deepmd.pt_expt.descriptor.dpa1 import (
+            DescrptDPA1,
+        )
+
+        # Include the learned branch of a composite ZBL model.
+        for module in model.modules():
+            if isinstance(module, DescrptDPA1):
+                module._apumd_quantize_descriptor = True
         return
     descriptor = _get_descriptor(model)
     if descriptor is not None:
