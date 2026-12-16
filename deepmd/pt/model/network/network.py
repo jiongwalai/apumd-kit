@@ -370,7 +370,7 @@ class TypeEmbedNetConsistent(nn.Module):
             self.seed,
             bias=self.use_tebd_bias,
         )
-        if apumd_cfg.enable and apumd_cfg.version == 1:
+        if apumd_cfg.building_model and apumd_cfg.version == 1:
             dp_weights = apumd_cfg.get_dp_init_weights()
             if dp_weights is not None:
                 for ii, layer in enumerate(self.embedding_net.layers):

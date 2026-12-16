@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from __future__ import annotations
 
+import pytest
 import torch
 from torch import nn
 
@@ -11,12 +12,7 @@ from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
 )
 
-# source/tests/pt/__init__.py pins the default device to an invalid cuda ordinal
-# on purpose; the APUMD fitting path creates tensors without an explicit device.
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 
 class _DummyLayer(nn.Module):

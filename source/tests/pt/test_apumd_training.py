@@ -21,10 +21,7 @@ from deepmd.pt.apumd.entrypoints.wrap import (
     Wrap,
 )
 
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 
 class _DummyModel:

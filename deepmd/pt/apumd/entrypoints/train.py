@@ -106,7 +106,8 @@ def _save_weight_from_ckpt(
         }
         for zkey in ZBL_MODEL_KEYS:
             model_cfg.pop(zkey, None)
-    model = pt_training.get_model_for_wrapper(model_cfg)
+    with apumd_cfg.model_build():
+        model = pt_training.get_model_for_wrapper(model_cfg)
     wrapper = ModelWrapper(model)
     wrapper.load_state_dict(state, strict=False)
     model_to_save = wrapper.model
@@ -313,7 +314,8 @@ def _check_init_model_compat(model_cfg: dict, ckpt_file: str) -> None:
     Raises RuntimeError when missing/unexpected keys are detected to avoid silent
     partial restore in CNN->QNN handoff.
     """
-    model = pt_training.get_model_for_wrapper(model_cfg)
+    with apumd_cfg.model_build():
+        model = pt_training.get_model_for_wrapper(model_cfg)
     wrapper = ModelWrapper(model)
     state = torch.load(ckpt_file, map_location="cpu", weights_only=True)
     state_dict = state["model"] if "model" in state else state
