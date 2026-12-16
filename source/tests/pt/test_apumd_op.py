@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import numpy as np
+import pytest
 import torch
-
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
 
 from deepmd.pt.apumd.utils.network import (
     FLT_MASK,
@@ -23,6 +19,8 @@ from deepmd.pt.apumd.utils.network import (
     quantize_apumd,
     tanh4_flt_apumd,
 )
+
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 
 def test_qf_matches_reference():

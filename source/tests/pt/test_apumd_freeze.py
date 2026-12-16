@@ -8,12 +8,7 @@ from deepmd.pt.apumd.entrypoints.freeze import (
     save_weight_pt,
 )
 
-# source/tests/pt/__init__.py pins the default device to an invalid cuda ordinal
-# on purpose; the APUMD weight export creates tensors without an explicit device.
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 
 def test_convert_mapping_basic():
