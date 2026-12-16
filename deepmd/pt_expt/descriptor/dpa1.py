@@ -11,6 +11,7 @@ from deepmd.dpmodel.common import (
 )
 from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 from deepmd.dpmodel.descriptor.dpa1 import (
+    apply_apumd_gr2d,
     build_dpa1_degree_weights,
     build_dpa1_moment_basis,
 )
@@ -69,6 +70,13 @@ from deepmd.pt_expt.utils.update_sel import (
 
 def _has_graph_fields(graph: Any, fields: tuple[str, ...]) -> bool:
     return all(getattr(graph, field, None) is not None for field in fields)
+
+
+def _uses_one_side_type_embedding(desc: Any) -> bool:
+    se = desc.se_atten
+    return bool(
+        se.type_one_side and not getattr(se, "_apumd_force_two_side_strip", False)
+    )
 
 
 _DESTINATION_CSR_FIELDS = ("destination_order", "destination_row_ptr")
@@ -149,7 +157,19 @@ def _env_mat(
         sw.view(nfnl, nnei, 1),
         torch.zeros(nfnl, nnei, 1, dtype=sw.dtype, device=sw.device),
     )
-    rr = rr.view(nfnl, nnei, 4) * exclude_mask[:, :, None].to(rr.dtype)
+    rr = (
+        rr.view(nfnl, nnei, 4)
+        * exclude_mask[:, :, None].to(rr.dtype)
+        * nlist_mask[:, :, None].to(rr.dtype)
+    )
+    if getattr(se, "_apumd_enable", False) and se.smooth:
+        center_type = atype_ext_for_env[:, :nloc].reshape(-1)
+        avg = se.mean[:, 0, 0][center_type].view(nfnl, 1, 1)
+        stddev = se.stddev[:, 0, 0][center_type].view(nfnl, 1, 1)
+        recovered_r = rr[:, :, 0:1] * stddev + avg
+        switch_arg = 1.0 - se.rcut_smth * recovered_r
+        recovered_switch = (-switch_arg * switch_arg * switch_arg + 1.0).clamp(0.0, 1.0)
+        sw = recovered_switch * nlist_mask[:, :, None].to(recovered_switch.dtype)
     ss = rr[:, :, :1]
     moment_basis = rr
     if se.lmax > 1:
@@ -202,7 +222,7 @@ def _strip_pair_index(
     nlist_index = nlist_masked.view(nf, nloc * nnei)
     nei_type = torch.gather(atype_ext, dim=1, index=nlist_index)
     nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
-    if se.type_one_side:
+    if _uses_one_side_type_embedding(desc):
         return nei_type.reshape(-1).to(torch.long)
     atype = remap_atype_to_padding(atype_ext[:, :nloc], ntypes_with_padding)
     idx_i = torch.tile(atype.reshape(-1, 1) * ntypes_with_padding, [1, nnei]).view(-1)
@@ -237,7 +257,7 @@ def _concat_embedding_input(
     nlist_tebd = torch.gather(atype_embd_ext, dim=1, index=idx).view(
         nfnl, nnei, tebd_dim
     )
-    if se.type_one_side:
+    if _uses_one_side_type_embedding(desc):
         return torch.cat([ss, nlist_tebd], dim=-1)
     # center type embedding, broadcast over neighbors
     atype_embd = atype_embd_ext[:, :nloc, :].reshape(nfnl, 1, tebd_dim)
@@ -275,7 +295,10 @@ def _grrg_from_moment(
             xyz_scatter,
         )
         xyz_scatter_2 = xyz_scatter_2 * degree_weights.view(1, -1, 1)
-    result = torch.matmul(xyz_scatter_1, xyz_scatter_2)
+    if getattr(se, "_apumd_enable", False):
+        result = apply_apumd_gr2d(xyz_scatter_1, se.axis_neuron)
+    else:
+        result = torch.matmul(xyz_scatter_1, xyz_scatter_2)
     result = result.view(nf, nloc, ng * se.axis_neuron)
     rot_mat = rot_mat.view(nf, nloc, ng, 3)
     if desc.concat_output_tebd:
@@ -295,7 +318,7 @@ def _type_pair_table(desc: Any, type_embedding: torch.Tensor) -> torch.Tensor:
     ``(neighbor, center)`` pair, mirroring the dense reference.
     """
     se = desc.se_atten
-    if se.type_one_side:
+    if _uses_one_side_type_embedding(desc):
         return se.cal_g_strip(type_embedding, 0)
     nt = type_embedding.shape[1]
     ntypes_with_padding = type_embedding.shape[0]
@@ -536,7 +559,7 @@ class DescrptDPA1(DescrptDPA1DP):
             full_embd = self.type_embedding.call()
             nt, t_dim = full_embd.shape
 
-            if self.se_atten.type_one_side:
+            if _uses_one_side_type_embedding(self):
                 # One-side: only neighbor types
                 # (ntypes+1) x tebd_dim -> (ntypes+1) x ng
                 embd_tensor = self.se_atten.embeddings_strip[0].call(full_embd).detach()
@@ -566,6 +589,16 @@ class DescrptDPA1(DescrptDPA1DP):
         comm_dict: dict | None = None,
         charge_spin: torch.Tensor | None = None,
     ) -> Any:
+        # APUMD QNN: fixed-table quantized descriptor forward (no attention,
+        # no trainable descriptor params).  Gate is the module-level
+        # ``apumd_cfg``; inert unless a pt_expt APUMD flow initialized it.
+        from deepmd.pt_expt.apumd.descriptor import (
+            apumd_quantize_active,
+            quantize_forward,
+        )
+
+        if apumd_quantize_active():
+            return quantize_forward(self, nlist, coord_ext, atype_ext)
         # Compressed descriptors take the tabulated dense path.
         if self.compress:
             return self._call_compressed(coord_ext, atype_ext, nlist)
@@ -666,6 +699,10 @@ class DescrptDPA1(DescrptDPA1DP):
         """Compressed DPA1 must trace its fused opaque operator."""
         if not self.geo_compress:
             return True
+        # the flag is read through getattr: a stand-in block that is not the
+        # dpmodel se_atten (as in the capability-seam tests) is not APUMD
+        if getattr(self.se_atten, "_apumd_enable", False):
+            return True
         return self._fused_eligible("cuda")
 
     def _fused_eligible(self, backend: str) -> bool:
@@ -701,6 +738,12 @@ class DescrptDPA1(DescrptDPA1DP):
             return False
         layers = se.embeddings[0].layers
         if backend == "cuda":
+            if getattr(se, "_apumd_enable", False):
+                # The CUDA operators currently implement the standard DPA1
+                # env-matrix switch and G^T G contraction.  APUMD requires
+                # its recovered switch and wrapped channel-wise G G^T
+                # contraction, which are not part of the opaque op contract.
+                return False
             if self.geo_compress:
                 # The tabulated kernel replaces the embedding MLP, so its width
                 # stack is unconstrained; only the table width (``neuron[-1]``)
@@ -891,16 +934,25 @@ class DescrptDPA1(DescrptDPA1DP):
             gg_t = gg_t * sw.view(nfnl, self.se_atten.nnei, 1)
 
         if self.geo_compress:
-            is_sorted = len(self.se_atten.exclude_types) == 0
-            xyz_scatter = torch.ops.deepmd.tabulate_fusion_se_atten(
-                self.compress_data[0].contiguous(),
-                self.compress_info[0].cpu().contiguous(),
-                ss.reshape(-1, 1).contiguous(),
-                moment_basis.contiguous(),
-                gg_t.reshape(-1, gg_t.size(-1)).contiguous(),
-                self.se_atten.neuron[-1],
-                is_sorted,
-            )[0]
+            if ss.device.type == "cpu":
+                xyz_scatter = self.se_atten._tabulate_fusion_se_atten(
+                    self.compress_data[0],
+                    self.compress_info[0],
+                    ss,
+                    moment_basis,
+                    gg_t,
+                    self.se_atten.neuron[-1],
+                )
+            else:
+                xyz_scatter = torch.ops.deepmd.tabulate_fusion_se_atten(
+                    self.compress_data[0].contiguous(),
+                    self.compress_info[0].cpu().contiguous(),
+                    ss.reshape(-1, 1).contiguous(),
+                    moment_basis.contiguous(),
+                    gg_t.reshape(-1, gg_t.size(-1)).contiguous(),
+                    self.se_atten.neuron[-1],
+                    False,
+                )[0]
         else:
             # No geometric compression: run embedding net + attention.
             gg_s = self.se_atten.embeddings[0].call(ss)
@@ -986,6 +1038,13 @@ class DescrptDPA1(DescrptDPA1DP):
         rr = (em - se.mean[:, 0, :][center_type_for_stats]) / se.stddev[:, 0, :][
             center_type_for_stats
         ]
+        if getattr(se, "_apumd_enable", False) and se.smooth:
+            avg = se.mean[:, 0, 0][center_type_for_stats]
+            stddev = se.stddev[:, 0, 0][center_type_for_stats]
+            recovered_r = rr[:, 0:1] * stddev[:, None] + avg[:, None]
+            switch_arg = 1.0 - se.rcut_smth * recovered_r
+            sw = (-switch_arg * switch_arg * switch_arg + 1.0).clamp(0.0, 1.0)
+            sw = sw * graph.edge_mask[:, None].to(sw.dtype)
         moment_basis = rr
         if se.lmax > 1:
             moment_basis = build_dpa1_moment_basis(
@@ -1002,7 +1061,11 @@ class DescrptDPA1(DescrptDPA1DP):
         ntypes = type_embedding.shape[0]
         center_type = remap_atype_to_padding(center_type, ntypes)
         nei_type = remap_atype_to_padding(nei_type, ntypes)
-        pair_idx = nei_type if se.type_one_side else center_type * ntypes + nei_type
+        pair_idx = (
+            nei_type
+            if _uses_one_side_type_embedding(self)
+            else center_type * ntypes + nei_type
+        )
         gate = self.type_embd_data[pair_idx]
         if se.smooth:
             gate = gate * sw
@@ -1010,7 +1073,9 @@ class DescrptDPA1(DescrptDPA1DP):
         # === Step 3. Tabulated embedding and per-edge moment outer product ===
         # Each edge is a one-neighbor block, so the operator's neighbor sum is
         # the identity and it returns the per-edge outer product em (x) g.
-        is_sorted = len(se.exclude_types) == 0
+        # Neighbor padding is layout data, not a property of pair exclusions.
+        # The GPU early-break path is only safe for a proven contiguous suffix.
+        # Canonical graph rows can still carry guard slots, so use the full scan.
         outer = torch.ops.deepmd.tabulate_fusion_se_atten(
             self.compress_data[0].contiguous(),
             self.compress_info[0].cpu().contiguous(),
@@ -1018,7 +1083,7 @@ class DescrptDPA1(DescrptDPA1DP):
             moment_basis.reshape(-1, 1, moment_basis.shape[-1]).contiguous(),
             gate.contiguous(),
             ng,
-            is_sorted,
+            False,
         )[0]
 
         # === Step 4. Moment reduction and G^T G contraction ===
@@ -1042,7 +1107,12 @@ class DescrptDPA1(DescrptDPA1DP):
                 gr,
             )
             gr_sub = gr_sub * degree_weights.view(1, -1, 1)
-        grrg = torch.matmul(gr_perm, gr_sub).reshape(n_total, ng * se.axis_neuron)
+        if getattr(se, "_apumd_enable", False):
+            grrg = apply_apumd_gr2d(gr_perm, se.axis_neuron).reshape(
+                n_total, ng * se.axis_neuron
+            )
+        else:
+            grrg = torch.matmul(gr_perm, gr_sub).reshape(n_total, ng * se.axis_neuron)
         grrg = grrg.to(graph.edge_vec.dtype)
         if self.concat_output_tebd:
             grrg = torch.cat([grrg, type_embedding[atype]], dim=-1)
@@ -1230,6 +1300,13 @@ class DescrptDPA1(DescrptDPA1DP):
             edge_mask=graph.edge_mask,
             return_sw=True,
         )  # (E, 4), (E, 1)
+        if se._apumd_enable and se.smooth:
+            avg = se.mean[:, 0, 0][center_type_for_stats]
+            stddev = se.stddev[:, 0, 0][center_type_for_stats]
+            recovered_r = rr[:, 0:1] * stddev[:, None] + avg[:, None]
+            switch_arg = 1.0 - se.rcut_smth * recovered_r
+            sw_e = (-switch_arg * switch_arg * switch_arg + 1.0).clamp(0.0, 1.0)
+            sw_e = sw_e * graph.edge_mask[:, None].to(sw_e.dtype)
         ss = rr[:, 0:1]
         ng = se.neuron[-1]
         if strip:
@@ -1244,7 +1321,7 @@ class DescrptDPA1(DescrptDPA1DP):
             ntypes_with_padding = type_embedding.shape[0]
             center_type = remap_atype_to_padding(center_type, ntypes_with_padding)
             nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
-            if se.type_one_side:
+            if _uses_one_side_type_embedding(self):
                 gate_idx = nei_type.to(torch.long)
             else:
                 gate_idx = center_type.to(
@@ -1264,7 +1341,7 @@ class DescrptDPA1(DescrptDPA1DP):
             center_type = remap_atype_to_padding(center_type, ntypes_with_padding)
             nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
             nlist_tebd = type_embedding[nei_type]  # (E, tebd_dim)
-            if se.type_one_side:
+            if _uses_one_side_type_embedding(self):
                 emb_in = torch.cat([ss, nlist_tebd], dim=-1)
             else:
                 center_tebd = type_embedding[center_type]  # (E, tebd_dim)
@@ -1318,7 +1395,10 @@ class DescrptDPA1(DescrptDPA1DP):
         gr_perm = gr.permute(0, 2, 1)  # (N, ng, 4)
         rot_mat = gr_perm[:, :, 1:4]  # (N, ng, 3)
         gr_sub = gr[:, :, : se.axis_neuron]  # (N, 4, axis)
-        grrg = torch.matmul(gr_perm, gr_sub)  # (N, ng, axis)
+        if se._apumd_enable:
+            grrg = apply_apumd_gr2d(gr_perm, se.axis_neuron)
+        else:
+            grrg = torch.matmul(gr_perm, gr_sub)  # (N, ng, axis)
         grrg = grrg.reshape(n_total, ng * se.axis_neuron).to(graph.edge_vec.dtype)
         if self.concat_output_tebd:
             atype_embd = type_embedding[atype]  # (N, tebd_dim)
