@@ -680,6 +680,12 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             force_load=FLAGS.force_load,
             output=FLAGS.output,
         )
+    elif FLAGS.command == "attach-finetune-state":
+        from deepmd.pt.utils.finetune_state import (
+            attach_finetune_state,
+        )
+
+        attach_finetune_state(FLAGS.ckpt, FLAGS.model, FLAGS.output)
     elif FLAGS.command == "train-apumd":
         from deepmd.pt.apumd.entrypoints.train import (
             train_apumd,
