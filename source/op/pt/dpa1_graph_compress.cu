@@ -76,6 +76,7 @@ Arguments make_common_arguments(long node_count,
                                 int basis_dim,
                                 int type_count,
                                 bool one_side,
+                                bool apumd,
                                 bool smooth,
                                 int axis,
                                 bool canonical,
@@ -114,6 +115,7 @@ Arguments make_common_arguments(long node_count,
   arguments.type_count = type_count;
   arguments.axis = axis;
   arguments.one_side = one_side;
+  arguments.apumd = apumd;
   arguments.smooth = smooth;
   arguments.canonical = canonical;
   arguments.masked = edge_mask.numel() != 0;
@@ -267,7 +269,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dpa1_graph_compress(
   const auto edge_vec_float = edge_vec.to(torch::kFloat32).contiguous();
   const auto stream = at::cuda::getCurrentCUDAStream();
   Arguments arguments = make_common_arguments(
-      node_count, static_cast<int>(basis_dim), ntypes, type_one_side != 0,
+      node_count, static_cast<int>(basis_dim), ntypes, type_one_side == 1,
+      type_one_side == 2,
       smooth != 0, static_cast<int>(axis), canonical, static_cast<float>(rcut),
       static_cast<float>(rcut_smooth), static_cast<float>(protection),
       static_cast<float>(1.0 / neighbors), static_cast<float>(lower),
@@ -339,7 +342,7 @@ torch::Tensor dpa1_graph_compress_backward(
   if (node_count == 0) {
     return torch::zeros_like(edge_vec);
   }
-  const int ntypes = type_one_side
+  const int ntypes = type_one_side == 1
                          ? static_cast<int>(gate_table.size(0))
                          : static_cast<int>(llround(
                                sqrt(static_cast<double>(gate_table.size(0)))));
@@ -357,7 +360,8 @@ torch::Tensor dpa1_graph_compress_backward(
   auto edge_gradient = torch::empty_like(edge_vec_float);
   const auto stream = at::cuda::getCurrentCUDAStream();
   Arguments arguments = make_common_arguments(
-      node_count, basis_dim, ntypes, type_one_side != 0, smooth != 0,
+      node_count, basis_dim, ntypes, type_one_side == 1, type_one_side == 2,
+      smooth != 0,
       static_cast<int>(axis), canonical, static_cast<float>(rcut),
       static_cast<float>(rcut_smooth), static_cast<float>(protection),
       static_cast<float>(1.0 / neighbors), static_cast<float>(lower),

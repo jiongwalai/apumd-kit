@@ -100,14 +100,18 @@ __device__ __forceinline__ float sigmoid(float z) {
   return 0.5f * (1.f + tanhf(0.5f * z));
 }
 
-// Activation codes follow
-// deepmd.pt_expt.kernels.triton.dpa1.activation.ACT_CODES (0 = tanh, 1 = silu).
-// Value and derivative are separate because the forward needs only the former
-// and the backward only the latter.
+// Activation codes: 0 = tanh, 1 = silu, 2 = APUMD tanh4. Value and derivative
+// are separate because the forward needs only the former and the backward only
+// the latter.
 template <int ACT>
 __device__ __forceinline__ float act_value(float z) {
   if constexpr (ACT == 0) {
     return tanhf(z);
+  } else if constexpr (ACT == 2) {
+    const float a = fminf(fabsf(z), 2.0f);
+    const float value =
+        a + 0.0625f * a * a * a * a - 0.25f * a * a * a;
+    return copysignf(value, z);
   }
   return z * sigmoid(z);
 }
@@ -117,6 +121,12 @@ __device__ __forceinline__ float act_derivative(float z) {
   if constexpr (ACT == 0) {
     const float a = tanhf(z);
     return 1.f - a * a;
+  } else if constexpr (ACT == 2) {
+    const float a = fabsf(z);
+    if (a >= 2.0f) {
+      return 0.0f;
+    }
+    return 1.0f - 0.75f * a * a + 0.25f * a * a * a;
   }
   const float s = sigmoid(z);
   return s * (1.f + z * (1.f - s));
@@ -1432,13 +1442,15 @@ __global__ void transpose_weights_kernel(const FusedNetwork p,
 // Launch.
 // ---------------------------------------------------------------------------
 
-/// Dispatch a kernel template over the two supported activation codes.
+/// Dispatch a kernel template over the supported activation codes.
 template <typename Fn>
 void dispatch_activation(long act, Fn&& launch) {
   if (act == 0) {
     launch(std::integral_constant<int, 0>{});
-  } else {
+  } else if (act == 1) {
     launch(std::integral_constant<int, 1>{});
+  } else {
+    launch(std::integral_constant<int, 2>{});
   }
 }
 
