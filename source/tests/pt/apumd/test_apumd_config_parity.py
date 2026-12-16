@@ -3,8 +3,8 @@
 
 Covers the saved ``config.npy`` layout, the derived scalars, the rejected
 settings, ``apply_min_nbor_dist`` (TF ``check_switch_range`` priority) and
-``get_s_range``.  Runs with numpy only; the golden comparison against the TF
-``ref/*.npy`` files is skipped when those fixtures are absent.
+``get_s_range``.  Use the checked-in TensorFlow 1.1.4.0 export for the
+version-derived configuration checks.
 """
 
 from __future__ import annotations
@@ -359,23 +359,24 @@ def _flatten(node, path=""):
     return leaves
 
 
-@pytest.mark.skipif(
-    not (_REF_DIR / "config_v1_ni256_fea64_tanh.npy").is_file(),
-    reason="TF golden config fixture (B0.3) not available in this worktree",
-)
 def test_version_derived_config_matches_tf_golden_1_1_4_0():
-    """Recursive comparison against the TF golden ``config.npy`` (1.1.4.0).
+    """Compare the uninitialized template with a packed GeTe model.
 
-    Only the version-derived fields are compared here: ``dmin`` / ``smin`` /
-    ``smax`` / ``ntype`` depend on the exported weights and are covered by the
-    ``dmin`` parity test of B8.1.
+    Training supplies the type map and neighbor statistics. Packing
+    populates the row lengths and widths. Check the states on each side
+    explicitly and compare every remaining version field recursively.
     """
-    golden = np.load(
-        str(_REF_DIR / "config_v1_ni256_fea64_tanh.npy"), allow_pickle=True
-    )[0]
-    cfg = _make_cfg()
-    pt = _flatten(cfg.config)
+    golden = np.load(_REF_DIR / "config_114_cnn.npy", allow_pickle=True)[0]
+    pt = _flatten(_make_cfg().config)
     tf = _flatten(golden)
+    assert pt.pop("/dpin/type_map") == []
+    assert tf.pop("/dpin/type_map") == ["Ge", "Te"]
+    for key, sizes in (
+        ("NH_DATA", [128, 49664, 49664, 6144, 6144, 128, 131072, 131072, 65536, 8192]),
+        ("NW_DATA", [18, 18, 18, 8, 8, 8, 8, 8, 8, 8]),
+    ):
+        assert pt.pop(f"/size/{key}") == [0] * 7
+        assert tf.pop(f"/size/{key}") == sizes
     stat_keys = {"/dscp/dmin", "/dscp/smin", "/dscp/smax", "/dscp/ntype"}
     diffs = []
     for path in sorted(set(pt) | set(tf)):
