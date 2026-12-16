@@ -378,6 +378,7 @@ required by the models and features used in your work.
    cli
    third-party/index
    agent-skills
+   apumd/index
    nvnmd/index
    env
    troubleshooting/index
