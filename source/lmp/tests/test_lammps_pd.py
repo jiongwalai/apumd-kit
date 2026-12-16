@@ -2,9 +2,6 @@
 import importlib
 import os
 import shutil
-import subprocess as sp
-import sys
-import tempfile
 from pathlib import (
     Path,
 )
@@ -15,8 +12,15 @@ import pytest
 from lammps import (
     PyLammps,
 )
-from write_lmp_data import (
-    write_lmp_data,
+from lammps_test_utils import (
+    make_atomic_lammps,
+    remove_test_files,
+    require_backend,
+    run_mpi_model_deviation,
+    write_water_data_variants,
+)
+from model_convert import (
+    ensure_converted_pb,
 )
 
 pbtxt_file2 = (
@@ -223,58 +227,21 @@ type_OH = np.array([1, 2, 2, 1, 2, 2])
 type_HO = np.array([2, 1, 1, 2, 1, 1])
 
 
-sp.check_output(
-    f"{sys.executable} -m deepmd convert-from pbtxt -i {pbtxt_file2.resolve()} -o {pb_file2.resolve()}".split()
-)
-
-
 def setup_module():
-    write_lmp_data(box, coord, type_OH, data_file)
-    write_lmp_data(box, coord, type_HO, data_type_map_file)
-    write_lmp_data(
-        box * constants.dist_metal2si,
-        coord * constants.dist_metal2si,
-        type_OH,
-        data_file_si,
+    require_backend("ENABLE_PADDLE", "Paddle")
+    if os.environ.get("ENABLE_TENSORFLOW", "1") == "1":
+        ensure_converted_pb(pbtxt_file2, pb_file2)
+    write_water_data_variants(
+        box, coord, type_OH, type_HO, data_file, data_type_map_file, data_file_si
     )
 
 
 def teardown_module():
-    os.remove(data_file)
-    os.remove(data_type_map_file)
+    remove_test_files(data_file, data_type_map_file, data_file_si, md_file)
 
 
 def _lammps(data_file, units="metal") -> PyLammps:
-    lammps = PyLammps()
-    lammps.units(units)
-    lammps.boundary("p p p")
-    lammps.atom_style("atomic")
-    if units == "metal" or units == "real":
-        lammps.neighbor("2.0 bin")
-    elif units == "si":
-        lammps.neighbor("2.0e-10 bin")
-    else:
-        raise ValueError("units should be metal, real, or si")
-    lammps.neigh_modify("every 10 delay 0 check no")
-    lammps.read_data(data_file.resolve())
-    if units == "metal" or units == "real":
-        lammps.mass("1 16")
-        lammps.mass("2 2")
-    elif units == "si":
-        lammps.mass("1 %.10e" % (16 * constants.mass_metal2si))
-        lammps.mass("2 %.10e" % (2 * constants.mass_metal2si))
-    else:
-        raise ValueError("units should be metal, real, or si")
-    if units == "metal":
-        lammps.timestep(0.0005)
-    elif units == "real":
-        lammps.timestep(0.5)
-    elif units == "si":
-        lammps.timestep(5e-16)
-    else:
-        raise ValueError("units should be metal, real, or si")
-    lammps.fix("1 all nve")
-    return lammps
+    return make_atomic_lammps(data_file, units)
 
 
 @pytest.fixture
@@ -333,13 +300,17 @@ def test_pair_deepmd_virial(lammps):
         assert lammps.atoms[ii].force == pytest.approx(
             expected_f[lammps.atoms[ii].id - 1]
         )
-    idx_map = lammps.lmp.numpy.extract_atom("id") - 1
+    idx_map = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
     for ii in range(9):
         assert np.array(
             lammps.variables[f"virial{ii}"].value
         ) / constants.nktv2p == pytest.approx(expected_v[idx_map, ii], RTOL, ATOL)
 
 
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_model_devi(lammps):
     lammps.pair_style(
         f"deepmd {pb_file.resolve()} {pb_file2.resolve()} out_file {md_file.resolve()} out_freq 1 atomic"
@@ -366,6 +337,10 @@ def test_pair_deepmd_model_devi(lammps):
     assert md[3] == pytest.approx(np.sqrt(np.mean(np.square(expected_md_v))))
 
 
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_model_devi_virial(lammps):
     lammps.pair_style(
         f"deepmd {pb_file.resolve()} {pb_file2.resolve()} out_file {md_file.resolve()} out_freq 1 atomic"
@@ -384,7 +359,7 @@ def test_pair_deepmd_model_devi_virial(lammps):
         assert lammps.atoms[ii].force == pytest.approx(
             expected_f[lammps.atoms[ii].id - 1], RTOL, ATOL
         )
-    idx_map = lammps.lmp.numpy.extract_atom("id") - 1
+    idx_map = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
     for ii in range(9):
         assert np.array(
             lammps.variables[f"virial{ii}"].value
@@ -406,6 +381,10 @@ def test_pair_deepmd_model_devi_virial(lammps):
     )
 
 
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_model_devi_atomic_relative(lammps):
     relative = 1.0
     lammps.pair_style(
@@ -435,6 +414,10 @@ def test_pair_deepmd_model_devi_atomic_relative(lammps):
     assert md[3] == pytest.approx(np.sqrt(np.mean(np.square(expected_md_v))))
 
 
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_model_devi_atomic_relative_v(lammps):
     relative = 1.0
     lammps.pair_style(
@@ -516,7 +499,7 @@ def test_pair_deepmd_virial_real(lammps_real):
             RTOL,
             ATOL,
         )
-    idx_map = lammps_real.lmp.numpy.extract_atom("id") - 1
+    idx_map = lammps_real.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
     for ii in range(9):
         assert np.array(
             lammps_real.variables[f"virial{ii}"].value
@@ -527,6 +510,10 @@ def test_pair_deepmd_virial_real(lammps_real):
         )
 
 
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_model_devi_real(lammps_real):
     lammps_real.pair_style(
         f"deepmd {pb_file.resolve()} {pb_file2.resolve()} out_file {md_file.resolve()} out_freq 1 atomic"
@@ -557,6 +544,10 @@ def test_pair_deepmd_model_devi_real(lammps_real):
     )
 
 
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_model_devi_virial_real(lammps_real):
     lammps_real.pair_style(
         f"deepmd {pb_file.resolve()} {pb_file2.resolve()} out_file {md_file.resolve()} out_freq 1 atomic"
@@ -581,7 +572,7 @@ def test_pair_deepmd_model_devi_virial_real(lammps_real):
             RTOL,
             ATOL,
         )
-    idx_map = lammps_real.lmp.numpy.extract_atom("id") - 1
+    idx_map = lammps_real.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
     for ii in range(9):
         assert np.array(
             lammps_real.variables[f"virial{ii}"].value
@@ -621,6 +612,10 @@ def test_pair_deepmd_model_devi_virial_real(lammps_real):
     )
 
 
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_model_devi_atomic_relative_real(lammps_real):
     relative = 1.0
     lammps_real.pair_style(
@@ -654,6 +649,10 @@ def test_pair_deepmd_model_devi_atomic_relative_real(lammps_real):
     )
 
 
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_model_devi_atomic_relative_v_real(lammps_real):
     relative = 1.0
     lammps_real.pair_style(
@@ -714,25 +713,19 @@ def test_pair_deepmd_si(lammps_si):
     ("balance_args",),
     [(["--balance"],), ([],)],
 )
+@pytest.mark.skipif(
+    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
+    reason="Skip test because TensorFlow support is not enabled.",
+)
 def test_pair_deepmd_mpi(balance_args: list):
-    with tempfile.NamedTemporaryFile() as f:
-        sp.check_call(
-            [
-                "mpirun",
-                "-n",
-                "2",
-                sys.executable,
-                Path(__file__).parent / "run_mpi_pair_deepmd.py",
-                data_file,
-                pb_file,
-                pb_file2,
-                md_file,
-                f.name,
-                *balance_args,
-            ]
-        )
-        arr = np.loadtxt(f.name, ndmin=1)
-    pe = arr[0]
+    pe = run_mpi_model_deviation(
+        Path(__file__).parent / "run_mpi_pair_deepmd.py",
+        data_file,
+        pb_file,
+        pb_file2,
+        md_file,
+        extra_args=balance_args,
+    )
 
     relative = 1.0
     assert pe == pytest.approx(expected_e)
