@@ -42,6 +42,16 @@ def load_library(module_name: str) -> bool:
     module_file = (SHARED_LIB_DIR / (prefix + module_name)).with_suffix(ext).resolve()
 
     if module_file.is_file():
+        # Skip if this library was already loaded by torch.ops.load_library.
+        if str(module_file) in torch.ops.loaded_libraries:
+            return True
+        # Skip if ops were already registered via C++ shared-library linkage
+        # (e.g. LAMMPS plugin links libdeepmd_op_pt.so at the C++ level).
+        # TORCH_LIBRARY(deepmd, m) in print_summary.cc registers "enable_mpi"
+        # as the first op; if it's accessible, the library is already loaded.
+        # Calling torch.ops.load_library again would abort() the process.
+        if hasattr(torch.ops, "deepmd") and hasattr(torch.ops.deepmd, "enable_mpi"):
+            return True
         try:
             torch.ops.load_library(module_file)
         except OSError as e:
@@ -73,8 +83,8 @@ def load_library(module_name: str) -> bool:
                     f"incompatible and thus an error is raised when loading {module_name}. "
                     f"You need to install PyTorch {PT_VERSION}, or rebuild deepmd-kit "
                     f"against PyTorch {pt_py_version}.\nIf you are using a wheel from "
-                    "PyPI, you may consider to install deepmd-kit execuating "
-                    "`DP_ENABLE_PYTORCH=1 pip install deepmd-kit --no-binary deepmd-kit` "
+                    "PyPI, you may consider rebuilding deepmd-kit with "
+                    "`pip install deepmd-kit --no-binary deepmd-kit` "
                     "instead."
                 ) from e
             error_message = (
@@ -117,23 +127,8 @@ if GLOBAL_CONFIG.get("cibuildwheel", "0") == "1" and platform.system() in (
 ):
     load_mpi_library()
 
-try:
-    ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
-except (ValueError, RuntimeError):
-    ENABLE_CUSTOMIZED_OP = False
-
-ENABLE_APUMD_CXX_OP = False
-try:
-    _apumd_lib = (SHARED_LIB_DIR / "libdeepmd_apumd_pt.so").resolve()
-    if _apumd_lib.is_file():
-        torch.ops.load_library(str(_apumd_lib))
-        ENABLE_APUMD_CXX_OP = hasattr(torch.ops, "deepmd_apumd")
-except Exception:
-    pass
-if not ENABLE_APUMD_CXX_OP and ENABLE_CUSTOMIZED_OP:
-    ENABLE_APUMD_CXX_OP = hasattr(torch.ops, "deepmd_apumd")
+ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
 
 __all__ = [
-    "ENABLE_APUMD_CXX_OP",
     "ENABLE_CUSTOMIZED_OP",
 ]

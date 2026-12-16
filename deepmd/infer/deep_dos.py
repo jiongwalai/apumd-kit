@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
     Any,
-    Optional,
-    Union,
 )
 
 import numpy as np
@@ -61,11 +59,11 @@ class DeepDOS(DeepEval):
     def eval(
         self,
         coords: np.ndarray,
-        cells: Optional[np.ndarray],
-        atom_types: Union[list[int], np.ndarray],
+        cells: np.ndarray | None,
+        atom_types: list[int] | np.ndarray,
         atomic: bool = False,
-        fparam: Optional[np.ndarray] = None,
-        aparam: Optional[np.ndarray] = None,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
         mixed_type: bool = False,
         **kwargs: Any,
     ) -> tuple[np.ndarray, ...]:
@@ -126,18 +124,14 @@ class DeepDOS(DeepEval):
             aparam=aparam,
             **kwargs,
         )
-        # energy = results["dos_redu"].reshape(nframes, self.get_numb_dos())
-        atomic_energy = results["dos"].reshape(nframes, natoms, self.get_numb_dos())
-        # not same as dos_redu... why?
-        energy = np.sum(atomic_energy, axis=1)
-
+        energy = results["dos_redu"].reshape(nframes, self.get_numb_dos())
         if atomic:
+            atomic_energy = results["dos"].reshape(nframes, natoms, self.get_numb_dos())
             return (
                 energy,
                 atomic_energy,
             )
-        else:
-            return (energy,)
+        return (energy,)
 
     def get_numb_dos(self) -> int:
         return self.deep_eval.get_numb_dos()

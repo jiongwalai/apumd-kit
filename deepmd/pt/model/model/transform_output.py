@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    Optional,
-)
 
 import torch
 
@@ -15,12 +12,17 @@ from deepmd.dpmodel import (
 from deepmd.pt.utils import (
     env,
 )
+from deepmd.pt_expt.kernels.utils import (
+    cuda_infer_level,
+    triton_infer_level,
+    use_cutile_infer,
+)
 
 
 def atomic_virial_corr(
     extended_coord: torch.Tensor,
     atom_energy: torch.Tensor,
-):
+) -> torch.Tensor:
     nall = extended_coord.shape[1]
     nloc = atom_energy.shape[1]
     coord, _ = torch.split(extended_coord, [nloc, nall - nloc], dim=1)
@@ -29,7 +31,7 @@ def atomic_virial_corr(
     ce = coord * atom_energy
     sumce0, sumce1, sumce2 = torch.split(torch.sum(ce, dim=1), [1, 1, 1], dim=-1)
     faked_grad = torch.ones_like(sumce0)
-    lst = torch.jit.annotate(list[Optional[torch.Tensor]], [faked_grad])
+    lst = torch.jit.annotate(list[torch.Tensor | None], [faked_grad])
     extended_virial_corr0 = torch.autograd.grad(
         [sumce0],
         [extended_coord],
@@ -72,9 +74,9 @@ def task_deriv_one(
     do_virial: bool = True,
     do_atomic_virial: bool = False,
     create_graph: bool = True,
-):
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     faked_grad = torch.ones_like(energy)
-    lst = torch.jit.annotate(list[Optional[torch.Tensor]], [faked_grad])
+    lst = torch.jit.annotate(list[torch.Tensor | None], [faked_grad])
     extended_force = torch.autograd.grad(
         [energy],
         [extended_coord],
@@ -102,7 +104,7 @@ def task_deriv_one(
 def get_leading_dims(
     vv: torch.Tensor,
     vdef: OutputVariableDef,
-):
+) -> list[int]:
     """Get the dimensions of nf x nloc."""
     vshape = vv.shape
     return list(vshape[: (len(vshape) - len(vdef.shape))])
@@ -116,7 +118,7 @@ def take_deriv(
     do_virial: bool = False,
     do_atomic_virial: bool = False,
     create_graph: bool = True,
-):
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     size = 1
     for ii in vdef.shape:
         size *= ii
@@ -158,6 +160,8 @@ def fit_output_to_model_output(
     coord_ext: torch.Tensor,
     do_atomic_virial: bool = False,
     create_graph: bool = True,
+    mask: torch.Tensor | None = None,
+    extended_coord_corr: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Transform the output of the fitting network to
     the model output.
@@ -172,7 +176,12 @@ def fit_output_to_model_output(
         if vdef.reducible:
             kk_redu = get_reduce_name(kk)
             if vdef.intensive:
-                model_ret[kk_redu] = torch.mean(vv.to(redu_prec), dim=atom_axis)
+                if mask is not None:
+                    model_ret[kk_redu] = torch.sum(
+                        vv.to(redu_prec), dim=atom_axis
+                    ) / torch.sum(mask, dim=-1, keepdim=True)
+                else:
+                    model_ret[kk_redu] = torch.mean(vv.to(redu_prec), dim=atom_axis)
             else:
                 model_ret[kk_redu] = torch.sum(vv.to(redu_prec), dim=atom_axis)
             if vdef.r_differentiable:
@@ -189,11 +198,206 @@ def fit_output_to_model_output(
                 model_ret[kk_derv_r] = dr
                 if vdef.c_differentiable:
                     assert dc is not None
+                    if extended_coord_corr is not None:
+                        dc_corr = (
+                            dr.squeeze(-2).unsqueeze(-1)
+                            @ extended_coord_corr.unsqueeze(-2).to(dr.dtype)
+                        ).view(list(dc.shape[:-2]) + [1, 9])  # noqa: RUF005
+                        dc = dc + dc_corr
                     model_ret[kk_derv_c] = dc
                     model_ret[kk_derv_c + "_redu"] = torch.sum(
                         model_ret[kk_derv_c].to(redu_prec), dim=1
                     )
     return model_ret
+
+
+def edge_energy_deriv(
+    energy_redu: torch.Tensor,
+    edge_vec: torch.Tensor,
+    edge_scatter_index: torch.Tensor,
+    edge_mask: torch.Tensor,
+    nf: int,
+    nall: int,
+    create_graph: bool,
+    spin_leaf: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Assemble extended force, virial and atomic virial from edge gradients.
+
+    The energy depends on coordinates only through the per-edge displacement
+    vectors ``edge_vec``.  A single ``autograd.grad`` produces the per-edge
+    gradient ``g_e = dE / d(edge_vec_e)``; force, global virial and per-atom
+    virial are assembled from it with explicit scatter and outer-product ops.
+
+    With edge ``e`` running from receiver ``dst(e)`` to sender ``src(e)`` and
+    ``edge_vec_e = r_{src(e)} - r_{dst(e)}``, the chain rule
+    ``d(edge_vec_e)/dr_k = (delta_{k,src} - delta_{k,dst}) I`` gives the
+    conservative force and the pairwise virial::
+
+        F_k = sum_{dst(e)=k} g_e - sum_{src(e)=k} g_e
+        W   = - sum_e g_e (x) edge_vec_e
+
+    ``edge_scatter_index`` indexes the flattened extended space
+    ``[0, nf * nall)``, so the scatter produces per-ghost extended tensors
+    consumed by ``communicate_extended_output`` and the lower interface.
+
+    ``edge_vec`` carries the coordinate precision (``GLOBAL_PT_FLOAT_PRECISION``),
+    so ``g`` and the assembled force / virial share that dtype -- the dtype the
+    ``communicate_extended_output`` scatter buffers and the reduced energy
+    expect.  The reduced global virial is summed in
+    ``GLOBAL_PT_ENER_FLOAT_PRECISION``.
+
+    Parameters
+    ----------
+    energy_redu
+        Reduced per-frame energy with shape ``(nf, 1)``.
+    edge_vec
+        Per-edge displacement leaf with shape ``(E, 3)`` carrying ``requires_grad``.
+    edge_scatter_index
+        Sender / receiver indices into the flattened extended space with shape
+        ``(2, E)``.
+    edge_mask
+        Boolean validity mask with shape ``(E,)``.
+    nf, nall
+        Frame count and extended-atom count.
+    create_graph
+        Keep the first-derivative graph alive so the force-loss second backward
+        can reach the parameters.
+    spin_leaf
+        Optional per-atom spin leaf with shape ``(nf, nloc, 3)`` for the native
+        spin scheme. When provided, the energy is also differentiated with
+        respect to it in the same backward, so the magnetic force shares the
+        first-derivative graph used by the force-loss second backward.
+
+    Returns
+    -------
+    energy_derv_r
+        Extended force with shape ``(nf, nall, 1, 3)``.
+    energy_derv_c
+        Extended per-atom virial with shape ``(nf, nall, 1, 9)``, attributed
+        in full to the source endpoint of each edge.
+    energy_derv_c_redu
+        Reduced global virial with shape ``(nf, 1, 9)``.
+    energy_derv_r_mag
+        Magnetic force ``-dE/dspin`` with shape ``(nf, nloc, 1, 3)`` when
+        ``spin_leaf`` is provided, otherwise ``None``.
+    """
+    grad_inputs = [edge_vec] if spin_leaf is None else [edge_vec, spin_leaf]
+    grads = torch.autograd.grad(
+        [energy_redu],
+        grad_inputs,
+        grad_outputs=[torch.ones_like(energy_redu)],
+        create_graph=create_graph,
+        retain_graph=True,
+    )
+    g = grads[0]
+    # Padded edges carry no energy contribution, so their gradient is zero;
+    # mask defensively before the scatter.
+    g = torch.where(edge_mask.unsqueeze(-1), g, torch.zeros_like(g))
+
+    n_ext = nf * nall
+    src_ext = edge_scatter_index[0]
+    dst_ext = edge_scatter_index[1]
+    frame_virial: torch.Tensor | None = None
+    use_fused_cuda = False
+    if cuda_infer_level() >= 1 and not create_graph and g.is_cuda:
+        from deepmd.pt_expt.kernels.edge_force_virial import (
+            op_available as fused_scatter_available,
+        )
+
+        use_fused_cuda = fused_scatter_available()
+    if (
+        (triton_infer_level() >= 1 or use_cutile_infer() or use_fused_cuda)
+        and not create_graph
+        and g.is_cuda
+    ):
+        # Inference: assemble force and per-atom virial with two CSR segment
+        # reductions instead of four ``index_add`` scatters (which serialize
+        # on the colliding edges of each atom) and a materialized ``(E, 9)``
+        # outer product. The extended indices carry no ordering guarantee, so
+        # the topology is sorted here; these integer ops trace as ordinary
+        # aten nodes under ``make_fx``.
+        dst_order = torch.argsort(dst_ext)
+        src_order = torch.argsort(src_ext)
+        boundaries = torch.arange(n_ext + 1, device=g.device, dtype=dst_ext.dtype)
+        dst_row_ptr = torch.searchsorted(dst_ext.index_select(0, dst_order), boundaries)
+        src_row_ptr = torch.searchsorted(src_ext.index_select(0, src_order), boundaries)
+        if use_fused_cuda:
+            from deepmd.pt_expt.kernels.edge_force_virial import (
+                edge_force_virial as fused_edge_force_virial,
+            )
+
+            n_node_per_frame = torch.full(
+                (nf,), nall, dtype=torch.long, device=g.device
+            )
+            force_flat, av_flat, frame_virial, _ = fused_edge_force_virial(
+                g.contiguous(),
+                edge_vec.detach().contiguous(),
+                edge_scatter_index,
+                edge_mask,
+                dst_order,
+                dst_row_ptr,
+                src_order,
+                src_row_ptr,
+                n_node_per_frame,
+                edge_vec.new_empty(0),
+                n_ext,
+                True,
+            )
+            av_flat = av_flat.view(n_ext, 9)
+        else:
+            if use_cutile_infer():
+                from deepmd.pt_expt.kernels.cutile.sezm.force_assembly import (
+                    edge_force_assembly,
+                )
+            else:
+                from deepmd.pt_expt.kernels.triton.sezm.force_assembly import (
+                    edge_force_assembly,
+                )
+
+            force_flat, av_flat = edge_force_assembly(
+                g.contiguous(),
+                edge_vec.detach().contiguous(),
+                dst_order,
+                dst_row_ptr,
+                src_order,
+                src_row_ptr,
+            )
+        extended_force = force_flat.view(nf, nall, 3)
+        extended_virial = av_flat.view(nf, nall, 9)
+    else:
+        # Force: F_k = sum_{dst=k} g_e - sum_{src=k} g_e.
+        force_flat = torch.zeros(n_ext, 3, dtype=g.dtype, device=g.device)
+        force_flat = force_flat.index_add(0, dst_ext, g)
+        force_flat = force_flat.index_add(0, src_ext, -g)
+        extended_force = force_flat.view(nf, nall, 3)
+
+        # Per-edge virial outer product w_e[k, j] = -g_e^k * edge_vec_e^j,
+        # flattened to 9 with (force component k, coordinate component j)
+        # ordering.
+        w_edge = -torch.einsum("ek,ej->ekj", g, edge_vec).reshape(-1, 9)
+        # Atomic virial follows the canonical DeePMD convention: each edge
+        # contribution is attributed in full to its source atom.
+        av_flat = torch.zeros(n_ext, 9, dtype=g.dtype, device=g.device)
+        av_flat = av_flat.index_add(0, src_ext, w_edge)
+        extended_virial = av_flat.view(nf, nall, 9)
+
+    energy_derv_r = extended_force.unsqueeze(-2)
+    energy_derv_c = extended_virial.unsqueeze(-2)
+    if frame_virial is not None:
+        energy_derv_c_redu = frame_virial.to(env.GLOBAL_PT_ENER_FLOAT_PRECISION).view(
+            nf, 1, 9
+        )
+    else:
+        energy_derv_c_redu = energy_derv_c.to(env.GLOBAL_PT_ENER_FLOAT_PRECISION).sum(
+            dim=1
+        )
+
+    # Magnetic force is the negative spin gradient, matching the dataset
+    # ``force_mag = -dE/dspin`` convention.
+    energy_derv_r_mag: torch.Tensor | None = None
+    if spin_leaf is not None:
+        energy_derv_r_mag = (-grads[1]).unsqueeze(-2)
+    return energy_derv_r, energy_derv_c, energy_derv_c_redu, energy_derv_r_mag
 
 
 def communicate_extended_output(

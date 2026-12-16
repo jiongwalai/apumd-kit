@@ -17,14 +17,17 @@ DPModel = make_model(DPAtomicModel)
 from .base_atomic_model import (
     BaseAtomicModel,
 )
-from .dp_atomic_model import (
-    DPAtomicModel,
+from .density_atomic_model import (
+    DPDensityAtomicModel,
 )
 from .dipole_atomic_model import (
     DPDipoleAtomicModel,
 )
 from .dos_atomic_model import (
     DPDOSAtomicModel,
+)
+from .dp_atomic_model import (
+    DPAtomicModel,
 )
 from .energy_atomic_model import (
     DPEnergyAtomicModel,
@@ -39,19 +42,28 @@ from .pairtab_atomic_model import (
 from .polar_atomic_model import (
     DPPolarAtomicModel,
 )
+from .population_atomic_model import (
+    DPPopulationAtomicModel,
+)
 from .property_atomic_model import (
     DPPropertyAtomicModel,
+)
+from .sezm_atomic_model import (
+    SeZMAtomicModel,
 )
 
 __all__ = [
     "BaseAtomicModel",
     "DPAtomicModel",
     "DPDOSAtomicModel",
+    "DPDensityAtomicModel",
     "DPDipoleAtomicModel",
     "DPEnergyAtomicModel",
     "DPPolarAtomicModel",
+    "DPPopulationAtomicModel",
     "DPPropertyAtomicModel",
     "DPZBLLinearEnergyAtomicModel",
     "LinearEnergyAtomicModel",
     "PairTabAtomicModel",
+    "SeZMAtomicModel",
 ]

@@ -2,13 +2,16 @@
 
 import torch
 
-from deepmd.pt.apumd.utils.network import (
-    dotmul_flt_apumd,
-    flt_apumd,
-)
 from deepmd.pt.utils.preprocess import (
     compute_exp_sw,
     compute_smooth_weight,
+)
+from deepmd.pt_expt.kernels.triton.env_mat import (
+    TRITON_AVAILABLE,
+)
+from deepmd.pt_expt.kernels.triton.env_mat import env_mat as _env_mat_triton
+from deepmd.pt_expt.kernels.utils import (
+    triton_infer_level,
 )
 
 
@@ -32,7 +35,7 @@ def _make_env_mat(
     index = nlist.view(bsz, -1).unsqueeze(-1).expand(-1, -1, 3)
     coord_pad = torch.concat([coord, coord[:, -1:, :] + rcut], dim=1)
     coord_r = torch.gather(coord_pad, 1, index)
-    coord_r = coord_r.reshape(bsz, natoms, nnei, 3)
+    coord_r = coord_r.view(bsz, natoms, nnei, 3)
     diff = coord_r - coord_l
     length = torch.linalg.norm(diff, dim=-1, keepdim=True)
     # for index 0 nloc atom
@@ -52,55 +55,6 @@ def _make_env_mat(
     return env_mat, diff * mask.unsqueeze(-1), weight
 
 
-def _make_env_mat_apumd_quantize(
-    nlist,
-    coord,
-    rcut: float,
-    ruct_smth: float,
-    protection: float = 0.0,
-):
-    """APUMD quantized env-mat path.
-
-    Returns descriptor in APUMD raw format `(r^2, x, y, z)`.
-    """
-    bsz, natoms, nnei = nlist.shape
-    coord = coord.view(bsz, -1, 3)
-    nall = coord.shape[1]
-    mask = nlist >= 0
-    nlist = torch.where(mask, nlist, nall - 1)
-    coord_l = coord[:, :natoms].view(bsz, -1, 1, 3)
-    index = nlist.view(bsz, -1).unsqueeze(-1).expand(-1, -1, 3)
-    coord_r = torch.gather(coord, 1, index).reshape(bsz, natoms, nnei, 3)
-    diff = coord_r - coord_l
-    diff = flt_apumd(diff)
-    r2 = dotmul_flt_apumd(diff, diff)
-    weight = mask.unsqueeze(-1).to(diff.dtype)
-    env_mat = torch.cat([r2, diff], dim=-1) * weight
-    return env_mat, diff * weight, weight
-
-
-def prod_env_mat_apumd_quantize_pt(
-    extended_coord,
-    nlist,
-    atype,
-    rcut: float,
-    rcut_smth: float,
-    protection: float = 0.0,
-):
-    """APUMD quantized env-mat API for descriptor QNN path.
-
-    Returns raw descriptor `(r^2, x, y, z)` without mean/std normalization.
-    """
-    env_mat, diff, switch = _make_env_mat_apumd_quantize(
-        nlist,
-        extended_coord,
-        rcut,
-        rcut_smth,
-        protection=protection,
-    )
-    return env_mat, diff, switch
-
-
 def prod_env_mat(
     extended_coord: torch.Tensor,
     nlist: torch.Tensor,
@@ -112,6 +66,7 @@ def prod_env_mat(
     radial_only: bool = False,
     protection: float = 0.0,
     use_exp_switch: bool = False,
+    training: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate smooth environment matrix from atom coordinates and other context.
 
@@ -125,11 +80,38 @@ def prod_env_mat(
     - radial_only: Whether to return a full description or a radial-only descriptor.
     - protection: Protection parameter to prevent division by zero errors during calculations.
     - use_exp_switch: Whether to use the exponential switch function.
+    - training: Whether the caller is in training mode. Training uses the eager
+      formulation because force losses require higher-order differentiation.
 
     Returns
     -------
     - env_mat: Shape is [nframes, natoms[1]*nnei*4].
     """
+    # Opt-in inference (``DP_TRITON_INFER >= 1``, CUDA): the fused Triton kernel
+    # forms the environment matrix in one node-parallel pass and carries a
+    # closed-form backward for the force path. Training and the CPU path keep
+    # the dense autograd chain below, which supports higher-order
+    # differentiation.  The block is nested under ``torch.jit.is_scripting`` so
+    # the whole (non-scriptable) branch is pruned under ``torch.jit.script``.
+    if not torch.jit.is_scripting():
+        if (
+            not training
+            and TRITON_AVAILABLE
+            and triton_infer_level() >= 1
+            and extended_coord.is_cuda
+        ):
+            return _env_mat_triton(
+                extended_coord,
+                nlist,
+                atype,
+                mean,
+                stddev,
+                rcut,
+                rcut_smth,
+                radial_only=radial_only,
+                protection=protection,
+                use_exp_switch=use_exp_switch,
+            )
     _env_mat_se_a, diff, switch = _make_env_mat(
         nlist,
         extended_coord,

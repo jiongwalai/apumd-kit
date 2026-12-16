@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    Optional,
-)
 
-import torch
+from collections.abc import (
+    Callable,
+)
 
 from deepmd.pt.model.descriptor.base_descriptor import (
     BaseDescriptor,
@@ -20,9 +19,9 @@ class DPModelCommon:
     def update_sel(
         cls,
         train_data: DeepmdDataSystem,
-        type_map: Optional[list[str]],
+        type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[dict, Optional[float]]:
+    ) -> tuple[dict, float | None]:
         """Update the selection and perform neighbor statistics.
 
         Parameters
@@ -47,20 +46,23 @@ class DPModelCommon:
         )
         return local_jdata_cpy, min_nbor_dist
 
-    def get_fitting_net(self):
+    # sadly, use -> BaseFitting here will not make torchscript happy
+    def get_fitting_net(self):  # noqa: ANN201
         """Get the fitting network."""
         return self.atomic_model.fitting_net
 
-    def get_descriptor(self):
+    def get_descriptor(self):  # noqa: ANN201
         """Get the descriptor."""
         return self.atomic_model.descriptor
 
-    @torch.jit.export
-    def set_eval_descriptor_hook(self, enable: bool) -> None:
-        """Set the hook for evaluating descriptor and clear the cache for descriptor list."""
-        self.atomic_model.set_eval_descriptor_hook(enable)
+    def compute_fitting_input_stats(
+        self, sampled_func: Callable[[], list[dict]]
+    ) -> None:
+        """Recompute the input statistics of the fitting network from a sample.
 
-    @torch.jit.export
-    def eval_descriptor(self) -> torch.Tensor:
-        """Evaluate the descriptor."""
-        return self.atomic_model.eval_descriptor()
+        Parameters
+        ----------
+        sampled_func
+            The lazy sampled function to get data frames from different data systems.
+        """
+        self.get_fitting_net().compute_input_stats(sampled_func)

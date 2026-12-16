@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import pathlib
-from typing import (
-    Optional,
-    Union,
-)
 
 import numpy as np
 import torch
@@ -51,13 +47,12 @@ def run_dp(cmd: str) -> int:
 
 def eval_model(
     model,
-    coords: Union[np.ndarray, torch.Tensor],
-    cells: Optional[Union[np.ndarray, torch.Tensor]],
-    atom_types: Union[np.ndarray, torch.Tensor, list[int]],
-    spins: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    coords: np.ndarray | torch.Tensor,
+    cells: np.ndarray | torch.Tensor | None,
+    atom_types: np.ndarray | torch.Tensor | list[int],
+    spins: np.ndarray | torch.Tensor | None = None,
     atomic: bool = False,
     infer_batch_size: int = 2,
-    denoise: bool = False,
 ):
     model = model.to(DEVICE)
     energy_out = []
@@ -66,8 +61,6 @@ def eval_model(
     force_mag_out = []
     virial_out = []
     atomic_virial_out = []
-    updated_coord_out = []
-    logits_out = []
     err_msg = (
         f"All inputs should be the same format, "
         f"but found {type(coords)}, {type(cells)}, {type(atom_types)} instead! "
@@ -79,7 +72,12 @@ def eval_model(
         if spins is not None:
             assert isinstance(spins, torch.Tensor), err_msg
         assert isinstance(atom_types, torch.Tensor) or isinstance(atom_types, list)
-        atom_types = torch.tensor(atom_types, dtype=torch.int32, device=DEVICE)
+        if isinstance(atom_types, torch.Tensor):
+            atom_types = (
+                atom_types.clone().detach().to(dtype=torch.int32, device=DEVICE)
+            )
+        else:
+            atom_types = torch.tensor(atom_types, dtype=torch.int32, device=DEVICE)
     elif isinstance(coords, np.ndarray):
         if cells is not None:
             assert isinstance(cells, np.ndarray), err_msg
@@ -101,28 +99,59 @@ def eval_model(
     else:
         natoms = len(atom_types[0])
 
-    coord_input = torch.tensor(
-        coords.reshape([-1, natoms, 3]), dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
-    )
-    spin_input = None
-    if spins is not None:
-        spin_input = torch.tensor(
-            spins.reshape([-1, natoms, 3]),
+    if isinstance(coords, torch.Tensor):
+        coord_input = (
+            coords.reshape([-1, natoms, 3])
+            .clone()
+            .detach()
+            .to(dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE)
+        )
+    else:
+        coord_input = torch.tensor(
+            coords.reshape([-1, natoms, 3]),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
             device=DEVICE,
         )
+    spin_input = None
+    if spins is not None:
+        if isinstance(spins, torch.Tensor):
+            spin_input = (
+                spins.reshape([-1, natoms, 3])
+                .clone()
+                .detach()
+                .to(dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE)
+            )
+        else:
+            spin_input = torch.tensor(
+                spins.reshape([-1, natoms, 3]),
+                dtype=GLOBAL_PT_FLOAT_PRECISION,
+                device=DEVICE,
+            )
     has_spin = getattr(model, "has_spin", False)
     if callable(has_spin):
         has_spin = has_spin()
-    type_input = torch.tensor(atom_types, dtype=torch.long, device=DEVICE)
+    if isinstance(atom_types, torch.Tensor):
+        type_input = atom_types.clone().detach().to(dtype=torch.long, device=DEVICE)
+    else:
+        type_input = torch.tensor(atom_types, dtype=torch.long, device=DEVICE)
     box_input = None
     if cells is None:
         pbc = False
     else:
         pbc = True
-        box_input = torch.tensor(
-            cells.reshape([-1, 3, 3]), dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
-        )
+        if isinstance(cells, torch.Tensor):
+            box_input = (
+                cells.reshape([-1, 3, 3])
+                .clone()
+                .detach()
+                .to(dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE)
+            )
+        else:
+            box_input = torch.tensor(
+                cells.reshape([-1, 3, 3]),
+                dtype=GLOBAL_PT_FLOAT_PRECISION,
+                device=DEVICE,
+            )
     num_iter = int((nframes + infer_batch_size - 1) / infer_batch_size)
 
     for ii in range(num_iter):
@@ -162,12 +191,6 @@ def eval_model(
                 atomic_virial_out.append(
                     batch_output["atom_virial"].detach().cpu().numpy()
                 )
-            if "updated_coord" in batch_output:
-                updated_coord_out.append(
-                    batch_output["updated_coord"].detach().cpu().numpy()
-                )
-            if "logits" in batch_output:
-                logits_out.append(batch_output["logits"].detach().cpu().numpy())
         else:
             if "energy" in batch_output:
                 energy_out.append(batch_output["energy"])
@@ -181,10 +204,6 @@ def eval_model(
                 virial_out.append(batch_output["virial"])
             if "atom_virial" in batch_output:
                 atomic_virial_out.append(batch_output["atom_virial"])
-            if "updated_coord" in batch_output:
-                updated_coord_out.append(batch_output["updated_coord"])
-            if "logits" in batch_output:
-                logits_out.append(batch_output["logits"])
     if not return_tensor:
         energy_out = (
             np.concatenate(energy_out) if energy_out else np.zeros([nframes, 1])  # pylint: disable=no-explicit-dtype
@@ -210,10 +229,6 @@ def eval_model(
             if atomic_virial_out
             else np.zeros([nframes, natoms, 3, 3])  # pylint: disable=no-explicit-dtype
         )
-        updated_coord_out = (
-            np.concatenate(updated_coord_out) if updated_coord_out else None
-        )
-        logits_out = np.concatenate(logits_out) if logits_out else None
     else:
         energy_out = (
             torch.cat(energy_out)
@@ -257,19 +272,14 @@ def eval_model(
                 [nframes, natoms, 3, 3], dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
             )
         )
-        updated_coord_out = torch.cat(updated_coord_out) if updated_coord_out else None
-        logits_out = torch.cat(logits_out) if logits_out else None
-    if denoise:
-        return updated_coord_out, logits_out
-    else:
-        results_dict = {
-            "energy": energy_out,
-            "force": force_out,
-            "virial": virial_out,
-        }
-        if has_spin:
-            results_dict["force_mag"] = force_mag_out
-        if atomic:
-            results_dict["atom_energy"] = atomic_energy_out
-            results_dict["atom_virial"] = atomic_virial_out
-        return results_dict
+    results_dict = {
+        "energy": energy_out,
+        "force": force_out,
+        "virial": virial_out,
+    }
+    if has_spin:
+        results_dict["force_mag"] = force_mag_out
+    if atomic:
+        results_dict["atom_energy"] = atomic_energy_out
+        results_dict["atom_virial"] = atomic_virial_out
+    return results_dict
