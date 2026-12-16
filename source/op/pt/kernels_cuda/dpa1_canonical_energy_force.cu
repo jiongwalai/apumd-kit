@@ -792,9 +792,14 @@ dpa1_canonical_force_virial(torch::Tensor descriptor_gradient,
 // itself deterministic (force words, per-node virial words, tile-local
 // arithmetic); the frame totals reduce in this operator's fixed grid rather
 // than the frame-segment kernel's, which agrees to fp64 rounding.
+// The body of the two energy-force operators below. ``pad_moment`` is the
+// per-type moment row of the empty neighbor slots of the TF backend, or an
+// undefined tensor for the operator that predates it.
+namespace {
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
            torch::Tensor>
-dpa1_canonical_energy_force(
+canonical_energy_force_impl(
     torch::Tensor edge_vec,
     torch::Tensor source,
     torch::Tensor destination_row_ptr,
@@ -826,11 +831,12 @@ dpa1_canonical_energy_force(
     torch::Tensor b_head,
     torch::Tensor bias_atom_e,
     int64_t act,
-                            torch::Tensor seed,
-                            torch::Tensor n_node,
-                            int64_t tile,
-                            bool want_atom_virial,
-                            std::vector<int64_t> route_table) {
+    torch::Tensor seed,
+    torch::Tensor n_node,
+    int64_t tile,
+    bool want_atom_virial,
+    std::vector<int64_t> route_table,
+                            const torch::Tensor& pad_moment) {
   const c10::cuda::CUDAGuard device_guard(edge_vec.device());
   const long node_count = atype.size(0);
   const int frame_count = static_cast<int>(n_node.size(0));
@@ -919,6 +925,28 @@ dpa1_canonical_energy_force(
   // Every tile of the loop below hands the fold a node count of its own,
   // while the source nodes of its rows span the whole system.
   arguments.system_node_count = node_count;
+  // The empty neighbor slots of the TF backend: the forward of every tile
+  // adds ``neighbors - row length`` copies of the center type's row to the
+  // moment, before the descriptor epilogue reads it and before it is stored
+  // for the fold, which needs no change: the term has no coordinate
+  // derivative.
+  if (pad_moment.defined()) {
+    TORCH_CHECK(
+        arguments.canonical && !arguments.masked,
+        "dpa1_canonical_energy_force_pad: the empty-slot term is served "
+        "for compact canonical graphs only");
+    TORCH_CHECK(
+        pad_moment.is_cuda() && pad_moment.is_contiguous() &&
+            pad_moment.scalar_type() == torch::kFloat32 &&
+            pad_moment.dim() == 3 &&
+            pad_moment.size(0) >= arguments.type_count &&
+            pad_moment.size(1) == basis_dim && pad_moment.size(2) == width &&
+            pad_moment.device() == edge_vec.device(),
+        "dpa1_canonical_energy_force_pad: pad_moment must be contiguous CUDA "
+        "fp32 with shape (types, basis, width) on the device of edge_vec");
+    arguments.pad_moment = pad_moment.data_ptr<float>();
+    arguments.neighbor_slots = static_cast<float>(neighbors);
+  }
 
   // Prologue: the fixed-point accumulators, with the tickets of the
   // epilogue, in one zeroed allocation.
@@ -1033,6 +1061,110 @@ dpa1_canonical_energy_force(
   return {energy, atom_energy, force, virial, atom_virial};
 }
 
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+           torch::Tensor>
+dpa1_canonical_energy_force(
+    torch::Tensor edge_vec,
+    torch::Tensor source,
+    torch::Tensor destination_row_ptr,
+    torch::Tensor atype,
+    torch::Tensor type_embedding,
+    torch::Tensor average,
+    torch::Tensor inverse_stddev,
+    torch::Tensor degree_gain,
+    torch::Tensor table,
+    torch::Tensor gate_table,
+    int64_t type_one_side,
+    int64_t concatenate_type_embedding,
+    int64_t smooth,
+    int64_t axis,
+    double lower,
+    double upper,
+    double table_max,
+    double stride0,
+    double stride1,
+    double rcut,
+    double rcut_smooth,
+    double protection,
+    double neighbors,
+    int64_t basis_dim,
+    std::vector<torch::Tensor> ws,
+    std::vector<torch::Tensor> bs,
+    std::vector<int64_t> resnets,
+    torch::Tensor w_head,
+    torch::Tensor b_head,
+    torch::Tensor bias_atom_e,
+    int64_t act,
+    torch::Tensor seed,
+    torch::Tensor n_node,
+    int64_t tile,
+    bool want_atom_virial,
+    std::vector<int64_t> route_table) {
+  return canonical_energy_force_impl(
+      edge_vec, source, destination_row_ptr, atype, type_embedding, average,
+      inverse_stddev, degree_gain, table, gate_table, type_one_side,
+      concatenate_type_embedding, smooth, axis, lower, upper, table_max,
+      stride0, stride1, rcut, rcut_smooth, protection, neighbors, basis_dim,
+      ws, bs, resnets, w_head, b_head, bias_atom_e, act, seed, n_node, tile,
+      want_atom_virial, route_table,
+      torch::Tensor());
+}
+
+// The energy-force operator of a model converted from the TF backend: the
+// same evaluation, with every empty neighbor slot contributing its row of
+// ``pad_moment`` to the moment of its center.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+           torch::Tensor>
+dpa1_canonical_energy_force_pad(
+    torch::Tensor edge_vec,
+    torch::Tensor source,
+    torch::Tensor destination_row_ptr,
+    torch::Tensor atype,
+    torch::Tensor type_embedding,
+    torch::Tensor average,
+    torch::Tensor inverse_stddev,
+    torch::Tensor degree_gain,
+    torch::Tensor table,
+    torch::Tensor gate_table,
+    int64_t type_one_side,
+    int64_t concatenate_type_embedding,
+    int64_t smooth,
+    int64_t axis,
+    double lower,
+    double upper,
+    double table_max,
+    double stride0,
+    double stride1,
+    double rcut,
+    double rcut_smooth,
+    double protection,
+    double neighbors,
+    int64_t basis_dim,
+    std::vector<torch::Tensor> ws,
+    std::vector<torch::Tensor> bs,
+    std::vector<int64_t> resnets,
+    torch::Tensor w_head,
+    torch::Tensor b_head,
+    torch::Tensor bias_atom_e,
+    int64_t act,
+    torch::Tensor seed,
+    torch::Tensor n_node,
+    int64_t tile,
+    bool want_atom_virial,
+    std::vector<int64_t> route_table,
+    torch::Tensor pad_moment) {
+  return canonical_energy_force_impl(
+      edge_vec, source, destination_row_ptr, atype, type_embedding, average,
+      inverse_stddev, degree_gain, table, gate_table, type_one_side,
+      concatenate_type_embedding, smooth, axis, lower, upper, table_max,
+      stride0, stride1, rcut, rcut_smooth, protection, neighbors, basis_dim,
+      ws, bs, resnets, w_head, b_head, bias_atom_e, act, seed, n_node, tile,
+      want_atom_virial, route_table,
+      pad_moment);
+}
+
 TORCH_LIBRARY_FRAGMENT(deepmd, library) {
   library.def(
       "dpa1_canonical_force_virial(Tensor descriptor_gradient, Tensor "
@@ -1061,4 +1193,22 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor atom_virial)");
   library.impl("dpa1_canonical_energy_force", torch::kCUDA,
                &dpa1_canonical_energy_force);
+  // The variant with the empty neighbor slots of the TF backend. A name of
+  // its own keeps every package frozen before it on the operator it names.
+  library.def(
+      "dpa1_canonical_energy_force_pad(Tensor edge_vec, Tensor source, "
+      "Tensor destination_row_ptr, Tensor atype, Tensor type_embedding, "
+      "Tensor average, Tensor inverse_stddev, Tensor degree_gain, Tensor "
+      "table, Tensor gate_table, int type_one_side, int "
+      "concatenate_type_embedding, int smooth, int axis, float lower, float "
+      "upper, float table_max, float stride0, float stride1, float rcut, "
+      "float rcut_smooth, float protection, float neighbors, int basis_dim, "
+      "Tensor[] ws, Tensor[] bs, int[] resnets, Tensor w_head, Tensor "
+      "b_head, Tensor bias_atom_e, int act, Tensor seed, Tensor n_node, "
+      "int tile, bool want_atom_virial, int[] route_table, Tensor "
+      "pad_moment) "
+      "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
+      "Tensor atom_virial)");
+  library.impl("dpa1_canonical_energy_force_pad", torch::kCUDA,
+               &dpa1_canonical_energy_force_pad);
 }

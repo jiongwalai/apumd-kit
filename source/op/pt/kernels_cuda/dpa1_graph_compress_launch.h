@@ -117,6 +117,17 @@ struct Arguments {
   // grid of that table. Null keeps the production fp32 path, bit for bit.
   const void* table_small = nullptr;
 
+  // The empty neighbor slots of the TF backend (APUMD models converted from
+  // a TensorFlow graph): when ``pad_moment`` is non-null it holds
+  // ``type_count`` rows of ``BasisDim * width`` floats, already scaled by
+  // ``inverse_neighbors``, and every empty slot of a destination row -- the
+  // slot count ``neighbor_slots`` minus the row's edge count -- adds its
+  // center type's row to the moment. The backward needs nothing more: the
+  // term does not depend on the coordinates, and the moment the forward
+  // stores carries it. A null pointer keeps every scan bit for bit.
+  const float* pad_moment = nullptr;
+  float neighbor_slots = 0.0f;
+
   // The node count of the whole graph under a tiled caller, whose rows reach
   // the source nodes of every tile; zero stands for ``node_count``.
   long system_node_count = 0;

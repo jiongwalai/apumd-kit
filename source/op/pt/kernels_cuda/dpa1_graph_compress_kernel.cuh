@@ -836,7 +836,9 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
     float* __restrict__ moment,
     long node_begin,
     const unsigned int* __restrict__ type_present,
-    bool prefetch_bonds) {
+    bool prefetch_bonds,
+    const float* __restrict__ pad_moment,
+    float neighbor_slots) {
   constexpr unsigned kWarpMask = 0xffffffffu;
   constexpr int kGroups = ChannelPolicy<Width>::accumulation_groups;
   static_assert(RowSplit == 1 || ChannelPolicy<Width>::use_half_warp,
@@ -1161,6 +1163,46 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         }
       }
       __syncthreads();
+    }
+  }
+  // The empty neighbor slots of the TF backend: every slot of the row
+  // beyond its edges adds the center type's row. One addend per row
+  // whatever the split -- the merge above left the whole row sum in every
+  // split, and only the leader goes on -- and before the stored moment
+  // and the descriptor epilogue read the accumulators, so both carry it.
+  if constexpr (Canonical && !Masked) {
+    if (pad_moment != nullptr) {
+      const float empty_slots =
+          neighbor_slots - static_cast<float>(end - begin);
+      const float* pad_row =
+          pad_moment + static_cast<long>(center_type) * BasisDim * Width;
+      if constexpr (ChannelPolicy<Width>::use_half_warp) {
+        if (lane < 16) {
+#pragma unroll
+          for (int group = 0; group < kGroups; ++group) {
+            const int channel = group * 16 + lane;
+#pragma unroll
+            for (int k = 0; k < BasisDim; ++k) {
+              accumulator[k][group] =
+                  fmaf(empty_slots, pad_row[k * Width + channel],
+                       accumulator[k][group]);
+            }
+          }
+        }
+      } else {
+#pragma unroll
+        for (int group = 0; group < kGroups; ++group) {
+          const int channel = group * 32 + lane;
+          if (channel < Width) {
+#pragma unroll
+            for (int k = 0; k < BasisDim; ++k) {
+              accumulator[k][group] =
+                  fmaf(empty_slots, pad_row[k * Width + channel],
+                       accumulator[k][group]);
+            }
+          }
+        }
+      }
     }
   }
   if (!row_leader || !row_active) {
@@ -1967,7 +2009,8 @@ void launch_forward_variant(const Arguments& arguments,
             static_cast<const uint4*>(arguments.table_small),
             arguments.gate_table, arguments.degree_gain, arguments.descriptor,
             arguments.rotation, arguments.moment_out, arguments.node_begin,
-            arguments.type_present, arguments.prefetch_bonds);
+            arguments.type_present, arguments.prefetch_bonds,
+            arguments.pad_moment, arguments.neighbor_slots);
   } else {
     compressed_forward_kernel<Width, BasisDim, Canonical, Masked, index_t,
                               MinimumBlocks, RowSplit, GateSlots,
@@ -1990,7 +2033,8 @@ void launch_forward_variant(const Arguments& arguments,
             static_cast<const uint4*>(arguments.table_small),
             arguments.gate_table, arguments.degree_gain, arguments.descriptor,
             arguments.rotation, arguments.moment_out, arguments.node_begin,
-            arguments.type_present, arguments.prefetch_bonds);
+            arguments.type_present, arguments.prefetch_bonds,
+            arguments.pad_moment, arguments.neighbor_slots);
   }
 }
 
