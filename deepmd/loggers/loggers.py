@@ -142,10 +142,26 @@ class _DistributedLogFilter(logging.Filter):
 
 
 class _AppFilter(logging.Filter):
-    """Add field `app_name` to log messages."""
+    """Add field `app_name` to log messages and rebrand deepmd references."""
+
+    _REPLACEMENTS = (
+        ("DEEPMD", "APUMD"),
+        ("DeePMD", "APUMD"),
+        ("deepmd", "apumd"),
+        ("DP INFO", "APUMD INFO"),
+        ("DP WARNING", "APUMD WARNING"),
+        ("DP ERROR", "APUMD ERROR"),
+        ("DP DEBUG", "APUMD DEBUG"),
+    )
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.app_name = "DEEPMD"
+        record.app_name = "APUMD"
+        msg = record.getMessage()
+        for old, new in self._REPLACEMENTS:
+            if old in msg:
+                msg = msg.replace(old, new)
+        record.msg = msg
+        record.args = None
         return True
 
 

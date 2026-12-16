@@ -29,6 +29,9 @@ from deepmd.common import (
     VALID_ACTIVATION,
     VALID_PRECISION,
 )
+from deepmd.utils.argcheck_apumd import (
+    apumd_args,
+)
 from deepmd.utils.argcheck_nvnmd import (
     nvnmd_args,
 )
@@ -1742,6 +1745,28 @@ def descrpt_se_atten_common_args() -> list[Argument]:
         Argument("attn_layer", int, optional=True, default=2, doc=doc_attn_layer),
         Argument("attn_dotr", bool, optional=True, default=True, doc=doc_attn_dotr),
         Argument("attn_mask", bool, optional=True, default=False, doc=doc_attn_mask),
+        Argument(
+            "apumd_enable",
+            bool,
+            optional=True,
+            default=False,
+            doc=supported_backends("pt")
+            + "[APUMD fork] Persist the APUMD-flavored descriptor build (gr2d "
+            "index buffers and the strip two-side tebd input) inside the model "
+            "config, so that fresh-process rebuilds (dp test, dp --pt compress, "
+            "standalone mapt) match the trained weights. Set by "
+            "finalize_apumd_model; not intended for hand-written inputs.",
+        ),
+        Argument(
+            "apumd_two_side_strip",
+            bool,
+            optional=True,
+            default=False,
+            doc=supported_backends("pt")
+            + "[APUMD fork] The APUMD strip mode doubles the type-embedding "
+            "input width of the filter network (tebd_dim * 2). Persisted with "
+            "apumd_enable for the same fresh-process rebuild reasons.",
+        ),
     ]
 
 
@@ -7583,6 +7608,7 @@ def gen_args(multi_task: bool = False) -> list[Argument]:
             optimizer_args(),
             loss_args(),
             training_args(multi_task=multi_task),
+            apumd_args(),
             validating_args(),
             nvnmd_args(),
         ]
@@ -7593,6 +7619,7 @@ def gen_args(multi_task: bool = False) -> list[Argument]:
             optimizer_args(fold_subdoc=True),
             multi_loss_args(),
             training_args(multi_task=multi_task),
+            apumd_args(fold_subdoc=True),
             validating_args(),
             nvnmd_args(fold_subdoc=True),
         ]
