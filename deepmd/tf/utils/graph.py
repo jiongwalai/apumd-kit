@@ -330,13 +330,18 @@ def get_fitting_net_nodes_from_graph_def(
             FITTING_NET_PATTERN.replace("/(idt)", suffix + "/(idt)")
             .replace("/(bias)", suffix + "/(bias)")
             .replace("/(matrix)", suffix + "/(matrix)")
+            .replace("/(tweight)", suffix + "/(tweight)")
+            .replace("/(fweight)", suffix + "/(fweight)")
         )
     else:
         fitting_net_pattern = FITTING_NET_PATTERN
     fitting_net_nodes = get_pattern_nodes_from_graph_def(graph_def, fitting_net_pattern)
     for key in fitting_net_nodes.keys():
-        assert key.find("bias") > 0 or key.find("matrix") > 0 or key.find("idt") > 0, (
-            "currently, only support weight matrix, bias and idt at the model compression process!"
+        assert any(
+            name in key for name in ("bias", "matrix", "idt", "tweight", "fweight")
+        ), (
+            "currently, only support weight matrix, bias, idt, tweight and "
+            "fweight at the model compression process!"
         )
     return fitting_net_nodes
 

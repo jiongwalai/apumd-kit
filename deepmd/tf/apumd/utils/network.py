@@ -157,6 +157,7 @@ def one_layer_t(
     variable_summaries(t, "matrix")
     return t
 
+
 def one_layer_f(
     shape,
     outputs_size,
@@ -221,7 +222,7 @@ def one_layer(
             NTAVC = apumd_cfg.fitn["NTAVC"]
             nf = apumd_cfg.numb_fparam
             nd = inputs.get_shape().as_list()[1] - NTAVC - nf
-            inputs3 = tf.slice(inputs, [0, nd+NTAVC], [-1, nf])
+            inputs3 = tf.slice(inputs, [0, nd + NTAVC], [-1, nf])
             inputs2 = tf.slice(inputs, [0, nd], [-1, NTAVC])
             inputs = tf.slice(inputs, [0, 0], [-1, nd])
         # w & b
@@ -329,7 +330,12 @@ def one_layer(
                 y = tf.ensure_shape(y, [None, outputs_size])
         else:
             if is_layer:
-                hidden = tf.matmul(inputs, w) + tf.matmul(inputs2, t) + tf.matmul(inputs3,f) + b
+                hidden = (
+                    tf.matmul(inputs, w)
+                    + tf.matmul(inputs2, t)
+                    + tf.matmul(inputs3, f)
+                    + b
+                )
             else:
                 hidden = tf.matmul(inputs, w) + b
             # set activation function as tanh4

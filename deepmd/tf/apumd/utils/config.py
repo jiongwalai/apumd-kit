@@ -16,6 +16,9 @@ from deepmd.tf.apumd.utils.fio import (
 from deepmd.tf.apumd.utils.op import (
     r2s,
 )
+from deepmd.utils.argcheck_apumd import (
+    validate_apumd_target_type_map,
+)
 
 log = logging.getLogger(__name__)
 
@@ -68,42 +71,69 @@ class ApumdConfig:
             self.weight = FioDic().load(self.weight_file, {})
             self.init_config_by_version(self.version, self.sub_version)
             load_config = FioDic().load(self.config_file, self.config)
+            load_ctrl = load_config.get("ctrl") or {}
+            if "VERSION" in load_ctrl:
+                self.version = int(load_ctrl["VERSION"])
+            if "SUB_VERSION" in load_ctrl:
+                self.sub_version = int(load_ctrl["SUB_VERSION"])
+            if "MAX_NNEI" in load_ctrl:
+                self.max_nnei = int(load_ctrl["MAX_NNEI"])
             self.init_from_config(load_config)
             # if load the file, set net_size
             self.init_net_size()
 
     def apumd_jdata2verion(self, jdata):
         """
-        jdata is apumd item for input json file
+        Jdata is apumd item for input json file
         Version
-            1.1.1.0 NI=128, M1=32, FittingNetNodes=128-128-128-1  
-            1.1.2.0 NI=256, M1=32, FittingNetNodes=128-128-128-1  
-            1.1.3.0 NI=128, M1=64, FittingNetNodes=256-256-256-1  
+            1.1.1.0 NI=128, M1=32, FittingNetNodes=128-128-128-1
+            1.1.2.0 NI=256, M1=32, FittingNetNodes=128-128-128-1
+            1.1.3.0 NI=128, M1=64, FittingNetNodes=256-256-256-1
             1.1.4.0 NI=256, M1=64, FittingNetNodes=256-256-256-1
-            1.1.5.0 NI=128, M1=64, FittingNetNodes=128-128-128-1
+            1.1.5.0 NI=128, M1=64, FittingNetNodes=128-128-128-1.
         """
         self.version = 0
         self.sub_version = 0
 
-        if jdata['version'] == 1:
+        if jdata["version"] == 1:
             self.version = 1
-            if jdata["max_nnei"] == 128 and jdata['fea_size'] == 32 and jdata['net_size'] == 128:
+            if (
+                jdata["max_nnei"] == 128
+                and jdata["fea_size"] == 32
+                and jdata["net_size"] == 128
+            ):
                 self.sub_version = 1
-            if jdata["max_nnei"] == 256 and jdata['fea_size'] == 32 and jdata['net_size'] == 128:
+            if (
+                jdata["max_nnei"] == 256
+                and jdata["fea_size"] == 32
+                and jdata["net_size"] == 128
+            ):
                 self.sub_version = 2
-            if jdata["max_nnei"] == 128 and jdata['fea_size'] == 64 and jdata['net_size'] == 256:
+            if (
+                jdata["max_nnei"] == 128
+                and jdata["fea_size"] == 64
+                and jdata["net_size"] == 256
+            ):
                 self.sub_version = 3
-            if jdata["max_nnei"] == 256 and jdata['fea_size'] == 64 and jdata['net_size'] == 256:
+            if (
+                jdata["max_nnei"] == 256
+                and jdata["fea_size"] == 64
+                and jdata["net_size"] == 256
+            ):
                 self.sub_version = 4
-            if jdata["max_nnei"] == 128 and jdata['fea_size'] == 64 and jdata['net_size'] == 128:
+            if (
+                jdata["max_nnei"] == 128
+                and jdata["fea_size"] == 64
+                and jdata["net_size"] == 128
+            ):
                 self.sub_version = 5
             if self.sub_version == 0:
-                log.error( "Unsupported model setting: "
-                f"max_nnei={jdata['max_nnei']}, "
-                f"fea_size={jdata['fea_size']}, "
-                f"net_size={jdata['net_size']}. "
+                log.error(
+                    "Unsupported model setting: "
+                    f"max_nnei={jdata['max_nnei']}, "
+                    f"fea_size={jdata['fea_size']}, "
+                    f"net_size={jdata['net_size']}. "
                 )
-            
 
     def init_value(self):
         r"""Initialize member with dict."""
@@ -138,12 +168,11 @@ class ApumdConfig:
 
     def init_from_config(self, jdata):
         r"""Initialize member element one by one."""
+        validate_apumd_target_type_map((jdata.get("dpin") or {}).get("type_map"))
         if "ctrl" in jdata.keys():
             self.init_config_by_version(
-                jdata["ctrl"]["VERSION"], 
-                jdata["ctrl"]["SUB_VERSION"]
+                jdata["ctrl"]["VERSION"], jdata["ctrl"]["SUB_VERSION"]
             )
-        #
         self.config = FioDic().update(jdata, self.config)
         self.config["dscp"] = self.init_dscp(self.config["dscp"], self.config)
         self.config["fitn"] = self.init_fitn(self.config["fitn"], self.config)
@@ -170,6 +199,7 @@ class ApumdConfig:
 
     def init_from_deepmd_input(self, jdata):
         r"""Initialize members with input script of deepmd."""
+        validate_apumd_target_type_map(jdata.get("type_map"))
         fioObj = FioDic()
         self.config["dscp"] = fioObj.update(jdata["descriptor"], self.config["dscp"])
         self.config["fitn"] = fioObj.update(jdata["fitting_net"], self.config["fitn"])
@@ -178,7 +208,6 @@ class ApumdConfig:
         log.info(self.config["dscp"])
         dp_in = {"type_map": fioObj.get(jdata, "type_map", [])}
         self.config["dpin"] = fioObj.update(dp_in, self.config["dpin"])
-        #
         log.info(self.config["dscp"])
         self.init_net_size()
         self.init_value()
@@ -191,7 +220,9 @@ class ApumdConfig:
         # embedding
         jdata["SEL"] = jdata["sel"]
         if jdata["sel"] > self.max_nnei:
-            log.error(f"The sel ({jdata['sel']}) cannot be greater than the max_nnei ({self.max_nnei})")
+            log.error(
+                f"The sel ({jdata['sel']}) cannot be greater than the max_nnei ({self.max_nnei})"
+            )
             exit(1)
         jdata["NNODE_FEAS"] = [1] + jdata["neuron"]
         jdata["nlayer_fea"] = len(jdata["neuron"])
@@ -272,7 +303,6 @@ class ApumdConfig:
         rmax = apumd_cfg.dscp["rcut"]
         ntype = self.dscp["ntype"]
         dmin = self.dscp["dmin"]
-        #
         s0 = r2s(dmin, rmin, rmax)
         smin_ = -davg[:ntype, 0] / dstd[:ntype, 0]
         smax_ = (s0 - davg[:ntype, 0]) / dstd[:ntype, 0]
@@ -293,7 +323,7 @@ class ApumdConfig:
         r"""Generate `model/descriptor` in input script."""
         dscp = self.dscp
         jdata = self.jdata_deepmd_input["model"]["descriptor"]
-        jdata["sel"] = self.max_nnei                              
+        jdata["sel"] = self.max_nnei
 
         jdata["rcut"] = dscp["rcut"]
         jdata["rcut_smth"] = dscp["rcut_smth"]
@@ -388,50 +418,66 @@ class ApumdConfig:
         )
         for message in APUMD_WELCOME + APUMD_CITATION + APUMD_CONFIG:
             log.info(message)
-    
+
     def set_jdata_by_version(self, version):
         """
         Version
         NI 相邻数
         M1 featureNet的输出维度
-        FIT_NODE fitingNet隐藏层节点数大小
-        
+        FIT_NODE fitingNet隐藏层节点数大小.
+
         1.1.1.0 NI=128, M1=32, FIT_NODE=128
-        1.1.2.0 NI=256, M1=32, FIT_NODE=128  
+        1.1.2.0 NI=256, M1=32, FIT_NODE=128
         1.1.3.0 NI=128, M1=64, FIT_NODE=256
         1.1.4.0 NI=256, M1=64, FIT_NODE=256
         1.1.5.0 NI=256, M1=64, FIT_NODE=128
         FittingNetNodes=FIT_NODE-FIT_NODE-FIT_NODE-1
         """
         jdata = copy.deepcopy(jdata_config_tmp)
-        if version not in "1.1.1.0,1.1.2.0,1.1.3.0,1.1.4.0,1.1.5.0".split(','):
+        if version not in "1.1.1.0,1.1.2.0,1.1.3.0,1.1.4.0,1.1.5.0".split(","):
             log.error("Your setting is invaild!")
             exit()
             return jdata
         # modify according to version
         fioObj = FioDic()
-        DEVICE, VERSION, SUB_VERSION, PATCH_VERSION = [int(v) for v in version.split(".")]
+        DEVICE, VERSION, SUB_VERSION, PATCH_VERSION = [
+            int(v) for v in version.split(".")
+        ]
         if version == "1.1.1.0":
-            M1 = 32; FIT_NODE = 128
-            MAX_NNEI = 128; NSTDM = 32; NSTDM_M1 = M1
+            M1 = 32
+            FIT_NODE = 128
+            MAX_NNEI = 128
+            NSTDM = 32
+            NSTDM_M1 = M1
         if version == "1.1.2.0":
-            M1 = 32; FIT_NODE = 128
-            MAX_NNEI = 256; NSTDM = 64; NSTDM_M1 = M1
+            M1 = 32
+            FIT_NODE = 128
+            MAX_NNEI = 256
+            NSTDM = 64
+            NSTDM_M1 = M1
         if version == "1.1.3.0":
-            M1 = 64; FIT_NODE = 256
-            MAX_NNEI = 128; NSTDM = 64; NSTDM_M1 = M1
+            M1 = 64
+            FIT_NODE = 256
+            MAX_NNEI = 128
+            NSTDM = 64
+            NSTDM_M1 = M1
         if version == "1.1.4.0":
-            M1 = 64; FIT_NODE = 256
-            MAX_NNEI = 256; NSTDM = 128; NSTDM_M1 = M1
+            M1 = 64
+            FIT_NODE = 256
+            MAX_NNEI = 256
+            NSTDM = 128
+            NSTDM_M1 = M1
         if version == "1.1.5.0":
-            M1 = 64; FIT_NODE = 128
-            MAX_NNEI = 128; NSTDM = 64; NSTDM_M1 = M1
-        #
-        jdata['dscp']['sel'] = MAX_NNEI
-        jdata['dscp']['NI'] = MAX_NNEI
+            M1 = 64
+            FIT_NODE = 128
+            MAX_NNEI = 128
+            NSTDM = 64
+            NSTDM_M1 = M1
+        jdata["dscp"]["sel"] = MAX_NNEI
+        jdata["dscp"]["NI"] = MAX_NNEI
         # jdata['dscp']['neuron'] = [M1//4, M1//2, M1]
-        jdata['dscp']['neuron'] = [M1, M1, M1]
-        jdata['fitn']['neuron'] = [FIT_NODE, FIT_NODE, FIT_NODE]
+        jdata["dscp"]["neuron"] = [M1, M1, M1]
+        jdata["fitn"]["neuron"] = [FIT_NODE, FIT_NODE, FIT_NODE]
         jdata["ctrl"]["VERSION"] = VERSION
         jdata["ctrl"]["SUB_VERSION"] = SUB_VERSION
         jdata["ctrl"]["PATCH_VERSION"] = PATCH_VERSION
@@ -440,20 +486,20 @@ class ApumdConfig:
         jdata["ctrl"]["NSTDM_M1"] = NSTDM_M1
         jdata["ctrl"]["NSTDM_M2"] = NSTDM // NSTDM_M1
         jdata1 = jdata
-        #
         jdata = copy.deepcopy(jdata_deepmd_input_tmp)
         # jdata['model']['descriptor']['neuron'] = [M1//4, M1//2, M1]
-        jdata['model']['descriptor']['neuron'] = [M1, M1, M1]
-        jdata['model']['fitting_net']['neuron'] = [FIT_NODE, FIT_NODE, FIT_NODE]
-        jdata['apumd']['version'] = VERSION
-        jdata['apumd']['max_nnei'] = MAX_NNEI
-        jdata['apumd']['fea_size'] = M1
-        jdata['apumd']['net_size'] = FIT_NODE
+        jdata["model"]["descriptor"]["neuron"] = [M1, M1, M1]
+        jdata["model"]["fitting_net"]["neuron"] = [FIT_NODE, FIT_NODE, FIT_NODE]
+        jdata["apumd"]["version"] = VERSION
+        jdata["apumd"]["max_nnei"] = MAX_NNEI
+        jdata["apumd"]["fea_size"] = M1
+        jdata["apumd"]["net_size"] = FIT_NODE
 
-        jdata['model']['descriptor']['seed'] = int(self.seed[0]+0)
-        jdata['model']['fitting_net']['seed'] = int(self.seed[1]+0)
+        jdata["model"]["descriptor"]["seed"] = int(self.seed[0] + 0)
+        jdata["model"]["fitting_net"]["seed"] = int(self.seed[1] + 0)
         jdata2 = jdata
         return jdata1, jdata2
+
 
 # global configuration for apumd
 apumd_cfg = ApumdConfig(jdata_deepmd_input_tmp["apumd"])

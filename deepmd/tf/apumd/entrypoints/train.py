@@ -30,6 +30,10 @@ from deepmd.tf.apumd.utils.config import (
 from deepmd.tf.apumd.utils.fio import (
     FioDic,
 )
+from deepmd.utils.argcheck_apumd import (
+    ZBL_MODEL_KEYS,
+    validate_apumd_target_type_map,
+)
 
 log = logging.getLogger(__name__)
 
@@ -58,23 +62,47 @@ def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> str:
     f = FioDic()
     jdata = f.load(fn, jdata_deepmd_input_tmp)
     # apumd
-    jdata_apumd = jdata_deepmd_input_tmp["apumd"]
+    jdata_apumd = copy.deepcopy(jdata_deepmd_input_tmp["apumd"])
     jdata_apumd["enable"] = True
     jdata_apumd["config_file"] = CONFIG_CNN
     jdata_apumd_ = f.get(jdata, "apumd", jdata_apumd)
     jdata_apumd = f.update(jdata_apumd_, jdata_apumd)
+    jdata_apumd["enable"] = True
+    effective_apumd = dict(jdata_apumd)
+    effective_apumd.update(jdata_apumd_)
+    user_model = dict(jdata.get("model") or {})
+    user_descriptor = dict(user_model.get("descriptor") or {})
+    user_fitting = dict(user_model.get("fitting_net") or {})
+    model_sel = user_descriptor.get("sel")
+    if "max_nnei" not in effective_apumd and model_sel is not None:
+        effective_apumd["max_nnei"] = (
+            sum(model_sel) if isinstance(model_sel, list) else model_sel
+        )
+    for key in ("rcut", "rcut_smth"):
+        if key not in effective_apumd and key in user_descriptor:
+            effective_apumd[key] = user_descriptor[key]
     # model
     jdata_model = {
         "descriptor": {
-            "seed": jdata_apumd_.get("seed", [1, 1])[0],
-            "sel": jdata_apumd_["max_nnei"],
-            "rcut": jdata_apumd_["rcut"],
-            "rcut_smth": jdata_apumd_["rcut_smth"],
+            "seed": effective_apumd.get(
+                "seed", [user_descriptor.get("seed", 1), user_fitting.get("seed", 1)]
+            )[0],
+            "sel": effective_apumd["max_nnei"],
+            "rcut": effective_apumd["rcut"],
+            "rcut_smth": effective_apumd["rcut_smth"],
         },
-        "fitting_net": {"seed": jdata_apumd_.get("seed", [1, 1])[1]},
+        "fitting_net": {
+            "seed": effective_apumd.get(
+                "seed", [user_descriptor.get("seed", 1), user_fitting.get("seed", 1)]
+            )[1]
+        },
         "type_map": [],
     }
-    jdata_model["type_map"] = f.get(jdata_apumd_, "type_map", [])
+    apumd_type_map = effective_apumd.get("type_map", [])
+    model_type_map = user_model.get("type_map") or []
+    validate_apumd_target_type_map(apumd_type_map)
+    validate_apumd_target_type_map(model_type_map)
+    jdata_model["type_map"] = apumd_type_map or model_type_map
     apumd_cfg.init_from_jdata(jdata_apumd)
     apumd_cfg.init_from_deepmd_input(jdata_model)
     apumd_cfg.init_train_mode("cnn")
@@ -84,13 +112,30 @@ def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> str:
     jdata_train["time_training"] = True
     jdata_train["profiling"] = False
     jdata_train["disp_file"] = os.path.join(
-        PATH_CNN, os.path.split(jdata_train["disp_file"])[1]
+        PATH_CNN, os.path.basename(jdata_train.get("disp_file", "lcurve.out"))
     )
     jdata_train["save_ckpt"] = os.path.join(
-        PATH_CNN, os.path.split(jdata_train["save_ckpt"])[1]
+        PATH_CNN, os.path.basename(jdata_train.get("save_ckpt", "model.ckpt"))
     )
-    #
-    jdata["model"] = apumd_cfg.get_model_jdata()
+    model = apumd_cfg.get_model_jdata()
+    zbl = {key: user_model[key] for key in ZBL_MODEL_KEYS if key in user_model}
+    if "use_srtab" in zbl:
+        table = zbl["use_srtab"]
+        if not os.path.isabs(table):
+            table = os.path.join(os.path.dirname(os.path.abspath(fn)), table)
+        if not os.path.isfile(table):
+            raise FileNotFoundError(f"model.use_srtab table not found: {table}")
+        rmin = float(zbl.get("sw_rmin", 0.0))
+        rmax = float(zbl.get("sw_rmax", 0.0))
+        if not (0 < rmin < rmax < float(jdata_model["descriptor"]["rcut"])):
+            raise ValueError(
+                "ZBL switch must satisfy 0 < sw_rmin < sw_rmax < apumd.rcut; "
+                f"got sw_rmin={rmin}, sw_rmax={rmax}, "
+                f"rcut={jdata_model['descriptor']['rcut']}"
+            )
+        zbl["use_srtab"] = table
+    model.update(zbl)
+    jdata["model"] = model
     jdata["apumd"] = apumd_cfg.get_apumd_jdata()
     return jdata
 
@@ -99,11 +144,11 @@ def normalized_input_qnn(
     jdata: dict, PATH_QNN: str, CONFIG_CNN: str, WEIGHT_CNN: str, MAP_CNN: str
 ) -> str:
     r"""Normalize a input script file for quantize neural network."""
-    #
-    jdata_apumd = jdata_deepmd_input_tmp["apumd"]
+    jdata_apumd = copy.deepcopy(jdata_deepmd_input_tmp["apumd"])
     jdata_apumd["enable"] = True
     jdata_apumd["version"] = apumd_cfg.version
     jdata_apumd["max_nnei"] = apumd_cfg.max_nnei
+    jdata_apumd["fea_size"] = apumd_cfg.fea_size
     jdata_apumd["net_size"] = apumd_cfg.net_size
     jdata_apumd["config_file"] = CONFIG_CNN
     jdata_apumd["weight_file"] = WEIGHT_CNN
@@ -125,7 +170,7 @@ def train_apumd(
     INPUT: str,
     init_model: str | None,
     restart: str | None,
-    init_frz_model: str | None,
+    init_frz_model: str | None = None,
     skip_neighbor_stat: bool = False,
     **kwargs: Any,
 ) -> None:
@@ -175,7 +220,7 @@ def train_apumd(
     }
     mapt(**jdata_map_s1)
     tf.reset_default_graph()
-    
+
     # STEP2
     # PATH_QNN = "apumd_cnn"
     # CONFIG_QNN = os.path.join(PATH_QNN, "config.npy")
@@ -184,7 +229,6 @@ def train_apumd(
     # FRZ_MODEL_QNN = os.path.join(PATH_QNN, "frozen_model.pb")
     # MODEL_QNN = os.path.join(PATH_QNN, "model.pb")
     # LOG_QNN = os.path.join(PATH_QNN, "train.log")
-
 
     # normailize input file
     # jdata_s2 = normalized_input(INPUT, PATH_CNN, CONFIG_CNN)

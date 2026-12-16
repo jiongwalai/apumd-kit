@@ -20,6 +20,7 @@ from deepmd.tf.utils.argcheck import (
 )
 from deepmd.tf.utils.compat import (
     update_deepmd_input,
+    update_deepmd_input_for_compression,
 )
 from deepmd.tf.utils.errors import (
     GraphTooLargeError,
@@ -118,7 +119,7 @@ def compress(
         else:
             log.info("stage 0: compute the min_nbor_dist")
             jdata = j_loader(training_script)
-            jdata = update_deepmd_input(jdata)
+            jdata = update_deepmd_input_for_compression(jdata)
 
             type_map = jdata["model"].get("type_map", None)
             train_data = get_data(
