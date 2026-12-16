@@ -25,14 +25,14 @@ import copy
 import logging
 import os
 import time
-from collections.abc import (
-    Iterator,
-)
 from contextlib import (
     contextmanager,
 )
 from contextvars import (
     ContextVar,
+)
+from typing import (
+    TYPE_CHECKING,
 )
 
 import numpy as np
@@ -52,6 +52,11 @@ from deepmd.pt.apumd.utils.op import (
 from deepmd.utils.argcheck_apumd import (
     validate_apumd_target_type_map,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
 
 log = logging.getLogger(__name__)
 
