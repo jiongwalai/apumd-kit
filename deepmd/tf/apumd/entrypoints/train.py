@@ -203,8 +203,15 @@ def train_apumd(
     jdata_train_s1["init_frz_model"] = init_frz_model
     jdata_train_s1["restart"] = restart
     jdata_train_s1["skip_neighbor_stat"] = skip_neighbor_stat
-    train(**jdata_train_s1)
-    tf.reset_default_graph()
+    # The shared trainer seeds the data sampler. The implicit type embedding
+    # also needs a graph seed when the user requests reproducible training.
+    seed = jdata_s1["training"].get("seed")
+    try:
+        if seed is not None:
+            tf.set_random_seed(seed)
+        train(**jdata_train_s1)
+    finally:
+        tf.reset_default_graph()
     # freeze
     jdata_freeze_s1 = copy.deepcopy(jdata_cmd_freeze)
     jdata_freeze_s1["checkpoint_folder"] = PATH_CNN
