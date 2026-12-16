@@ -136,7 +136,9 @@ class MapTable:
             ndim = 1
 
         dic_u2s, dic_u2s_ref = self.run_u2s()
-        dic_s2g, dic_s2g_ref = self.run_s2g()
+        dic_s2g, dic_s2g_ref = self.run_s2g(
+            with_reference=jdata_sys.get("debug", False)
+        )
         if apumd_cfg.version == 1:
             dic_t2g = self.run_t2g()
             dic_std = self.build_davg_dstd()
@@ -376,6 +378,8 @@ class MapTable:
         y: torch.Tensor | list[torch.Tensor],
         Nr: int,
         Nc: int,
+        *,
+        detach: bool = False,
     ) -> tuple:
         r"""Build gradient of y w.r.t. x using torch.autograd.grad."""
         is_list = isinstance(y, list)
@@ -393,7 +397,10 @@ class MapTable:
                 grad_grad_ij = torch.autograd.grad(grad_ij.sum(), x, retain_graph=True)[
                     0
                 ]
-                grad_i.append(grad_ij)
+                # Once the second derivative is available, table export needs
+                # only the values. Keeping all M1 first-order graphs alive
+                # retains the intermediate activations of every channel.
+                grad_i.append(grad_ij.detach() if detach else grad_ij)
                 grad_grad_i.append(grad_grad_ij)
             grad_i = torch.cat(grad_i, dim=1)
             grad_grad_i = torch.cat(grad_grad_i, dim=1)
@@ -584,8 +591,8 @@ class MapTable:
         )
         return dic_ph
 
-    def run_s2g(self) -> tuple[dict, dict]:
-        r"""Run s2g graph to get mapping table values."""
+    def run_s2g(self, *, with_reference: bool = True) -> tuple[dict, dict]:
+        r"""Evaluate the coefficient grid and optionally the dense debug grid."""
         smin = apumd_cfg.dscp["smin"]
         smax = apumd_cfg.dscp["smax"]
         if smin == -2 or self.force_srange:
@@ -649,6 +656,13 @@ class MapTable:
         s_np = (
             N2 * np.reshape(np.arange(0, N + 1) / N, [-1, 1]).astype(np.float64) + smin_
         )
+        res_dic = self._run_s2g_batch(s_np)
+        res_dic["s"] = s_np
+        # The device coefficients use only the original 8,193 grid points.
+        # Retain the dense reference for debug plots and direct API callers.
+        if not with_reference:
+            return res_dic, {}
+
         s2_np = (
             N2
             * np.reshape(np.arange(0, N * 16 + 1) / (N * 16), [-1, 1]).astype(
@@ -657,13 +671,26 @@ class MapTable:
             + smin_
         )
 
-        res_dic = self._run_s2g_batch(s_np)
-        res_dic2 = self._run_s2g_batch(s2_np)
+        return res_dic, self._run_s2g_reference(s2_np)
 
-        res_dic["s"] = s_np
-        res_dic2["s"] = s2_np
-
-        return res_dic, res_dic2
+    def _run_s2g_reference(self, samples: np.ndarray) -> dict:
+        """Evaluate every dense sample in order with bounded autograd storage."""
+        batch_size = int(os.environ.get("APUMD_MAP_S2G_BATCH", "4096"))
+        if batch_size <= 0:
+            raise ValueError("APUMD_MAP_S2G_BATCH must be positive")
+        result = {"s": samples}
+        for start in range(0, len(samples), batch_size):
+            rows = slice(start, start + batch_size)
+            batch = self._run_s2g_batch(samples[rows])
+            for key, arrays in batch.items():
+                if start == 0:
+                    result[key] = [
+                        np.empty((len(samples), *a.shape[1:]), dtype=a.dtype)
+                        for a in arrays
+                    ]
+                for dst, src in zip(result[key], arrays, strict=True):
+                    dst[rows] = src
+        return result
 
     def _run_s2g_batch(self, s_np: np.ndarray) -> dict:
         s = torch.tensor(s_np, dtype=torch.float64, requires_grad=True)
@@ -672,7 +699,9 @@ class MapTable:
         M1 = apumd_cfg.dscp["M1"]
         shift = self.shift_Gs
         g_list_shifted = [g + shift for g in g_list]
-        g_grad, g_grad_grad = self.build_grad_pt(s, g_list_shifted, ndim, M1)
+        g_grad, g_grad_grad = self.build_grad_pt(
+            s, g_list_shifted, ndim, M1, detach=True
+        )
 
         g_np = [g.detach().numpy() for g in g_list_shifted]
         g_grad_np = (
