@@ -10,6 +10,7 @@ from deepmd.pt_expt.utils.serialization import (
     deserialize_to_file,
     serialize_from_file,
 )
+import torch
 
 if TYPE_CHECKING:
     from deepmd.pt_expt.model.model import (
@@ -66,13 +67,13 @@ def _measure_min_nbor_dist(training_script: str) -> float:
         UpdateSel,
     )
     from deepmd.utils.compat import (
-        update_deepmd_input,
+        update_deepmd_input_for_compression,
     )
     from deepmd.utils.data_system import (
         get_data,
     )
 
-    jdata = update_deepmd_input(j_loader(training_script))
+    jdata = update_deepmd_input_for_compression(j_loader(training_script))
     train_data = get_data(
         jdata["training"]["training_data"],
         0,
@@ -242,6 +243,26 @@ def compress_model(
     # === Step 2. Fold deployment constants and build the compressed snapshot. ===
     # The vacuum reference must be resolved before a charge-conditioned
     # descriptor specializes its tables to the deployment charge state.
+    atomic_model = getattr(model, "atomic_model", None)
+    descriptors = [getattr(atomic_model, "descriptor", None)]
+    # A composition keeps its learned descriptor on a child: a DP+ZBL model
+    # on its first one.
+    descriptors += [
+        getattr(child, "descriptor", None)
+        for child in getattr(atomic_model, "models", ())
+    ]
+    apumd_descriptor = any(
+        getattr(getattr(item, "se_atten", None), "_apumd_enable", False)
+        for item in descriptors
+    )
+    if output.endswith(".pt2") and apumd_descriptor:
+        from deepmd.pt.cxx_op import (
+            ENABLE_KERNELS_CUDA_OP,
+        )
+
+        if ENABLE_KERNELS_CUDA_OP:
+            model.to(dtype=torch.float32)
+            log.info("Casting APUMD canonical PT2 export to float32")
     model.eval()
     model.fold_vacuum_reference()
     uncompressed_model_dict = model.serialize()
@@ -288,6 +309,7 @@ def compress_model(
                 "model_def_script": model_def_script,
                 **measured,
             },
+            do_atomic_virial=True,
             lower_kind="auto",
             with_comm=with_comm,
         )
@@ -301,6 +323,7 @@ def compress_model(
                 "model_def_script": model_def_script,
                 **measured,
             },
+            do_atomic_virial=True,
             with_comm=with_comm,
         )
     log.info("Compressed model saved to %s", output)

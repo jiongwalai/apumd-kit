@@ -300,6 +300,58 @@ def test_convert_regular_pt_dpa1_preserves_dense_semantics(tmp_path) -> None:
     )
 
 
+def test_convert_graph_pt2_back_to_pt_needs_auto_lower_kind(tmp_path) -> None:
+    """A graph-lowered ``.pt2`` returns to ``.pth`` only with ``lower_kind="auto"``."""
+    from deepmd.infer import (
+        DeepPot,
+    )
+    from deepmd.pt.utils.serialization import deserialize_to_file as deserialize_to_pt
+    from deepmd.pt.utils.serialization import serialize_from_file as serialize_from_pt
+
+    source_model = tmp_path / "model.pth"
+    graph_model = tmp_path / "model_graph.pt2"
+    roundtrip_model = tmp_path / "model_roundtrip.pth"
+    deserialize_to_pt(str(source_model), copy.deepcopy(_build_dpa1_data()))
+    deserialize_to_file(
+        str(graph_model),
+        copy.deepcopy(_build_dpa1_data()),
+        do_atomic_virial=True,
+        lower_kind="graph",
+    )
+    assert _read_metadata(str(graph_model))["lower_input_kind"] == "graph"
+
+    with pytest.raises(ValueError, match="Cannot preserve 'graph' neighbor semantics"):
+        convert_backend(INPUT=str(graph_model), OUTPUT=str(roundtrip_model))
+
+    convert_backend(
+        INPUT=str(graph_model), OUTPUT=str(roundtrip_model), lower_kind="auto"
+    )
+    assert serialize_from_pt(str(roundtrip_model))["lower_input_kind"] == "nlist"
+
+    coord = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.1, 0.2, 0.1],
+            [0.3, 1.4, 0.2],
+            [1.2, 1.1, 0.8],
+        ],
+        dtype=np.float64,
+    )[None, ...]
+    atype = np.array([[0, 1, 0, 1]], dtype=np.int32)
+    source_result = DeepPot(str(source_model), auto_batch_size=False).eval(
+        coord, None, atype
+    )
+    roundtrip_result = DeepPot(str(roundtrip_model), auto_batch_size=False).eval(
+        coord, None, atype
+    )
+    np.testing.assert_allclose(
+        roundtrip_result[0], source_result[0], rtol=1e-10, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        roundtrip_result[1], source_result[1], rtol=1e-10, atol=1e-10
+    )
+
+
 def test_convert_pt_dpa4_through_dp_maps_edge_vec_to_graph(tmp_path) -> None:
     """A schema-neutral DPModel container preserves PT SeZM's edge-list ABI."""
     from deepmd.dpmodel.utils.serialization import (

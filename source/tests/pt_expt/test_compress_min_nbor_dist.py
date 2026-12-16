@@ -12,6 +12,20 @@ from deepmd.main import (
     parse_args,
 )
 from deepmd.pt_expt.entrypoints import compress as compress_mod
+from deepmd.utils.compat import (
+    update_deepmd_input_for_compression,
+)
+
+
+def test_apumd_raw_training_script_is_not_treated_as_v0() -> None:
+    jdata = {
+        "apumd": {"type_map": ["Ag", "I"]},
+        "training": {"training_data": {"systems": ["data"], "batch_size": ["auto"]}},
+    }
+
+    normalized = update_deepmd_input_for_compression(jdata)
+
+    assert normalized["model"]["type_map"] == ["Ag", "I"]
 
 
 class _FakeModel:
@@ -161,6 +175,46 @@ def test_graph_lower_output_keeps_min_nbor_dist(monkeypatch: Any) -> None:
     compress_mod.enable_compression(input_file="in.pt2", output="out.pt2")
 
     assert captured["data"]["min_nbor_dist"] == 1.25
+
+
+@pytest.mark.parametrize(
+    ("output", "uses_graph_lower"),
+    [("model.pte", False), ("model.pt2", True)],
+)
+def test_compressed_export_requests_atomic_virial(
+    monkeypatch: Any,
+    output: str,
+    uses_graph_lower: bool,
+) -> None:
+    import deepmd.pt_expt.model.graph_lower as graph_lower_mod
+    import deepmd.pt_expt.utils.tabulate_ops as tabulate_ops_mod
+
+    class _Model(_FakeModel):
+        def enable_compression(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def serialize(self) -> dict:
+            return {"type": "energy"}
+
+    captured: dict[str, Any] = {}
+    model = _Model(1.0)
+    monkeypatch.setattr(tabulate_ops_mod, "ensure_fake_registered", lambda: None)
+    monkeypatch.setattr(
+        graph_lower_mod,
+        "model_uses_graph_lower",
+        lambda _: uses_graph_lower,
+    )
+    monkeypatch.setattr(
+        compress_mod,
+        "deserialize_to_file",
+        lambda target, data, **kwargs: captured.update(
+            target=target, data=data, options=kwargs
+        ),
+    )
+
+    compress_mod.compress_model(model, output, min_nbor_dist=1.0)
+
+    assert captured["options"]["do_atomic_virial"] is True
 
 
 def test_spin_model_min_nbor_dist_reaches_the_backbone() -> None:
