@@ -12,6 +12,7 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_asarray_nodetach,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -464,6 +465,149 @@ class PairTabAtomicModel(BaseAtomicModel):
         etmp = (a3 * uu + a2) * uu + a1  # this should be elementwise operations.
         ener = etmp * uu + a0  # this energy has the extrapolated value when rcut > rmax
         return ener
+
+    def uses_graph_lower(self) -> bool:
+        """The table is evaluated edge by edge on the graph route as well.
+
+        Returns
+        -------
+        bool
+            Whether the pair table supports the graph lower.
+        """
+        return True
+
+    def graph_edge_dtype(self) -> str:
+        """The table evaluates its edges in table precision, so it accepts any.
+
+        Returns
+        -------
+        str
+            ``"float32"``: the learned sibling of a composition decides the
+            dtype of the shared edge tensor.
+        """
+        return "float32"
+
+    def supports_canonical_graph(self) -> bool:
+        """The table sums over the edges of any graph, without pair exclusion.
+
+        Returns
+        -------
+        bool
+            Whether the pair table serves the compact canonical graph.
+        """
+        return self.pair_excl is None
+
+    def _pair_tabulated_inter_graph(
+        self,
+        edge_vec: Array,
+        edge_index: Array,
+        atype: Array,
+        edge_mask: Array,
+        n_node: int,
+    ) -> Array:
+        """Pairwise tabulated energy of the directed edges of a graph.
+
+        Each valid edge adds half of the pair energy to its destination atom,
+        as a pair is carried by the two edges of its atoms.
+
+        Parameters
+        ----------
+        edge_vec : Array
+            The edge vectors. (E, 3)
+        edge_index : Array
+            The endpoints of the edges, ``[src, dst]``. (2, E)
+        atype : Array
+            The integer representation of atom type for all nodes. (N,)
+        edge_mask : Array
+            The mask of the valid edges. (E,)
+        n_node : int
+            The number of the nodes, N.
+
+        Returns
+        -------
+        Array
+            The atomic energy of all nodes. (N,)
+        """
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            segment_sum,
+        )
+
+        xp = array_api_compat.array_namespace(edge_vec, edge_index, atype, edge_mask)
+        tab_data = xp_asarray_nodetach(
+            xp, self.tab_data, device=array_api_compat.device(edge_vec)
+        )
+        vec = xp.astype(edge_vec, tab_data.dtype, copy=False)
+        rr = xp.linalg.vector_norm(vec, axis=-1)
+        types = xp.astype(atype, xp.int64, copy=False)
+        types = xp.maximum(types, xp.zeros_like(types))
+        i_type = xp.take(types, xp.astype(edge_index[1], xp.int64, copy=False))
+        j_type = xp.take(types, xp.astype(edge_index[0], xp.int64, copy=False))
+        rmin = self.tab_info[0]
+        hh = self.tab_info[1]
+        hi = 1.0 / hh
+        # no conversion to a Python int: the table info may be a traced tensor
+        nspline = xp.astype(self.tab_info[2] + 0.1, xp.int64)
+
+        uu = (rr - rmin) * hi
+        idx = xp.astype(uu, xp.int64)
+        uu -= idx
+        # gather only the spline segment of each edge
+        clipped_indices = xp.astype(
+            xp.minimum(xp.maximum(idx, xp.zeros_like(idx)), nspline - 1),
+            xp.int64,
+        )
+        coef = tab_data[i_type, j_type, clipped_indices]
+        coef = xp.where(idx[..., xp.newaxis] > nspline, xp.zeros_like(coef), coef)
+        ener = self._calculate_ener(coef, uu)
+        # here we need to overwrite energy to zero at rcut and beyond,
+        # and for the invalid edges
+        mask_beyond_rcut = rr >= self.rcut
+        extrapolation_mask = rr >= self.tab.rmin + nspline * self.tab.hh
+        keep = xp.logical_and(
+            xp.astype(edge_mask, xp.bool, copy=False),
+            xp.logical_not(xp.logical_or(mask_beyond_rcut, extrapolation_mask)),
+        )
+        half = xp.where(keep, 0.5 * ener, xp.zeros_like(ener))
+        return segment_sum(half, xp.astype(edge_index[1], xp.int64, copy=False), n_node)
+
+    def forward_atomic_graph(
+        self,
+        graph: Any,
+        atype: Array,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        charge_spin: Array | None = None,
+        spin: Array | None = None,
+        comm_dict: dict | None = None,
+        topologies: dict[str, Any] | None = None,
+        node_mask: Array | None = None,
+    ) -> dict[str, Array]:
+        """Evaluate the tabulated pair energy on the graph route.
+
+        ``fparam``, ``aparam``, ``charge_spin``, ``spin``, ``comm_dict``,
+        ``topologies`` and ``node_mask`` are accepted for pipeline-signature
+        compatibility and ignored; the caller masks the outputs.
+
+        Parameters
+        ----------
+        graph
+            neighbor graph; ``graph.edge_vec`` is the differentiable edge
+            leaf on autograd backends.
+        atype
+            flat atom types. N
+
+        Returns
+        -------
+        dict[str, Array]
+            The atomic energy of all nodes. ``{"energy": (N, 1)}``
+        """
+        del fparam, aparam, charge_spin, spin, comm_dict, topologies, node_mask
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        n_node = atype.shape[0]
+        energy = self._pair_tabulated_inter_graph(
+            graph.edge_vec, graph.edge_index, atype, graph.edge_mask, n_node
+        )
+        return {"energy": xp.reshape(energy, (n_node, 1))}
 
     def get_dim_fparam(self) -> int:
         """Get the number (dimension) of frame parameters of this atomic model."""

@@ -1142,6 +1142,32 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
             ),
             axis=-1,
         )  # handle masked nnei.
+        coef = self._switch_coefficient(numerator, denominator)
+        self.zbl_weight = coef
+        return [1 - xp.expand_dims(coef, axis=-1), xp.expand_dims(coef, axis=-1)]
+
+    def _switch_coefficient(
+        self,
+        numerator: Array,
+        denominator: Array,
+    ) -> Array:
+        """ZBL weight from the soft-min terms of the nearest-neighbor distance.
+
+        Parameters
+        ----------
+        numerator : Array
+            Sum of ``rr * exp(-rr / smin_alpha)`` over the neighbors of an
+            atom.
+        denominator : Array
+            Sum of ``exp(-rr / smin_alpha)`` over the neighbors of an atom.
+
+        Returns
+        -------
+        Array
+            the atomic ZBL weight for interpolation, 0 for an atom without a
+            neighbor.
+        """
+        xp = array_api_compat.array_namespace(numerator, denominator)
         with np.errstate(divide="ignore", invalid="ignore"):
             sigma = numerator / denominator
         u = (sigma - self.sw_rmin) / (self.sw_rmax - self.sw_rmin)
@@ -1156,5 +1182,89 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         coef = xp.where(right_mask, xp.zeros_like(coef), coef)
         # to handle masked atoms
         coef = xp.where(sigma != 0, coef, xp.zeros_like(coef))
+        return coef
+
+    def _compute_weight_graph(
+        self,
+        graph: Any,
+        atype: Array,
+    ) -> tuple[Array, Array]:
+        """ZBL weight on the graph route.
+
+        The soft minimum runs over the edges of every atom, as the dense
+        route runs it over the larger neighbor list of the two children.
+
+        Returns
+        -------
+        tuple[Array, Array]
+            the atomic DP weight and ZBL weight. (N, 1) each
+        """
+        from deepmd.dpmodel.utils.neighbor_graph import (
+            segment_sum,
+        )
+
+        xp = array_api_compat.array_namespace(graph.edge_vec, atype)
+        n_node = atype.shape[0]
+        vec = xp.astype(graph.edge_vec, xp.float64, copy=False)
+        pairwise_rr = xp.linalg.vector_norm(vec, axis=-1)
+        dst = xp.astype(graph.edge_index[1], xp.int64, copy=False)
+        valid = xp.astype(graph.edge_mask, xp.bool, copy=False)
+        weight = xp.where(
+            valid,
+            xp.exp(-pairwise_rr / self.smin_alpha),
+            xp.zeros_like(pairwise_rr),
+        )
+        numerator = segment_sum(pairwise_rr * weight, dst, n_node)
+        denominator = segment_sum(weight, dst, n_node)
+        coef = self._switch_coefficient(numerator, denominator)
         self.zbl_weight = coef
-        return [1 - xp.expand_dims(coef, axis=-1), xp.expand_dims(coef, axis=-1)]
+        return xp.expand_dims(1 - coef, axis=-1), xp.expand_dims(coef, axis=-1)
+
+    def forward_atomic_graph(
+        self,
+        graph: Any,
+        atype: Array,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        charge_spin: Array | None = None,
+        spin: Array | None = None,
+        comm_dict: dict | None = None,
+        topologies: dict[str, Any] | None = None,
+        node_mask: Array | None = None,
+    ) -> dict[str, Array]:
+        """Switched sum of the children on the graph route.
+
+        The weight of an atom follows the soft minimum of the lengths of its
+        edges, and is differentiated through them, so the force and the
+        virial of the switch ride the shared edge backward.
+
+        Parameters
+        ----------
+        graph
+            neighbor graph for the local atoms (ghost-free).
+        atype
+            flat atom types. N
+
+        Returns
+        -------
+        dict[str, Array]
+            The switched atomic energy. ``{"energy": (N, 1)}``
+        """
+        self._check_graph_mapping()
+        dp_weight, zbl_weight = self._compute_weight_graph(graph, atype)
+        energies = [
+            model.forward_common_atomic_graph(
+                graph,
+                atype,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+                spin=spin,
+                comm_dict=comm_dict,
+                topologies=topologies,
+                node_mask=node_mask,
+            )["energy"]
+            for model in self.models
+        ]
+        energy = energies[0] * dp_weight + energies[1] * zbl_weight
+        return {"energy": energy}
