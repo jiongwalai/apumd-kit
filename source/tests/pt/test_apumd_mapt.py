@@ -91,7 +91,6 @@ def test_mapt_mapping2_matches_tf_reference_subset(tmp_path):
     np.testing.assert_almost_equal(pred_g[:8], ref_g_head, decimal=6)
 
 
-
 def test_s2g_reference_batches_keep_both_derivatives(tmp_path, monkeypatch):
     """All columns, including the last partial batch, retain float64 values."""
     table = MapTable(CONFIG, WEIGHT, str(tmp_path / "map.npy"))
