@@ -56,6 +56,9 @@ jobs:
         OMP_NUM_THREADS: 1
         TF_INTRA_OP_PARALLELISM_THREADS: 1
         TF_INTER_OP_PARALLELISM_THREADS: 1
+        # Both MPI ranks run on this CPU host. Exclude virtual network
+        # interfaces that can report zero bandwidth during UCX startup.
+        UCX_TLS: "sm,self"
         LAMMPS_PLUGIN_PATH: ${{ github.workspace }}/dp_test/lib/deepmd_lmp
       if: ${{ !matrix.check_memleak }}
     # test ipi
