@@ -224,8 +224,8 @@ class DeepEval(DeepEvalBackend):
                 self.input_param = state_dict["_extra_state"]["model_params"]
             model = get_model(self.input_param).to(DEVICE)
             disable_jit = no_jit or _is_sezm_model_params(self.input_param)
-            if not self.input_param.get("hessian_mode") and not disable_jit:
-                model = torch.jit.script(model)
+            # Load before scripting so descriptor hooks can discard derived
+            # buffers. TorchScript treats non-persistent buffers as state.
             self.dp = ModelWrapper(model)
             missing, unexpected = self.dp.load_state_dict(state_dict, strict=False)
             if missing:
@@ -249,6 +249,8 @@ class DeepEval(DeepEvalBackend):
                     "Checkpoint loaded with unexpected keys: %s",
                     unexpected,
                 )
+            if not self.input_param.get("hessian_mode") and not disable_jit:
+                self.dp.model["Default"] = torch.jit.script(model)
         elif str(self.model_path).endswith(".pth"):
             extra_files = {"data_modifier.pth": ""}
             model = torch.jit.load(
