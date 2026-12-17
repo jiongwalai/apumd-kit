@@ -27,8 +27,14 @@ from deepmd.tf.loss.loss import (
 from deepmd.tf.apumd.fit.ener import (
     one_layer_apumd,
 )
+from deepmd.tf.nvnmd.fit.ener import (
+    one_layer_nvnmd,
+)
 from deepmd.tf.apumd.utils.config import (
     apumd_cfg,
+)
+from deepmd.tf.nvnmd.utils.config import (
+    nvnmd_cfg,
 )
 from deepmd.tf.utils.errors import (
     GraphWithoutTensorError,
@@ -329,6 +335,8 @@ class DOSFitting(Fitting):
 
         if apumd_cfg.enable:
             one_layer = one_layer_apumd
+        elif nvnmd_cfg.enable:
+            one_layer = one_layer_nvnmd
         else:
             one_layer = one_layer_deepmd
         for ii in range(0, len(self.n_neuron)):

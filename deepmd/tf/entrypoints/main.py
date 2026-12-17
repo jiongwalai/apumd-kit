@@ -31,6 +31,9 @@ from deepmd.tf.entrypoints import (
 from deepmd.tf.loggers import (
     set_log_handles,
 )
+from deepmd.tf.nvnmd.entrypoints.train import (
+    train_nvnmd,
+)
 from deepmd.tf.apumd.entrypoints.train import (
     train_apumd,
     mapt,
@@ -88,6 +91,8 @@ def main(args: Optional[Union[list[str], argparse.Namespace]] = None) -> None:
         compress(**dict_args)
     elif args.command == "convert-from":
         convert(**dict_args)
+    elif args.command == "train-nvnmd":
+        train_nvnmd(**dict_args)
     elif args.command == "train-apumd":  # apumd
         train_apumd(**dict_args)
     elif args.command == "mapt":  # apumd

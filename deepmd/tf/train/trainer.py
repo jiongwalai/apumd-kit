@@ -67,6 +67,9 @@ log = logging.getLogger(__name__)
 from deepmd.tf.apumd.utils.config import (
     apumd_cfg,
 )
+from deepmd.tf.nvnmd.utils.config import (
+    nvnmd_cfg,
+)
 
 
 def _is_subdir(path, directory) -> bool:
@@ -90,12 +93,21 @@ class DPTrainer:
 
         # apumd
         self.apumd_param = jdata.get("apumd", {})
+        if self.apumd_param.get("enable") and jdata.get("nvnmd", {}).get("enable"):
+            raise ValueError("APUMD and NVNMD cannot be enabled together.")
         apumd_cfg.init_from_jdata(self.apumd_param)
 
         if apumd_cfg.enable:
             apumd_cfg.init_from_deepmd_input(model_param)
             apumd_cfg.disp_message()
             apumd_cfg.save()
+
+        self.nvnmd_param = jdata.get("nvnmd", {})
+        nvnmd_cfg.init_from_jdata(self.nvnmd_param)
+        if nvnmd_cfg.enable:
+            nvnmd_cfg.init_from_deepmd_input(model_param)
+            nvnmd_cfg.disp_message()
+            nvnmd_cfg.save()
 
         # init model
         self.model = Model(**model_param)

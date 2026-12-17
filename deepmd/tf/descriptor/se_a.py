@@ -21,6 +21,9 @@ from deepmd.tf.env import (
     op_module,
     tf,
 )
+from deepmd.tf.nvnmd.descriptor import (
+    se_a as nvnmd_se_a,
+)
 from deepmd.tf.apumd.descriptor.se_a import (
     build_davg_dstd,
     build_op_descriptor,
@@ -31,6 +34,9 @@ from deepmd.tf.apumd.descriptor.se_a import (
 )
 from deepmd.tf.apumd.utils.config import (
     apumd_cfg,
+)
+from deepmd.tf.nvnmd.utils.config import (
+    nvnmd_cfg,
 )
 from deepmd.tf.utils.compress import (
     get_extra_side_embedding_net_variable,
@@ -606,6 +612,10 @@ class DescrptSeA(DescrptSe):
             if apumd_cfg.restore_descriptor:
                 davg, dstd = build_davg_dstd()
             check_switch_range(davg, dstd)
+        elif nvnmd_cfg.enable:
+            if nvnmd_cfg.restore_descriptor:
+                davg, dstd = nvnmd_se_a.build_davg_dstd()
+            nvnmd_se_a.check_switch_range(davg, dstd)
         with tf.variable_scope("descrpt_attr" + suffix, reuse=reuse):
             if davg is None:
                 davg = np.zeros([self.ntypes, self.ndescrpt])  # pylint: disable=no-explicit-dtype
@@ -646,7 +656,11 @@ class DescrptSeA(DescrptSe):
         self.atype = atype
 
         op_descriptor = (
-            build_op_descriptor() if apumd_cfg.enable else op_module.prod_env_mat_a
+            build_op_descriptor()
+            if apumd_cfg.enable
+            else nvnmd_se_a.build_op_descriptor()
+            if nvnmd_cfg.enable
+            else op_module.prod_env_mat_a
         )
         self.descrpt, self.descrpt_deriv, self.rij, self.nlist = op_descriptor(
             coord,
@@ -800,6 +814,8 @@ class DescrptSeA(DescrptSe):
             type_i = -1
             if apumd_cfg.enable and apumd_cfg.quantize_descriptor:
                 inputs_i = descrpt2r4(inputs_i, natoms)
+            elif nvnmd_cfg.enable and nvnmd_cfg.quantize_descriptor:
+                inputs_i = nvnmd_se_a.descrpt2r4(inputs_i, natoms)
             self.atype_nloc = tf.reshape(
                 tf.slice(atype, [0, 0], [-1, natoms[0]]), [-1]
             )  # when nloc != nall, pass nloc to mask
@@ -1050,8 +1066,11 @@ class DescrptSeA(DescrptSe):
                         "compression of type embedded descriptor is not supported when tebd_input_mode is not set to 'strip'"
                     )
         # natom x 4 x outputs_size
-        if apumd_cfg.enable:
-            oo = filter_lower_R42GR(
+        if apumd_cfg.enable or nvnmd_cfg.enable:
+            filter_lower = (
+                filter_lower_R42GR if apumd_cfg.enable else nvnmd_se_a.filter_lower_R42GR
+            )
+            oo = filter_lower(
                 type_i,
                 type_input,
                 inputs_i,
@@ -1244,6 +1263,8 @@ class DescrptSeA(DescrptSe):
                 )
             if apumd_cfg.enable:
                 return filter_GR2D(xyz_scatter_1)
+            if nvnmd_cfg.enable:
+                return nvnmd_se_a.filter_GR2D(xyz_scatter_1)
             # natom x nei x outputs_size
             # xyz_scatter = tf.concat(xyz_scatter_total, axis=1)
             # natom x nei x 4
