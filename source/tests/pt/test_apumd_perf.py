@@ -11,7 +11,7 @@ from pathlib import (
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-REF_DIR = ROOT / "source" / "tests" / "tf" / "nvnmd" / "ref"
+REF_DIR = ROOT / "source" / "tests" / "pt" / "apumd" / "ref"
 
 
 def _build_time(conda: str, backend: str, output: Path) -> float:

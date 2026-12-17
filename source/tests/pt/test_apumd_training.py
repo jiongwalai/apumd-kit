@@ -15,7 +15,7 @@ import torch
 
 pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
-REF_DIR = Path(__file__).resolve().parents[1] / "tf" / "nvnmd" / "ref"
+REF_DIR = Path(__file__).resolve().parent / "apumd" / "ref"
 
 
 class _DummyModel:
