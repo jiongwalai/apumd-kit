@@ -151,6 +151,24 @@ class TestInferDeepPotAFparamAparamNFrames : public ::testing::Test {
 
 TYPED_TEST_SUITE(TestInferDeepPotAFparamAparamNFrames, ValueTypes);
 
+TYPED_TEST(TestInferDeepPotAFparamAparamNFrames, empty_local_energy) {
+  // The ghosts carry two frames of coordinates, but there are no local
+  // atoms and this model takes atom parameters for local atoms only.
+  deepmd::InputNlist nlist;
+  const std::vector<TypeParam> aparam;
+  std::vector<double> energy(this->nframes, 1.0);
+  std::vector<TypeParam> force, virial, atom_energy, atom_virial;
+  this->dp.compute(energy, force, virial, this->coord, this->atype, this->box,
+                   this->natoms, nlist, 0, this->fparam, aparam);
+  EXPECT_EQ(energy, std::vector<double>(this->nframes, 0.0));
+
+  energy.assign(this->nframes, 2.0);
+  this->dp.compute(energy, force, virial, atom_energy, atom_virial, this->coord,
+                   this->atype, this->box, this->natoms, nlist, 0, this->fparam,
+                   aparam);
+  EXPECT_EQ(energy, std::vector<double>(this->nframes, 0.0));
+}
+
 TYPED_TEST(TestInferDeepPotAFparamAparamNFrames, cpu_build_nlist) {
   using VALUETYPE = TypeParam;
   std::vector<VALUETYPE>& coord = this->coord;
@@ -257,6 +275,8 @@ TYPED_TEST(TestInferDeepPotAFparamAparamNFrames, cpu_lmp_nlist) {
   std::vector<int*> firstneigh(nloc);
   deepmd::InputNlist inlist(nloc, &ilist[0], &numneigh[0], &firstneigh[0]);
   convert_nlist(inlist, nlist_data);
+  // Reorder centers only. The neighbor arrays remain atom-indexed.
+  std::reverse(ilist.begin(), ilist.end());
   std::vector<VALUETYPE> coord_cpy2(nframes * nall * 3);
   for (int ii = 0; ii < nframes; ++ii) {
     for (int jj = 0; jj < nall * 3; ++jj) {

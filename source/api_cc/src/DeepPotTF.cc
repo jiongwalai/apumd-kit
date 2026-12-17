@@ -26,7 +26,7 @@ static void run_model(
     const int nghost = 0) {
   unsigned nloc = atommap.get_type().size();
   unsigned nall = nloc + nghost;
-  dener.resize(nframes);
+  dener.assign(nframes, 0.0);
   if (nloc == 0) {
     // no backward map needed
     // dforce of size nall * 3
@@ -133,7 +133,7 @@ static void run_model(
     const int& nghost = 0) {
   unsigned nloc = atommap.get_type().size();
   unsigned nall = nloc + nghost;
-  dener.resize(nframes);
+  dener.assign(nframes, 0.0);
   if (nloc == 0) {
     // no backward map needed
     // dforce of size nall * 3
@@ -722,7 +722,7 @@ void DeepPotTF::compute(ENERGYVTYPE& dener,
     atommap = deepmd::AtomMap(datype.begin(), datype.begin() + nloc_real);
     assert(nloc_real == atommap.get_type().size());
 
-    nlist_data.copy_from_nlist(lmp_list);
+    nlist_data.copy_from_nlist(lmp_list, nloc);
     nlist_data.shuffle_exclude_empty(fwd_map);
     nlist_data.shuffle(atommap);
     nlist_data.make_inlist(nlist);
