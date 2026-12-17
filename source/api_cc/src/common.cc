@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <string>
 
@@ -270,8 +271,16 @@ void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
 
     // Independently compute recvnum using firstrecv range.
     // In MPI, sendnum and recvnum are independent per process.
-    int firstrecv = lmp_list.firstrecv[s];
-    int orig_recvnum = lmp_list.recvnum[s];
+    const int orig_recvnum = lmp_list.recvnum[s];
+    if (orig_recvnum == 0) {
+      new_recvnum[s] = 0;
+      continue;
+    }
+    if (lmp_list.firstrecv == nullptr) {
+      throw deepmd_exception(
+          "Filtered communication requires the first received atom per swap.");
+    }
+    const int firstrecv = lmp_list.firstrecv[s];
     int recv_count = 0;
     for (int k = 0; k < orig_recvnum; ++k) {
       int orig_idx = firstrecv + k;
@@ -296,24 +305,40 @@ std::vector<std::intptr_t> deepmd::pack_comm_sendlist_pointers(
 
 void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
                                                const int natoms) {
-  int inum = natoms >= 0 ? natoms : inlist.inum;
-  ilist.resize(inum);
-  jlist.resize(inum);
-  // Guard against an empty subdomain (inum == 0) and atoms with zero
-  // neighbours (jnum == 0): `&vec[0]` is undefined behaviour for an
-  // empty vector and libstdc++ debug-mode asserts on it. Use data()
-  // and skip the copy when the count is zero.
-  if (inum > 0) {
-    memcpy(ilist.data(), inlist.ilist, inum * sizeof(int));
+  const bool dense = natoms >= 0;
+  const int nrows = dense ? natoms : inlist.inum;
+  if (inlist.inum < 0 || inlist.inum > nrows) {
+    throw deepmd_exception("Invalid number of neighbor list centers.");
   }
-  for (int ii = 0; ii < inum; ++ii) {
-    int jnum = inlist.numneigh[ii];
-    jlist[ii].resize(jnum);
-    if (jnum > 0) {
-      memcpy(jlist[ii].data(), inlist.firstneigh[ii], jnum * sizeof(int));
-      for (int jj = 0; jj < jnum; ++jj) {
-        jlist[ii][jj] &= inlist.mask;
-      }
+  ilist.resize(nrows);
+  jlist.resize(nrows);
+  if (dense) {
+    // Tensor backends need one row per local atom, even for a hybrid list.
+    std::iota(ilist.begin(), ilist.end(), 0);
+    for (auto& row : jlist) {
+      row.clear();
+    }
+  }
+  for (int ii = 0; ii < inlist.inum; ++ii) {
+    const int atom = inlist.ilist[ii];
+    // LAMMPS indexes the row arrays by atom, not by position in ilist.
+    // Without a requested dense layout, preserve the packed row convention.
+    const int row = dense ? atom : ii;
+    if (row < 0 || row >= nrows) {
+      throw deepmd_exception(
+          "Neighbor list center is outside the local atoms.");
+    }
+    if (!dense) {
+      ilist[row] = atom;
+    }
+    const int jnum = inlist.numneigh[row];
+    if (jnum < 0) {
+      throw deepmd_exception("Negative neighbor count.");
+    }
+    auto& neighbors = jlist[row];
+    neighbors.resize(jnum);
+    for (int jj = 0; jj < jnum; ++jj) {
+      neighbors[jj] = inlist.firstneigh[row][jj] & inlist.mask;
     }
   }
 }
