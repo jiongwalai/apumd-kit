@@ -369,14 +369,18 @@ def test_version_derived_config_matches_tf_golden_1_1_4_0():
     golden = np.load(_REF_DIR / "config_114_cnn.npy", allow_pickle=True)[0]
     pt = _flatten(_make_cfg().config)
     tf = _flatten(golden)
-    assert pt.pop("/dpin/type_map") == []
-    assert tf.pop("/dpin/type_map") == ["Ge", "Te"]
+    pt_types = pt.pop("/dpin/type_map")
+    tf_types = tf.pop("/dpin/type_map")
+    assert pt_types == []
+    assert tf_types == ["Ge", "Te"]
     for key, sizes in (
         ("NH_DATA", [128, 49664, 49664, 6144, 6144, 128, 131072, 131072, 65536, 8192]),
         ("NW_DATA", [18, 18, 18, 8, 8, 8, 8, 8, 8, 8]),
     ):
-        assert pt.pop(f"/size/{key}") == [0] * 7
-        assert tf.pop(f"/size/{key}") == sizes
+        pt_sizes = pt.pop(f"/size/{key}")
+        tf_sizes = tf.pop(f"/size/{key}")
+        assert pt_sizes == [0] * 7
+        assert tf_sizes == sizes
     stat_keys = {"/dscp/dmin", "/dscp/smin", "/dscp/smax", "/dscp/ntype"}
     diffs = []
     for path in sorted(set(pt) | set(tf)):
