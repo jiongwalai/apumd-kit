@@ -289,7 +289,6 @@ class DeepSpinTF : public DeepSpinBackend {
   std::vector<int> extend_numneigh;
   std::vector<std::vector<int>> extend_neigh;
   std::vector<int*> extend_firstneigh;
-  // std::vector<double> extend_dcoord;
   std::vector<int> extend_dtype;
   int extend_nghost;
   // for spin systems, search new index of atoms by their old index

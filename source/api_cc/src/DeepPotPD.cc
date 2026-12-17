@@ -207,30 +207,6 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
     if (do_message_passing == 1 && nghost > 0) {
       throw deepmd::deepmd_exception(
           "(do_message_passing == 1 && nghost > 0) is not supported yet.");
-      // int nswap = lmp_list.nswap;
-      // auto sendproc_tensor = predictor_fl->GetInputHandle("sendproc");
-      // sendproc_tensor->Reshape({nswap});
-      // sendproc_tensor->CopyFromCpu(lmp_list.sendproc);
-      // auto recvproc_tensor = predictor_fl->GetInputHandle("recvproc");
-      // recvproc_tensor->Reshape({nswap});
-      // recvproc_tensor->CopyFromCpu(lmp_list.recvproc);
-      // auto firstrecv_tensor = predictor_fl->GetInputHandle("firstrecv");
-      // firstrecv_tensor->Reshape({nswap});
-      // firstrecv_tensor->CopyFromCpu(lmp_list.firstrecv);
-      // auto recvnum_tensor = predictor_fl->GetInputHandle("recvnum");
-      // recvnum_tensor->Reshape({nswap});
-      // recvnum_tensor->CopyFromCpu(lmp_list.recvnum);
-      // auto sendnum_tensor = predictor_fl->GetInputHandle("sendnum");
-      // sendnum_tensor->Reshape({nswap});
-      // sendnum_tensor->CopyFromCpu(lmp_list.sendnum);
-      // auto communicator_tensor =
-      // predictor_fl->GetInputHandle("communicator");
-      // communicator_tensor->Reshape({1});
-      // communicator_tensor->CopyFromCpu(static_cast<int*>(lmp_list.world));
-      // auto sendlist_tensor = predictor_fl->GetInputHandle("sendlist");
-
-      // int total_send =
-      //     std::accumulate(lmp_list.sendnum, lmp_list.sendnum + nswap, 0);
     }
     if (do_message_passing == 1 && nghost == 0) {
       throw deepmd::deepmd_exception(

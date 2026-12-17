@@ -36,36 +36,7 @@ bool DeepBaseModel::is_aparam_nall() const { return dpbase->is_aparam_nall(); }
 
 DeepBaseModelDevi::DeepBaseModelDevi() : inited(false), numb_models(0) {}
 
-// DeepBaseModelDevi::DeepBaseModelDevi(
-//     const std::vector<std::string>& models,
-//     const int& gpu_rank,
-//     const std::vector<std::string>& file_contents)
-//     : inited(false), numb_models(0) {
-//   init(models, gpu_rank, file_contents);
-// }
-
 DeepBaseModelDevi::~DeepBaseModelDevi() {}
-
-// void DeepBaseModelDevi::init(const std::vector<std::string>& models,
-//                             const int& gpu_rank,
-//                             const std::vector<std::string>& file_contents) {
-//   if (inited) {
-//     std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-//                  "nothing at the second call of initializer"
-//               << std::endl;
-//     return;
-//   }
-//   numb_models = models.size();
-//   if (numb_models == 0) {
-//     throw deepmd::deepmd_exception("no model is specified");
-//   }
-//   dps.resize(numb_models);
-//   for (unsigned int ii = 0; ii < numb_models; ++ii) {
-//     dps[ii].init(models[ii], gpu_rank,
-//                  file_contents.size() > ii ? file_contents[ii] : "");
-//   }
-//   inited = true;
-// }
 
 template <typename VALUETYPE>
 void DeepBaseModelDevi::compute_avg(VALUETYPE& dener,
@@ -204,11 +175,10 @@ void DeepBaseModelDevi::compute_relative_std(std::vector<VALUETYPE>& std,
                                              const std::vector<VALUETYPE>& avg,
                                              const VALUETYPE eps,
                                              const int& stride) {
-  unsigned ndof = avg.size();
-  unsigned nloc = std.size();
-  assert(nloc * stride == ndof);
+  const size_t nloc = std.size();
+  assert(nloc * stride == avg.size());
 
-  for (unsigned ii = 0; ii < nloc; ++ii) {
+  for (size_t ii = 0; ii < nloc; ++ii) {
     const VALUETYPE* tmp_avg = &(avg[static_cast<size_t>(ii) * stride]);
     VALUETYPE f_norm = 0.0;
     for (unsigned dd = 0; dd < stride; ++dd) {

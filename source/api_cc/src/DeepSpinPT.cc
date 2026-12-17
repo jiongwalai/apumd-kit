@@ -162,15 +162,13 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   auto int_option =
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64);
   // select real atoms
-  std::vector<VALUETYPE> dcoord, dforce, dforce_mag, aparam_, datom_energy,
-      datom_virial;
+  std::vector<VALUETYPE> dcoord, dforce, dforce_mag, aparam_, datom_energy;
   std::vector<int> datype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
   int nall = natoms;
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
-  int nloc = nall_real - nghost_real;
   int nframes = 1;
   std::vector<VALUETYPE> coord_wrapped = dcoord;
   at::Tensor coord_wrapped_Tensor =
@@ -266,8 +264,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   c10::IValue energy_ = outputs.at("energy");
   c10::IValue force_ = outputs.at("extended_force");
   c10::IValue force_mag_ = outputs.at("extended_force_mag");
-  // spin model not suported yet
-  // c10::IValue virial_ = outputs.at("virial");
+  // Legacy spin models return forces and energies without virials.
   torch::Tensor flat_energy_ = energy_.toTensor().view({-1});
   torch::Tensor cpu_energy_ = flat_energy_.to(torch::kCPU);
   ener.assign(cpu_energy_.data_ptr<ENERGYTYPE>(),
@@ -282,11 +279,6 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   dforce_mag.assign(
       cpu_force_mag_.data_ptr<VALUETYPE>(),
       cpu_force_mag_.data_ptr<VALUETYPE>() + cpu_force_mag_.numel());
-  // spin model not suported yet
-  // torch::Tensor flat_virial_ = virial_.toTensor().view({-1}).to(floatType);
-  // torch::Tensor cpu_virial_ = flat_virial_.to(torch::kCPU);
-  // virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
-  //               cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
 
   // bkw map
   force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
@@ -296,8 +288,6 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   select_map<VALUETYPE>(force_mag, dforce_mag, bkw_map, 3, nframes,
                         fwd_map.size(), nall_real);
   if (atomic) {
-    // spin model not suported yet
-    // c10::IValue atom_virial_ = outputs.at("extended_virial");
     c10::IValue atom_energy_ = outputs.at("atom_energy");
     torch::Tensor flat_atom_energy_ =
         atom_energy_.toTensor().view({-1}).to(floatType);
@@ -307,19 +297,9 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
     datom_energy.assign(
         cpu_atom_energy_.data_ptr<VALUETYPE>(),
         cpu_atom_energy_.data_ptr<VALUETYPE>() + cpu_atom_energy_.numel());
-    // spin model not suported yet
-    // torch::Tensor flat_atom_virial_ =
-    //     atom_virial_.toTensor().view({-1}).to(floatType);
-    // torch::Tensor cpu_atom_virial_ = flat_atom_virial_.to(torch::kCPU);
-    // datom_virial.assign(
-    //     cpu_atom_virial_.data_ptr<VALUETYPE>(),
-    //     cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
     atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
-    // atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);
-    // select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,
-    //                       fwd_map.size(), nall_real);
   }
 }
 template void DeepSpinPT::compute<double, std::vector<ENERGYTYPE>>(
@@ -418,8 +398,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   c10::IValue energy_ = outputs.at("energy");
   c10::IValue force_ = outputs.at("force");
   c10::IValue force_mag_ = outputs.at("force_mag");
-  // spin model not suported yet
-  // c10::IValue virial_ = outputs.at("virial");
+  // Legacy spin models return forces and energies without virials.
   torch::Tensor flat_energy_ = energy_.toTensor().view({-1});
   torch::Tensor cpu_energy_ = flat_energy_.to(torch::kCPU);
   ener.assign(cpu_energy_.data_ptr<ENERGYTYPE>(),
@@ -434,13 +413,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   force_mag.assign(
       cpu_force_mag_.data_ptr<VALUETYPE>(),
       cpu_force_mag_.data_ptr<VALUETYPE>() + cpu_force_mag_.numel());
-  // spin model not suported yet
-  // torch::Tensor flat_virial_ = virial_.toTensor().view({-1}).to(floatType);
-  // torch::Tensor cpu_virial_ = flat_virial_.to(torch::kCPU);
-  // virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
-  //               cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
   if (atomic) {
-    // c10::IValue atom_virial_ = outputs.at("atom_virial");
     c10::IValue atom_energy_ = outputs.at("atom_energy");
     torch::Tensor flat_atom_energy_ =
         atom_energy_.toTensor().view({-1}).to(floatType);
@@ -448,12 +421,6 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
     atom_energy.assign(
         cpu_atom_energy_.data_ptr<VALUETYPE>(),
         cpu_atom_energy_.data_ptr<VALUETYPE>() + cpu_atom_energy_.numel());
-    // torch::Tensor flat_atom_virial_ =
-    //     atom_virial_.toTensor().view({-1}).to(floatType);
-    // torch::Tensor cpu_atom_virial_ = flat_atom_virial_.to(torch::kCPU);
-    // atom_virial.assign(
-    //     cpu_atom_virial_.data_ptr<VALUETYPE>(),
-    //     cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
   }
 }
 
