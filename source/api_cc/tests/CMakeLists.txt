@@ -6,6 +6,10 @@ file(GLOB TEST_SRC test_*.cc)
 add_executable(runUnitTests_cc ${TEST_SRC})
 target_link_libraries(runUnitTests_cc GTest::gtest_main ${LIB_DEEPMD_CC}
                       coverage_config)
+if(ENABLE_PYTORCH AND "${OP_CXX_ABI_PT}" EQUAL "${OP_CXX_ABI}")
+  target_compile_definitions(runUnitTests_cc PRIVATE BUILD_PYTORCH)
+  target_link_libraries(runUnitTests_cc "${TORCH_LIBRARIES}")
+endif()
 
 if(UNIX AND NOT APPLE)
   find_library(RT_LIBRARY rt)
