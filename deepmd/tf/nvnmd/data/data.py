@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from copy import (
+    deepcopy,
+)
+
 jdata_sys = {"debug": False}
 
 jdata_config_v0 = {
@@ -119,8 +123,8 @@ jdata_config_v0 = {
 }
 
 # change the configuration according to the max_nnei
-jdata_config_v0_ni128 = jdata_config_v0.copy()
-jdata_config_v0_ni256 = jdata_config_v0.copy()
+jdata_config_v0_ni128 = deepcopy(jdata_config_v0)
+jdata_config_v0_ni256 = deepcopy(jdata_config_v0)
 jdata_config_v0_ni256["ctrl"] = {
     "MAX_NNEI": 256,
     "NSTDM": 128,
@@ -251,8 +255,8 @@ jdata_config_v1 = {
 }
 
 # change the configuration according to the max_nnei
-jdata_config_v1_ni128 = jdata_config_v1.copy()
-jdata_config_v1_ni256 = jdata_config_v1.copy()
+jdata_config_v1_ni128 = deepcopy(jdata_config_v1)
+jdata_config_v1_ni256 = deepcopy(jdata_config_v1)
 jdata_config_v1_ni256["ctrl"] = {
     "MAX_NNEI": 256,
     "NSTDM": 128,
@@ -323,8 +327,8 @@ jdata_deepmd_input_v0 = {
     },
 }
 
-jdata_deepmd_input_v0_ni128 = jdata_deepmd_input_v0.copy()
-jdata_deepmd_input_v0_ni256 = jdata_deepmd_input_v0.copy()
+jdata_deepmd_input_v0_ni128 = deepcopy(jdata_deepmd_input_v0)
+jdata_deepmd_input_v0_ni256 = deepcopy(jdata_deepmd_input_v0)
 jdata_deepmd_input_v0_ni256["nvnmd"]["max_nnei"] = 256
 
 jdata_deepmd_input_v1 = {
@@ -389,8 +393,8 @@ jdata_deepmd_input_v1 = {
     },
 }
 
-jdata_deepmd_input_v1_ni128 = jdata_deepmd_input_v1.copy()
-jdata_deepmd_input_v1_ni256 = jdata_deepmd_input_v1.copy()
+jdata_deepmd_input_v1_ni128 = deepcopy(jdata_deepmd_input_v1)
+jdata_deepmd_input_v1_ni256 = deepcopy(jdata_deepmd_input_v1)
 jdata_deepmd_input_v1_ni256["nvnmd"]["max_nnei"] = 256
 
 NVNMD_WELCOME = (
