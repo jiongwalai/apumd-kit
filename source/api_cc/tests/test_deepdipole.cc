@@ -253,6 +253,74 @@ class TestInferDeepDipoleNew : public ::testing::Test {
 
 TYPED_TEST_SUITE(TestInferDeepDipoleNew, ValueTypes);
 
+TYPED_TEST(TestInferDeepDipoleNew, ghost_only_outputs) {
+  // Filtering removes the only local atom but keeps a real ghost.
+  const std::vector<int> types = {-1, 0};
+  const std::vector<TypeParam> coord = {0, 0, 0, 1, 0, 0};
+  const size_t dim = this->odim;
+  deepmd::InputNlist nlist;
+  std::vector<TypeParam> global(dim, 1), force(dim * 6, 1), virial(dim * 9, 1);
+  std::vector<TypeParam> atomic(dim, 1), atom_virial(dim * 18, 1);
+
+  this->dp.compute(global, force, virial, atomic, atom_virial, coord, types,
+                   this->box, 1, nlist);
+  EXPECT_EQ(global, std::vector<TypeParam>(dim, 0));
+  EXPECT_EQ(force, std::vector<TypeParam>(dim * 6, 0));
+  EXPECT_EQ(virial, std::vector<TypeParam>(dim * 9, 0));
+  EXPECT_TRUE(atomic.empty());
+  EXPECT_EQ(atom_virial, std::vector<TypeParam>(dim * 18, 0));
+}
+
+TYPED_TEST(TestInferDeepDipoleNew, excluded_atom_outputs) {
+  using VALUETYPE = TypeParam;
+  const std::vector<int> types = {0, -1, 1};
+  const std::vector<VALUETYPE> coord = {2, 2, 2, 5, 5, 5, 3, 2, 2};
+  const size_t dim = this->odim;
+  std::vector<VALUETYPE> global, virial, atomic;
+  std::vector<VALUETYPE> force(dim * 9, 1), atom_virial(dim * 27, 1);
+  this->dp.compute(global, force, virial, atomic, atom_virial, coord, types,
+                   this->box);
+  ASSERT_EQ(atomic.size(), dim);
+  ASSERT_EQ(force.size(), dim * 9);
+  ASSERT_EQ(atom_virial.size(), dim * 27);
+  for (size_t k = 0; k < dim; ++k) {
+    for (size_t d = 0; d < 3; ++d) {
+      EXPECT_EQ(force[(k * 3 + 1) * 3 + d], 0);
+    }
+    for (size_t d = 0; d < 9; ++d) {
+      EXPECT_EQ(atom_virial[(k * 3 + 1) * 9 + d], 0);
+    }
+  }
+
+  // A hybrid list omits atom 1 and lists atom 2 first. Counts and rows
+  // are indexed by the original atom IDs, even when ilist is permuted.
+  int centers[] = {2, 0};
+  int counts[] = {1, 0, 1};
+  int left[] = {2};
+  int right[] = {0};
+  int* rows[] = {left, nullptr, right};
+  deepmd::InputNlist nlist(2, centers, counts, rows);
+  std::vector<VALUETYPE> tensor;
+  this->dp.compute(tensor, coord, types, this->box, 0, nlist);
+  ASSERT_EQ(tensor.size(), dim);
+  for (size_t k = 0; k < dim; ++k) {
+    EXPECT_NEAR(tensor[k], atomic[k], EPSILON);
+  }
+
+  std::vector<VALUETYPE> ext_force(force.size(), 1);
+  std::vector<VALUETYPE> ext_virial(atom_virial.size(), 1);
+  this->dp.compute(global, ext_force, virial, atomic, ext_virial, coord, types,
+                   this->box, 0, nlist);
+  ASSERT_EQ(ext_force.size(), force.size());
+  ASSERT_EQ(ext_virial.size(), atom_virial.size());
+  for (size_t k = 0; k < force.size(); ++k) {
+    EXPECT_NEAR(ext_force[k], force[k], EPSILON);
+  }
+  for (size_t k = 0; k < atom_virial.size(); ++k) {
+    EXPECT_NEAR(ext_virial[k], atom_virial[k], EPSILON);
+  }
+}
+
 TYPED_TEST(TestInferDeepDipoleNew, cpu_build_nlist) {
   using VALUETYPE = TypeParam;
   std::vector<VALUETYPE>& coord = this->coord;

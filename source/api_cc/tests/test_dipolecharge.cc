@@ -208,6 +208,9 @@ TYPED_TEST(TestDipoleCharge, cpu_lmp_nlist) {
   inlist.firstneigh = &firstneigh[0];
   convert_nlist(inlist, nlist_data);
 
+  // The modifier must read rows by atom ID before filtering virtual sites.
+  std::reverse(ilist.begin(), ilist.end());
+
   // compute force and virial
   std::vector<VALUETYPE> force_, force, virial;
   dm.compute(force_, virial, coord_cpy, atype_cpy, box, pairs, eforce, nghost,

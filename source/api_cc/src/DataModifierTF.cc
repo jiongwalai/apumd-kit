@@ -206,7 +206,7 @@ void DipoleChargeModifierTF::compute(
   select_map<int>(datype_real, datype_, real_fwd_map, 1);
   // internal nlist
   NeighborListData nlist_data;
-  nlist_data.copy_from_nlist(lmp_list);
+  nlist_data.copy_from_nlist(lmp_list, nall - nghost);
   nlist_data.shuffle_exclude_empty(real_fwd_map);
   // sort atoms
   AtomMap atommap(datype_real.begin(), datype_real.begin() + nloc_real);
