@@ -21,12 +21,13 @@ from packaging.specifiers import (
     SpecifierSet,
 )
 
-from .tf_version import (
-    get_tf_version as get_tf_version,
-)
+from . import tf_version as _tf_version
 from .utils import (
     read_dependencies_from_dependency_group,
 )
+
+# Keep the build backend's existing import path and share the reader's cache.
+get_tf_version = _tf_version.get_tf_version
 
 
 @lru_cache

@@ -65,6 +65,17 @@ def test_tensorflow_version_reader(
     assert result.stdout.strip() == expected
 
 
+def test_tensorflow_version_public_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The build backend and the standalone reader share the same cache."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from backend import (
+        find_tensorflow,
+        tf_version,
+    )
+
+    assert find_tensorflow.get_tf_version is tf_version.get_tf_version
+
+
 def test_tensorflow_version_without_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
