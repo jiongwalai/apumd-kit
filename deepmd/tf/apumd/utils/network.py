@@ -174,7 +174,10 @@ def one_layer_f(
 ):
     apumd_cfg = get_device_config()
     nf = apumd_cfg.numb_fparam
-    if apumd_cfg.restore_fitting_net:
+    if nf == 0:
+        # Older checkpoints omit the zero-row frame-parameter matrix.
+        f_initializer = tf.zeros_initializer()
+    elif apumd_cfg.restore_fitting_net:
         f_initializer = get_constant_initializer(apumd_cfg.weight, "fweight")
     else:
         f_initializer = tf.random_normal_initializer(
