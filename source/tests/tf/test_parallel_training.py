@@ -23,7 +23,18 @@ class TestSingleMachine(unittest.TestCase):
         self.input_file = str(tests_path / "model_compression" / "input.json")
 
     def test_two_workers(self) -> None:
-        command = "horovodrun -np 2 dp train -m workers " + self.input_file
+        # Open MPI 5 requires long options for Horovod 0.28's binding defaults.
+        command = [
+            "horovodrun",
+            "-np",
+            "2",
+            "--binding-args=--bind-to none --map-by slot",
+            "dp",
+            "train",
+            "-m",
+            "workers",
+            self.input_file,
+        ]
         penv = os.environ.copy()
         num_gpus = len(get_gpus() or [])
         if num_gpus > 1:
@@ -34,7 +45,6 @@ class TestSingleMachine(unittest.TestCase):
             )
         popen = sp.Popen(
             command,
-            shell=True,
             cwd=str(tests_path),
             env=penv,
             stdout=sp.PIPE,
@@ -44,7 +54,6 @@ class TestSingleMachine(unittest.TestCase):
         for line in iter(popen.stdout.readline, b""):
             if hasattr(line, "decode"):
                 line = line.decode("utf-8")
-            line = line.rstrip()
             lines.append(line)
         popen.wait()
         self.assertEqual(
