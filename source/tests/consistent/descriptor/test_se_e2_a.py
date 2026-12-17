@@ -98,24 +98,10 @@ class TestSeA(CommonTest, DescriptorTest, unittest.TestCase):
 
     @property
     def skip_pt(self) -> bool:
-        (
-            resnet_dt,
-            type_one_side,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         return CommonTest.skip_pt
 
     @property
     def skip_dp(self) -> bool:
-        (
-            resnet_dt,
-            type_one_side,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         return CommonTest.skip_dp
 
     @property
@@ -142,13 +128,6 @@ class TestSeA(CommonTest, DescriptorTest, unittest.TestCase):
 
     @property
     def skip_pd(self) -> bool:
-        (
-            resnet_dt,
-            type_one_side,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         return not INSTALLED_PD
 
     @property
@@ -342,24 +321,10 @@ class TestSeAStat(CommonTest, DescriptorTest, unittest.TestCase):
 
     @property
     def skip_pt(self) -> bool:
-        (
-            resnet_dt,
-            type_one_side,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         return CommonTest.skip_pt
 
     @property
     def skip_dp(self) -> bool:
-        (
-            resnet_dt,
-            type_one_side,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         return CommonTest.skip_dp
 
     @property
@@ -379,13 +344,6 @@ class TestSeAStat(CommonTest, DescriptorTest, unittest.TestCase):
 
     @property
     def skip_pd(self) -> bool:
-        (
-            resnet_dt,
-            type_one_side,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         return not INSTALLED_PD
 
     @property

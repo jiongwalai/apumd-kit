@@ -139,12 +139,9 @@ def test_normalized_input_qnn_lr_and_type_one_side(
 
 
 def test_make_qnn_step0_input(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            _make_qnn_step0_input,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
+    from deepmd.pt.apumd.entrypoints.train import (
+        _make_qnn_step0_input,
+    )
 
     j = {
         "learning_rate": {
