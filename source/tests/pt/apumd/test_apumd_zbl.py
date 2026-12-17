@@ -24,13 +24,6 @@ import pytest
 
 pytest.importorskip("torch")
 
-import torch
-
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
-
 from deepmd.pt.apumd.entrypoints.train import (
     normalized_input,
     train_apumd,
