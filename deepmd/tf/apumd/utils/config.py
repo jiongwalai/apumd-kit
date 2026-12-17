@@ -192,7 +192,7 @@ class ApumdConfig:
         jdata["SEL"] = jdata["sel"]
         if jdata["sel"] > self.max_nnei:
             log.error(f"The sel ({jdata['sel']}) cannot be greater than the max_nnei ({self.max_nnei})")
-            exit(1)
+            raise SystemExit(1)
         jdata["NNODE_FEAS"] = [1] + jdata["neuron"]
         jdata["nlayer_fea"] = len(jdata["neuron"])
         jdata["same_net"] = 1 if jdata["type_one_side"] else 0
