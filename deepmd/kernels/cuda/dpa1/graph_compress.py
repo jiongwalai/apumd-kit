@@ -157,7 +157,6 @@ def low_rank_radial_analysis(
     values, slopes = _radial_knot_data(table)
     tiny = torch.finfo(torch.float64).tiny
     value_scale = values.abs().amax(0).clamp_min(tiny)
-    slope_scale = slopes.abs().amax(0)
     samples = torch.cat(
         [values / value_scale, slopes * _LOW_RANK_SLOPE_LENGTH / value_scale],
         dim=0,

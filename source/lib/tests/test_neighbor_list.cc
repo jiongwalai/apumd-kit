@@ -93,6 +93,24 @@ class TestNeighborList : public ::testing::Test {
   }
 };
 
+TEST(TestNeighborListStandalone, cpu_excludes_atom_at_cutoff) {
+  // Squaring this cutoff in float rounds up. For double coordinates the
+  // atom exactly at the cutoff must still fail the strict distance test.
+  const float rcut = 3.1f;
+  const double coord[] = {0.0, 0.0, 0.0, rcut, 0.0, 0.0,
+                          3.0, 0.0, 0.0, 3.2,  0.0, 0.0};
+  int ilist[1], numneigh[1], neighbors[4];
+  int* rows[] = {neighbors};
+  deepmd::InputNlist nlist(1, ilist, numneigh, rows);
+  int max_list_size = 0;
+
+  ASSERT_EQ(
+      deepmd::build_nlist_cpu(nlist, &max_list_size, coord, 1, 4, 4, rcut), 0);
+  ASSERT_EQ(numneigh[0], 1);
+  EXPECT_EQ(max_list_size, 1);
+  EXPECT_EQ(neighbors[0], 2);
+}
+
 TEST_F(TestNeighborList, cpu) {
   int mem_size = 10;
   int* ilist = new int[nloc];

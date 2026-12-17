@@ -1649,7 +1649,7 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
 
   // bkw map: map force from real atoms back to full atom list (including
   // NULL-type)
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
+  force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
   select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
 
@@ -1672,8 +1672,8 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
         cpu_atom_virial_.data_ptr<VALUETYPE>(),
         cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
 
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+    atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+    atom_virial.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);
     select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,

@@ -1755,7 +1755,6 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         A padded slot carries no switch, so the type-pair gate leaves the
         output unscaled. Defined for a descriptor with ``apumd_pad_slots``.
         """
-        xp = array_api_compat.array_namespace(self.mean)
         # ntypes x 4
         pad_env = -self.mean[:, 0, :] / self.stddev[:, 0, :]
         # the net reads (rows, nnei, features)
