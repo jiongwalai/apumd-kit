@@ -59,17 +59,17 @@ def test_mapt_mapping2_matches_tf_reference_subset(tmp_path):
     ref_s_head = np.array(
         [
             0.0,
-            0.69134998,
-            0.45785928,
-            0.34171343,
-            0.26584792,
-            0.21056819,
-            0.16802216,
-            0.13427377,
+            0.691349983215332,
+            0.4578592777252197,
+            0.34171342849731445,
+            0.26584792137145996,
+            0.21056818962097168,
+            0.16802215576171875,
+            0.13427376747131348,
         ],
         dtype=np.float64,
     )
-    np.testing.assert_almost_equal(pred_s[:8], ref_s_head, decimal=6)
+    np.testing.assert_almost_equal(pred_s[:8], ref_s_head, decimal=8)
 
     n = 4
     x = np.reshape(np.arange(n) / n * 16, [-1, 1])
@@ -77,18 +77,18 @@ def test_mapt_mapping2_matches_tf_reference_subset(tmp_path):
     pred_g = np.reshape(pred_g["g"], [-1])
     ref_g_head = np.array(
         [
-            -2.07704735,
-            -0.97189045,
-            0.62244892,
-            0.13949502,
-            -2.37506485,
-            0.87449265,
-            0.45126199,
-            1.25518513,
+            -2.077047348022461,
+            -0.9718904495239258,
+            0.6224489212036133,
+            0.13949501514434814,
+            -2.3750648498535156,
+            0.8744926452636719,
+            0.4512619972229004,
+            1.2551851272583008,
         ],
         dtype=np.float64,
     )
-    np.testing.assert_almost_equal(pred_g[:8], ref_g_head, decimal=6)
+    np.testing.assert_almost_equal(pred_g[:8], ref_g_head, decimal=8)
 
 
 def test_s2g_reference_batches_keep_both_derivatives(tmp_path, monkeypatch):
