@@ -50,7 +50,7 @@ from deepmd.tf.apumd.fit.ener import (
     one_layer_apumd,
 )
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    get_model_config,
 )
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
@@ -407,6 +407,7 @@ class EnerFitting(Fitting):
         reuse: bool | None = None,
     ) -> tf.Tensor:
         # cut-out inputs
+        apumd_cfg = get_model_config()
         inputs_i = tf.slice(inputs, [0, start_index, 0], [-1, natoms, -1])
         inputs_i = tf.reshape(inputs_i, [-1, self.dim_descrpt])
         layer = inputs_i
@@ -528,6 +529,7 @@ class EnerFitting(Fitting):
         ener
             The system energy
         """
+        apumd_cfg = get_model_config()
         if input_dict is None:
             input_dict = {}
         bias_atom_e = self.bias_atom_e

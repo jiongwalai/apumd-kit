@@ -157,11 +157,9 @@ def _env_mat(
         sw.view(nfnl, nnei, 1),
         torch.zeros(nfnl, nnei, 1, dtype=sw.dtype, device=sw.device),
     )
-    rr = (
-        rr.view(nfnl, nnei, 4)
-        * exclude_mask[:, :, None].to(rr.dtype)
-        * nlist_mask[:, :, None].to(rr.dtype)
-    )
+    rr = rr.view(nfnl, nnei, 4) * exclude_mask[:, :, None].to(rr.dtype)
+    if getattr(se, "_apumd_enable", False):
+        rr = rr * nlist_mask[:, :, None].to(rr.dtype)
     if getattr(se, "_apumd_enable", False) and se.smooth:
         center_type = atype_ext_for_env[:, :nloc].reshape(-1)
         avg = se.mean[:, 0, 0][center_type].view(nfnl, 1, 1)
