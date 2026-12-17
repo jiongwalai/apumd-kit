@@ -189,7 +189,6 @@ class MapTable:
                 dats = []
                 for ii in range(len(val)):
                     val_i = val[ii]
-                    nr = np.shape(val_i)[0]
                     nc = np.shape(val_i)[1] // 4
                     dat_i = np.zeros([n, nc])  # pylint: disable=no-explicit-dtype
                     for kk in range(n):
@@ -362,7 +361,9 @@ class MapTable:
             grad_grads = grad_grads[0]
         return grads, grad_grads
 
-    def build_u2s(self, r2: tf.Tensor) -> tf.Tensor:
+    def build_u2s(
+        self, r2: tf.Tensor
+    ) -> tuple[list[tf.Tensor], list[tf.Tensor]] | None:
         r"""Build tensor s, s=s(r2)."""
         rmin = nvnmd_cfg.dscp["rcut_smth"]
         rmax = nvnmd_cfg.dscp["rcut"]
@@ -403,13 +404,17 @@ class MapTable:
             s = tf.reshape(s, [-1, 1])
             h = tf.reshape(h, [-1, 1])
             return [s], [h]
+        return None
 
     def build_u2s_grad(self) -> dict:
         r"""Build gradient of s with respect to u (r^2)."""
         ndim = nvnmd_cfg.dscp["ntype"] if nvnmd_cfg.version == 0 else 1
         dic_ph = {}
         dic_ph["u"] = tf.placeholder(tf.float64, [None, 1], "t_u")
-        dic_ph["s"], dic_ph["h"] = self.build_u2s(dic_ph["u"])
+        values = self.build_u2s(dic_ph["u"])
+        if values is None:
+            raise ValueError(f"Unsupported NVNMD version {nvnmd_cfg.version}")
+        dic_ph["s"], dic_ph["h"] = values
         dic_ph["s_grad"], dic_ph["s_grad_grad"] = self.build_grad(
             dic_ph["u"], dic_ph["s"], ndim, 1
         )

@@ -114,9 +114,8 @@ void DeepTensorTF::run_model(
     const std::vector<std::pair<std::string, Tensor>>& input_tensors,
     const AtomMap& atommap,
     const std::vector<int>& sel_fwd,
-    const int nghost) {
+    const int /*nghost*/) {
   unsigned nloc = atommap.get_type().size();
-  unsigned nall = nloc + nghost;
   if (nloc == 0) {
     // return empty
     d_tensor_.clear();
