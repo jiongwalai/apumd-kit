@@ -15,6 +15,7 @@ from . import (
     fit,
     loss,
     apumd,
+    nvnmd,
     utils,
 )
 from .env import (
@@ -44,5 +45,6 @@ __all__ = [
     "loss",
     "network",
     "apumd",
+    "nvnmd",
     "utils",
 ]

@@ -25,6 +25,9 @@ from deepmd.tf.env import (
 from deepmd.tf.apumd.utils.config import (
     apumd_cfg,
 )
+from deepmd.tf.nvnmd.utils.config import (
+    nvnmd_cfg,
+)
 from deepmd.tf.utils.graph import (
     get_type_embedding_net_variables_from_graph_def,
 )
@@ -194,6 +197,12 @@ class TypeEmbedNet:
             and (apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net)
         ):
             self.type_embedding_net_variables = apumd_cfg.get_dp_init_weights()
+        elif (
+            nvnmd_cfg.enable
+            and nvnmd_cfg.version == 1
+            and (nvnmd_cfg.restore_descriptor or nvnmd_cfg.restore_fitting_net)
+        ):
+            self.type_embedding_net_variables = nvnmd_cfg.get_dp_init_weights()
         with tf.variable_scope(name, reuse=reuse):
             ebd_type = embedding_net(
                 ebd_type,

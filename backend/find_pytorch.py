@@ -124,6 +124,10 @@ def get_pt_requirement(pt_version: str = "") -> dict:
             raise RuntimeError("Unsupported CUDA version") from None
     if pt_version == "":
         pt_version = os.environ.get("PYTORCH_VERSION", "")
+    if pt_version == "" and os.environ.get("CIBUILDWHEEL", "0") == "1":
+        # Other wheel platforms also need this release's TorchScript API.
+        # Leave the lower bound open to the last Intel macOS release.
+        return {"torch": ["torch>=2.1.0,<2.8"]}
 
     return {
         "torch": [

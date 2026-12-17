@@ -29,6 +29,9 @@ from deepmd.common import (
 from deepmd.utils.argcheck_apumd import (
     apumd_args,
 )
+from deepmd.utils.argcheck_nvnmd import (
+    nvnmd_args,
+)
 from deepmd.utils.plugin import (
     Plugin,
 )
@@ -3523,6 +3526,7 @@ def gen_args(multi_task: bool = False) -> list[Argument]:
             loss_args(),
             training_args(multi_task=multi_task),
             apumd_args(),
+            nvnmd_args(),
         ]
     else:
         return [
@@ -3531,6 +3535,7 @@ def gen_args(multi_task: bool = False) -> list[Argument]:
             multi_loss_args(),
             training_args(multi_task=multi_task),
             apumd_args(fold_subdoc=True),
+            nvnmd_args(fold_subdoc=True),
         ]
 
 

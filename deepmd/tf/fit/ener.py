@@ -36,8 +36,14 @@ from deepmd.tf.loss.loss import (
 from deepmd.tf.apumd.fit.ener import (
     one_layer_apumd,
 )
+from deepmd.tf.nvnmd.fit.ener import (
+    one_layer_nvnmd,
+)
 from deepmd.tf.apumd.utils.config import (
     apumd_cfg,
+)
+from deepmd.tf.nvnmd.utils.config import (
+    nvnmd_cfg,
 )
 from deepmd.tf.utils.errors import (
     GraphWithoutTensorError,
@@ -399,6 +405,8 @@ class EnerFitting(Fitting):
 
         if apumd_cfg.enable:
             one_layer = one_layer_apumd
+        elif nvnmd_cfg.enable:
+            one_layer = one_layer_nvnmd
         else:
             one_layer = one_layer_deepmd
         for ii in range(0, len(self.n_neuron)):
@@ -538,6 +546,8 @@ class EnerFitting(Fitting):
             # fix the bug: CNN and QNN have different t_bias_atom_e.
             if "t_bias_atom_e" in apumd_cfg.weight.keys():
                 self.bias_atom_e = apumd_cfg.weight["t_bias_atom_e"]
+        elif nvnmd_cfg.enable and "t_bias_atom_e" in nvnmd_cfg.weight:
+            self.bias_atom_e = nvnmd_cfg.weight["t_bias_atom_e"]
 
         with tf.variable_scope("fitting_attr" + suffix, reuse=reuse):
             t_dfparam = tf.constant(self.numb_fparam, name="dfparam", dtype=tf.int32)
@@ -641,6 +651,13 @@ class EnerFitting(Fitting):
             and apumd_cfg.restore_descriptor
         ):
             type_embedding = apumd_cfg.map["t_ebd"]
+        elif (
+            nvnmd_cfg.enable
+            and nvnmd_cfg.quantize_descriptor
+            and nvnmd_cfg.restore_descriptor
+            and nvnmd_cfg.version == 1
+        ):
+            type_embedding = nvnmd_cfg.map["t_ebd"]
         if type_embedding is not None:
             # keep old behavior
             self.mixed_types = True
