@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Test graph for one real atom. Observe the virtual coordinate via o_force.
+node {
+  name: "model_attr/model_version" op: "Const"
+  attr { key: "dtype" value { type: DT_STRING } }
+  attr { key: "value" value { tensor {
+    dtype: DT_STRING tensor_shape {} string_val: "1.1"
+  } } }
+}
+node {
+  name: "model_attr/model_type" op: "Const"
+  attr { key: "dtype" value { type: DT_STRING } }
+  attr { key: "value" value { tensor {
+    dtype: DT_STRING tensor_shape {} string_val: "ener"
+  } } }
+}
+node {
+  name: "descrpt_attr/rcut" op: "Const"
+  attr { key: "dtype" value { type: DT_FLOAT } }
+  attr { key: "value" value { tensor {
+    dtype: DT_FLOAT tensor_shape {} float_val: 6
+  } } }
+}
+node {
+  name: "descrpt_attr/ntypes" op: "Const"
+  attr { key: "dtype" value { type: DT_INT32 } }
+  attr { key: "value" value { tensor {
+    dtype: DT_INT32 tensor_shape {} int_val: 3
+  } } }
+}
+node {
+  name: "fitting_attr/dfparam" op: "Const"
+  attr { key: "dtype" value { type: DT_INT32 } }
+  attr { key: "value" value { tensor {
+    dtype: DT_INT32 tensor_shape {} int_val: 0
+  } } }
+}
+node {
+  name: "fitting_attr/daparam" op: "Const"
+  attr { key: "dtype" value { type: DT_INT32 } }
+  attr { key: "value" value { tensor {
+    dtype: DT_INT32 tensor_shape {} int_val: 0
+  } } }
+}
+node {
+  name: "spin_attr/ntypes_spin" op: "Const"
+  attr { key: "dtype" value { type: DT_INT32 } }
+  attr { key: "value" value { tensor {
+    dtype: DT_INT32 tensor_shape {} int_val: 1
+  } } }
+}
+node {
+  name: "spin_attr/spin_norm" op: "Const"
+  attr { key: "dtype" value { type: DT_FLOAT } }
+  attr { key: "value" value { tensor {
+    dtype: DT_FLOAT tensor_shape { dim { size: 1 } } float_val: 2
+  } } }
+}
+node {
+  name: "spin_attr/virtual_len" op: "Const"
+  attr { key: "dtype" value { type: DT_FLOAT } }
+  attr { key: "value" value { tensor {
+    dtype: DT_FLOAT tensor_shape { dim { size: 1 } } float_val: 0.5
+  } } }
+}
+node {
+  name: "o_energy" op: "Const"
+  attr { key: "dtype" value { type: DT_DOUBLE } }
+  attr { key: "value" value { tensor {
+    dtype: DT_DOUBLE tensor_shape { dim { size: 1 } } double_val: 0
+  } } }
+}
+node {
+  name: "o_atom_energy" op: "Const"
+  attr { key: "dtype" value { type: DT_FLOAT } }
+  attr { key: "value" value { tensor {
+    dtype: DT_FLOAT tensor_shape { dim { size: 1 } } float_val: 0
+  } } }
+}
+node {
+  name: "virial_multiples" op: "Const"
+  attr { key: "dtype" value { type: DT_INT32 } }
+  attr { key: "value" value { tensor {
+    dtype: DT_INT32 tensor_shape { dim { size: 2 } } int_val: 1 int_val: 3
+  } } }
+}
+node {
+  name: "t_coord" op: "Placeholder"
+  attr { key: "dtype" value { type: DT_FLOAT } }
+}
+node {
+  name: "t_box" op: "Placeholder"
+  attr { key: "dtype" value { type: DT_FLOAT } }
+}
+node {
+  name: "t_mesh" op: "Placeholder"
+  attr { key: "dtype" value { type: DT_INT32 } }
+}
+node {
+  name: "t_type" op: "Placeholder"
+  attr { key: "dtype" value { type: DT_INT32 } }
+}
+node {
+  name: "t_natoms" op: "Placeholder"
+  attr { key: "dtype" value { type: DT_INT32 } }
+}
+node {
+  name: "o_force" op: "Identity" input: "t_coord"
+  attr { key: "T" value { type: DT_FLOAT } }
+}
+node {
+  name: "o_atom_virial" op: "Tile" input: "t_coord" input: "virial_multiples"
+  attr { key: "T" value { type: DT_FLOAT } }
+  attr { key: "Tmultiples" value { type: DT_INT32 } }
+}

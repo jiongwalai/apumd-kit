@@ -13,6 +13,30 @@
 #include "neighbor_list.h"
 #include "test_utils.h"
 
+namespace {
+template <typename T>
+std::vector<T> concatenate_frames(const std::vector<T>& first,
+                                  const std::vector<T>& second) {
+  std::vector<T> result = first;
+  result.insert(result.end(), second.begin(), second.end());
+  return result;
+}
+
+template <typename T>
+void expect_two_frame_values(const std::vector<T>& actual,
+                             const std::vector<T>& first,
+                             const std::vector<T>& second,
+                             const double tolerance) {
+  ASSERT_EQ(actual.size(), first.size() + second.size());
+  for (size_t ii = 0; ii < first.size(); ++ii) {
+    EXPECT_NEAR(actual[ii], first[ii], tolerance);
+  }
+  for (size_t ii = 0; ii < second.size(); ++ii) {
+    EXPECT_NEAR(actual[first.size() + ii], second[ii], tolerance);
+  }
+}
+}  // namespace
+
 template <class VALUETYPE>
 class TestInferDeepSpin : public ::testing::Test {
  protected:
@@ -34,9 +58,30 @@ class TestInferDeepSpin : public ::testing::Test {
       -0.0041979452385972, 0.0025775020220167,  0.0316295420619988,
       0.0000000000000000,  0.00000000000000000, 0.00000000000000000,
       0.0000000000000000,  0.00000000000000000, 0.00000000000000000};
+  // The last two virials in this graph belong to virtual sites.
+  // They contribute to the total but not to the real-atom output.
+  std::vector<VALUETYPE> expected_v = {
+      0.0070639867264982,  -0.0005923577001662, -0.0015491268442953,
+      -0.0005741900039506, 0.0004072991754844,  0.0005919446476345,
+      -0.0013659665914274, 0.0005245686552392,  0.0011288634277803,
+      0.0074611996305919,  -0.0015158254500315, -0.0030704181444311,
+      -0.0015503527871207, 0.0006417155838534,  0.0010901024672963,
+      -0.0032762727340245, 0.0011481000769186,  0.0022122852076016,
+      -0.0049637269273085, -0.0033079530214069, 0.0048850199723435,
+      -0.0032277537906931, -0.0030526361938397, 0.0044721003136312,
+      0.0053457625015160,  0.0044600355962439,  -0.0065441506206723,
+      -0.0044231868209291, -0.0033953486551904, 0.0050014995082810,
+      -0.0035584060948890, -0.0032308004485022, 0.0047399657455500,
+      0.0056902937417672,  0.0047696802946761,  -0.0070004831270587,
+      0.0034978220789713,  -0.0044217265408896, 0.0008605328881325,
+      -0.0043265981217727, 0.0016344211766637,  0.0002073498885770,
+      -0.0069613658908443, 0.0032277030414985,  0.0430709639591747,
+      -0.0182670501038624, -0.0030197903610554, -0.0041135910088843,
+      -0.0030157009303137, 0.0006787737562374,  0.0050424185357826,
+      0.0025814653441594,  0.0020137939338955,  0.0417832279920793};
   int natoms;
   double expected_tot_e;
-  // std::vector<VALUETYPE> expected_tot_v;
+  std::vector<VALUETYPE> expected_tot_v;
 
   deepmd::DeepSpin dp;
 
@@ -50,18 +95,18 @@ class TestInferDeepSpin : public ::testing::Test {
     natoms = expected_e.size();
     EXPECT_EQ(natoms * 3, expected_f.size());
     EXPECT_EQ(natoms * 3, expected_fm.size());
-    // EXPECT_EQ(natoms * 9, expected_v.size());
+    EXPECT_EQ((natoms + 2) * 9, expected_v.size());
     expected_tot_e = 0.;
-    // expected_tot_v.resize(9);
-    // std::fill(expected_tot_v.begin(), expected_tot_v.end(), 0.);
+    expected_tot_v.resize(9);
+    std::fill(expected_tot_v.begin(), expected_tot_v.end(), 0.);
     for (int ii = 0; ii < natoms; ++ii) {
       expected_tot_e += expected_e[ii];
     }
-    // for (int ii = 0; ii < natoms; ++ii) {
-    //   for (int dd = 0; dd < 9; ++dd) {
-    //     expected_tot_v[dd] += expected_v[ii * 9 + dd];
-    //   }
-    // }
+    for (int ii = 0; ii < (natoms + 2); ++ii) {
+      for (int dd = 0; dd < 9; ++dd) {
+        expected_tot_v[dd] += expected_v[ii * 9 + dd];
+      }
+    }
   };
 
   void TearDown() override { remove("deepspin_nlist.pb"); };
@@ -78,26 +123,26 @@ TYPED_TEST(TestInferDeepSpin, cpu_build_nlist) {
   std::vector<VALUETYPE>& expected_e = this->expected_e;
   std::vector<VALUETYPE>& expected_f = this->expected_f;
   std::vector<VALUETYPE>& expected_fm = this->expected_fm;
-  // std::vector<VALUETYPE>& expected_v = this->expected_v;
+  std::vector<VALUETYPE>& expected_v = this->expected_v;
   int& natoms = this->natoms;
   double& expected_tot_e = this->expected_tot_e;
-  // std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
+  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
   deepmd::DeepSpin& dp = this->dp;
   double ener;
   std::vector<VALUETYPE> force, force_mag, virial;
   dp.compute(ener, force, force_mag, virial, coord, spin, atype, box);
   EXPECT_EQ(force.size(), natoms * 3);
   EXPECT_EQ(force_mag.size(), natoms * 3);
-  // EXPECT_EQ(virial.size(), 9);
+  EXPECT_EQ(virial.size(), 9);
 
   EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
   for (int ii = 0; ii < natoms * 3; ++ii) {
     EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
     EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < 3 * 3; ++ii) {
-  //   EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < 3 * 3; ++ii) {
+    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
+  }
 }
 
 TYPED_TEST(TestInferDeepSpin, cpu_build_nlist_atomic) {
@@ -109,10 +154,10 @@ TYPED_TEST(TestInferDeepSpin, cpu_build_nlist_atomic) {
   std::vector<VALUETYPE>& expected_e = this->expected_e;
   std::vector<VALUETYPE>& expected_f = this->expected_f;
   std::vector<VALUETYPE>& expected_fm = this->expected_fm;
-  // std::vector<VALUETYPE>& expected_v = this->expected_v;
+  std::vector<VALUETYPE>& expected_v = this->expected_v;
   int& natoms = this->natoms;
   double& expected_tot_e = this->expected_tot_e;
-  // std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
+  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
   deepmd::DeepSpin& dp = this->dp;
   double ener;
   std::vector<VALUETYPE> force, force_mag, virial, atom_ener, atom_vir;
@@ -120,23 +165,81 @@ TYPED_TEST(TestInferDeepSpin, cpu_build_nlist_atomic) {
              atype, box);
   EXPECT_EQ(force.size(), natoms * 3);
   EXPECT_EQ(force_mag.size(), natoms * 3);
-  // EXPECT_EQ(virial.size(), 9);
-  // EXPECT_EQ(atom_ener.size(), natoms);
-  // EXPECT_EQ(atom_vir.size(), natoms * 9);
+  EXPECT_EQ(virial.size(), 9);
+  EXPECT_EQ(atom_ener.size(), natoms);
+  EXPECT_EQ(atom_vir.size(), natoms * 9);
   EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
   for (int ii = 0; ii < natoms * 3; ++ii) {
     EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
     EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < 3 * 3; ++ii) {
-  //   EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < 3 * 3; ++ii) {
+    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
+  }
   for (int ii = 0; ii < natoms; ++ii) {
     EXPECT_LT(fabs(atom_ener[ii] - expected_e[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < natoms * 9; ++ii) {
-  //   EXPECT_LT(fabs(atom_vir[ii] - expected_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < natoms * 9; ++ii) {
+    EXPECT_LT(fabs(atom_vir[ii] - expected_v[ii]), EPSILON);
+  }
+}
+
+TYPED_TEST(TestInferDeepSpin, cpu_build_nlist_atomic_two_frames) {
+  using VALUETYPE = TypeParam;
+  auto coord_second = this->coord;
+  coord_second[0] += 0.07;
+  coord_second[3] -= 0.04;
+  auto spin_second = this->spin;
+  spin_second[2] *= -0.5;
+  spin_second[5] *= 0.25;
+
+  double energy_first, energy_second;
+  std::vector<VALUETYPE> force_first, force_mag_first, virial_first;
+  std::vector<VALUETYPE> atom_energy_first, atom_virial_first;
+  std::vector<VALUETYPE> force_second, force_mag_second, virial_second;
+  std::vector<VALUETYPE> atom_energy_second, atom_virial_second;
+  this->dp.compute(energy_first, force_first, force_mag_first, virial_first,
+                   atom_energy_first, atom_virial_first, this->coord,
+                   this->spin, this->atype, this->box);
+  this->dp.compute(energy_second, force_second, force_mag_second, virial_second,
+                   atom_energy_second, atom_virial_second, coord_second,
+                   spin_second, this->atype, this->box);
+  EXPECT_GT(std::fabs(energy_first - energy_second), EPSILON);
+
+  const auto coord = concatenate_frames(this->coord, coord_second);
+  const auto spin = concatenate_frames(this->spin, spin_second);
+  const auto box = concatenate_frames(this->box, this->box);
+  std::vector<double> energy;
+  std::vector<VALUETYPE> force, force_mag, virial, atom_energy, atom_virial;
+  this->dp.compute(energy, force, force_mag, virial, atom_energy, atom_virial,
+                   coord, spin, this->atype, box);
+
+  ASSERT_EQ(energy.size(), 2U);
+  EXPECT_NEAR(energy[0], energy_first, EPSILON);
+  EXPECT_NEAR(energy[1], energy_second, EPSILON);
+  {
+    SCOPED_TRACE("force");
+    expect_two_frame_values(force, force_first, force_second, EPSILON);
+  }
+  {
+    SCOPED_TRACE("magnetic force");
+    expect_two_frame_values(force_mag, force_mag_first, force_mag_second,
+                            EPSILON);
+  }
+  {
+    SCOPED_TRACE("virial");
+    expect_two_frame_values(virial, virial_first, virial_second, EPSILON);
+  }
+  {
+    SCOPED_TRACE("atomic energy");
+    expect_two_frame_values(atom_energy, atom_energy_first, atom_energy_second,
+                            EPSILON);
+  }
+  {
+    SCOPED_TRACE("atomic virial");
+    expect_two_frame_values(atom_virial, atom_virial_first, atom_virial_second,
+                            EPSILON);
+  }
 }
 
 template <class VALUETYPE>
@@ -161,9 +264,30 @@ class TestInferDeepSpinNopbc : public ::testing::Test {
       -0.0060028470719556, 0.0025147062058193,  0.0321884178873188,
       0.0000000000000000,  0.00000000000000000, 0.00000000000000000,
       0.0000000000000000,  0.00000000000000000, 0.00000000000000000};
+  // The last two virials in this graph belong to virtual sites.
+  // They contribute to the total but not to the real-atom output.
+  std::vector<VALUETYPE> expected_v = {
+      0.0021380771762615,  -0.0008956809792447, -0.0016180043496033,
+      -0.0008956809792447, 0.0003752177075214,  0.0006778126329419,
+      -0.0014520530654550, 0.0006082925003933,  0.0010988509684524,
+      0.0034592108484302,  -0.0014491288689370, -0.0026177811825959,
+      -0.0014491288689370, 0.0006070674991493,  0.0010966380629793,
+      -0.0027640824464858, 0.0011579264302846,  0.0020917380676109,
+      -0.0037083572971367, -0.0034643864223251, 0.0050745941960818,
+      -0.0034643864223251, -0.0032364662629616, 0.0047407393147607,
+      0.0050745941960818,  0.0047407393147607,  -0.0069441815314804,
+      -0.0037083572971367, -0.0034643864223251, 0.0050745941960818,
+      -0.0034643864223251, -0.0032364662629616, 0.0047407393147607,
+      0.0050745941960818,  0.0047407393147607,  -0.0069441815314804,
+      0.0103691205704445,  -0.0043438207795105, -0.0003333042704523,
+      -0.0043438207795105, 0.0018197087049301,  0.0001396274646489,
+      -0.0076002352547860, 0.0031838823364644,  0.0435399490032599,
+      0.0045390015662654,  -0.0019014736291112, -0.0110807464197508,
+      -0.0019014736291112, 0.0007965632770601,  0.0046419343109767,
+      -0.0038334654556754, 0.0016059112044046,  0.0438993887484538};
   int natoms;
   double expected_tot_e;
-  // std::vector<VALUETYPE> expected_tot_v;
+  std::vector<VALUETYPE> expected_tot_v;
 
   deepmd::DeepSpin dp;
 
@@ -177,18 +301,18 @@ class TestInferDeepSpinNopbc : public ::testing::Test {
     natoms = expected_e.size();
     EXPECT_EQ(natoms * 3, expected_f.size());
     EXPECT_EQ(natoms * 3, expected_fm.size());
-    // EXPECT_EQ(natoms * 9, expected_v.size());
+    EXPECT_EQ((natoms + 2) * 9, expected_v.size());
     expected_tot_e = 0.;
-    // expected_tot_v.resize(9);
-    // std::fill(expected_tot_v.begin(), expected_tot_v.end(), 0.);
+    expected_tot_v.resize(9);
+    std::fill(expected_tot_v.begin(), expected_tot_v.end(), 0.);
     for (int ii = 0; ii < natoms; ++ii) {
       expected_tot_e += expected_e[ii];
     }
-    // for (int ii = 0; ii < natoms; ++ii) {
-    //   for (int dd = 0; dd < 9; ++dd) {
-    //     expected_tot_v[dd] += expected_v[ii * 9 + dd];
-    //   }
-    // }
+    for (int ii = 0; ii < natoms + 2; ++ii) {
+      for (int dd = 0; dd < 9; ++dd) {
+        expected_tot_v[dd] += expected_v[ii * 9 + dd];
+      }
+    }
   };
 
   void TearDown() override { remove("deepspin_nlist.pb"); };
@@ -205,10 +329,10 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_build_nlist) {
   std::vector<VALUETYPE>& expected_e = this->expected_e;
   std::vector<VALUETYPE>& expected_f = this->expected_f;
   std::vector<VALUETYPE>& expected_fm = this->expected_fm;
-  // std::vector<VALUETYPE>& expected_v = this->expected_v;
+  std::vector<VALUETYPE>& expected_v = this->expected_v;
   int& natoms = this->natoms;
   double& expected_tot_e = this->expected_tot_e;
-  // std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
+  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
   deepmd::DeepSpin& dp = this->dp;
   double ener;
   std::vector<VALUETYPE> force, force_mag, virial;
@@ -216,16 +340,16 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_build_nlist) {
 
   EXPECT_EQ(force.size(), natoms * 3);
   EXPECT_EQ(force_mag.size(), natoms * 3);
-  // EXPECT_EQ(virial.size(), 9);
+  EXPECT_EQ(virial.size(), 9);
 
   EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
   for (int ii = 0; ii < natoms * 3; ++ii) {
     EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
     EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < 3 * 3; ++ii) {
-  //   EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < 3 * 3; ++ii) {
+    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
+  }
 }
 
 TYPED_TEST(TestInferDeepSpinNopbc, cpu_build_nlist_atomic) {
@@ -237,10 +361,10 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_build_nlist_atomic) {
   std::vector<VALUETYPE>& expected_e = this->expected_e;
   std::vector<VALUETYPE>& expected_f = this->expected_f;
   std::vector<VALUETYPE>& expected_fm = this->expected_fm;
-  // std::vector<VALUETYPE>& expected_v = this->expected_v;
+  std::vector<VALUETYPE>& expected_v = this->expected_v;
   int& natoms = this->natoms;
   double& expected_tot_e = this->expected_tot_e;
-  // std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
+  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
   deepmd::DeepSpin& dp = this->dp;
   double ener;
   std::vector<VALUETYPE> force, force_mag, virial, atom_ener, atom_vir;
@@ -249,24 +373,24 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_build_nlist_atomic) {
 
   EXPECT_EQ(force.size(), natoms * 3);
   EXPECT_EQ(force_mag.size(), natoms * 3);
-  // EXPECT_EQ(virial.size(), 9);
-  // EXPECT_EQ(atom_ener.size(), natoms);
+  EXPECT_EQ(virial.size(), 9);
+  EXPECT_EQ(atom_ener.size(), natoms);
   EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
-  // EXPECT_EQ(atom_vir.size(), natoms * 9);
+  EXPECT_EQ(atom_vir.size(), natoms * 9);
 
   for (int ii = 0; ii < natoms * 3; ++ii) {
     EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
     EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < 3 * 3; ++ii) {
-  //   EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < 3 * 3; ++ii) {
+    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
+  }
   for (int ii = 0; ii < natoms; ++ii) {
     EXPECT_LT(fabs(atom_ener[ii] - expected_e[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < natoms * 9; ++ii) {
-  //   EXPECT_LT(fabs(atom_vir[ii] - expected_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < natoms * 9; ++ii) {
+    EXPECT_LT(fabs(atom_vir[ii] - expected_v[ii]), EPSILON);
+  }
 }
 
 TYPED_TEST(TestInferDeepSpinNopbc, cpu_lmp_nlist) {
@@ -278,15 +402,15 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_lmp_nlist) {
   std::vector<VALUETYPE>& expected_e = this->expected_e;
   std::vector<VALUETYPE>& expected_f = this->expected_f;
   std::vector<VALUETYPE>& expected_fm = this->expected_fm;
-  // std::vector<VALUETYPE>& expected_v = this->expected_v;
+  std::vector<VALUETYPE>& expected_v = this->expected_v;
   int& natoms = this->natoms;
   double& expected_tot_e = this->expected_tot_e;
-  // std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
+  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
   deepmd::DeepSpin& dp = this->dp;
   double ener;
   std::vector<VALUETYPE> force, force_mag, virial;
 
-  std::vector<std::vector<int> > nlist_data = {{1}, {0}, {3}, {2}};
+  std::vector<std::vector<int>> nlist_data = {{1}, {0}, {3}, {2}};
   std::vector<int> ilist(natoms), numneigh(natoms);
   std::vector<int*> firstneigh(natoms);
   deepmd::InputNlist inlist(natoms, &ilist[0], &numneigh[0], &firstneigh[0]);
@@ -296,16 +420,16 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_lmp_nlist) {
 
   EXPECT_EQ(force.size(), natoms * 3);
   EXPECT_EQ(force_mag.size(), natoms * 3);
-  // EXPECT_EQ(virial.size(), 9);
+  EXPECT_EQ(virial.size(), 9);
 
   EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
   for (int ii = 0; ii < natoms * 3; ++ii) {
     EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
     EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < 3 * 3; ++ii) {
-  //   EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < 3 * 3; ++ii) {
+    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
+  }
 }
 
 TYPED_TEST(TestInferDeepSpinNopbc, cpu_lmp_nlist_atomic) {
@@ -317,15 +441,15 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_lmp_nlist_atomic) {
   std::vector<VALUETYPE>& expected_e = this->expected_e;
   std::vector<VALUETYPE>& expected_f = this->expected_f;
   std::vector<VALUETYPE>& expected_fm = this->expected_fm;
-  // std::vector<VALUETYPE>& expected_v = this->expected_v;
+  std::vector<VALUETYPE>& expected_v = this->expected_v;
   int& natoms = this->natoms;
   double& expected_tot_e = this->expected_tot_e;
-  // std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
+  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
   deepmd::DeepSpin& dp = this->dp;
   double ener;
   std::vector<VALUETYPE> force, force_mag, virial, atom_ener, atom_vir;
 
-  std::vector<std::vector<int> > nlist_data = {{1}, {0}, {3}, {2}};
+  std::vector<std::vector<int>> nlist_data = {{1}, {0}, {3}, {2}};
   std::vector<int> ilist(natoms), numneigh(natoms);
   std::vector<int*> firstneigh(natoms);
   deepmd::InputNlist inlist(natoms, &ilist[0], &numneigh[0], &firstneigh[0]);
@@ -335,22 +459,216 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_lmp_nlist_atomic) {
 
   EXPECT_EQ(force.size(), natoms * 3);
   EXPECT_EQ(force_mag.size(), natoms * 3);
-  // EXPECT_EQ(virial.size(), 9);
+  EXPECT_EQ(virial.size(), 9);
   EXPECT_EQ(atom_ener.size(), natoms);
-  // EXPECT_EQ(atom_vir.size(), natoms * 9);
+  EXPECT_EQ(atom_vir.size(), natoms * 9);
 
   EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
   for (int ii = 0; ii < natoms * 3; ++ii) {
     EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
     EXPECT_LT(fabs(force_mag[ii] - expected_fm[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < 3 * 3; ++ii) {
-  //   EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < 3 * 3; ++ii) {
+    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
+  }
   for (int ii = 0; ii < natoms; ++ii) {
     EXPECT_LT(fabs(atom_ener[ii] - expected_e[ii]), EPSILON);
   }
-  // for (int ii = 0; ii < natoms * 9; ++ii) {
-  //   EXPECT_LT(fabs(atom_vir[ii] - expected_v[ii]), EPSILON);
-  // }
+  for (int ii = 0; ii < natoms * 9; ++ii) {
+    EXPECT_LT(fabs(atom_vir[ii] - expected_v[ii]), EPSILON);
+  }
+}
+
+TYPED_TEST(TestInferDeepSpinNopbc, cpu_lmp_nlist_atomic_two_frames) {
+  using VALUETYPE = TypeParam;
+  auto coord_second = this->coord;
+  coord_second[0] += 0.07;
+  coord_second[3] -= 0.04;
+  auto spin_second = this->spin;
+  spin_second[2] *= -0.5;
+  spin_second[5] *= 0.25;
+
+  const int natoms = static_cast<int>(this->atype.size());
+  std::vector<std::vector<int>> nlist_data = {{1}, {0}, {3}, {2}};
+  std::vector<int> ilist(natoms), numneigh(natoms);
+  std::vector<int*> firstneigh(natoms);
+  deepmd::InputNlist inlist(natoms, ilist.data(), numneigh.data(),
+                            firstneigh.data());
+  convert_nlist(inlist, nlist_data);
+
+  double energy_first, energy_second;
+  std::vector<VALUETYPE> force_first, force_mag_first, virial_first;
+  std::vector<VALUETYPE> atom_energy_first, atom_virial_first;
+  std::vector<VALUETYPE> force_second, force_mag_second, virial_second;
+  std::vector<VALUETYPE> atom_energy_second, atom_virial_second;
+  this->dp.compute(energy_first, force_first, force_mag_first, virial_first,
+                   atom_energy_first, atom_virial_first, this->coord,
+                   this->spin, this->atype, this->box, 0, inlist, 0);
+  this->dp.compute(energy_second, force_second, force_mag_second, virial_second,
+                   atom_energy_second, atom_virial_second, coord_second,
+                   spin_second, this->atype, this->box, 0, inlist, 0);
+  EXPECT_GT(std::fabs(energy_first - energy_second), EPSILON);
+
+  const auto coord = concatenate_frames(this->coord, coord_second);
+  const auto spin = concatenate_frames(this->spin, spin_second);
+  const auto box = concatenate_frames(this->box, this->box);
+  std::vector<double> energy;
+  std::vector<VALUETYPE> force, force_mag, virial, atom_energy, atom_virial;
+  this->dp.compute(energy, force, force_mag, virial, atom_energy, atom_virial,
+                   coord, spin, this->atype, box, 0, inlist, 0);
+
+  ASSERT_EQ(energy.size(), 2U);
+  EXPECT_NEAR(energy[0], energy_first, EPSILON);
+  EXPECT_NEAR(energy[1], energy_second, EPSILON);
+  {
+    SCOPED_TRACE("force");
+    expect_two_frame_values(force, force_first, force_second, EPSILON);
+  }
+  {
+    SCOPED_TRACE("magnetic force");
+    expect_two_frame_values(force_mag, force_mag_first, force_mag_second,
+                            EPSILON);
+  }
+  {
+    SCOPED_TRACE("virial");
+    expect_two_frame_values(virial, virial_first, virial_second, EPSILON);
+  }
+  {
+    SCOPED_TRACE("atomic energy");
+    expect_two_frame_values(atom_energy, atom_energy_first, atom_energy_second,
+                            EPSILON);
+  }
+  {
+    SCOPED_TRACE("atomic virial");
+    expect_two_frame_values(atom_virial, atom_virial_first, atom_virial_second,
+                            EPSILON);
+  }
+}
+
+TYPED_TEST(TestInferDeepSpinNopbc, interleaved_spin_types) {
+  using VALUETYPE = TypeParam;
+  // Place both magnetic atoms after nonmagnetic ones. The last atom's
+  // original index cannot be used as an offset into the two virtual sites.
+  const std::vector<int> order = {2, 0, 3, 1};
+  std::vector<int> type;
+  std::vector<VALUETYPE> coord, spin;
+  for (const int atom : order) {
+    type.push_back(this->atype[atom]);
+    for (int d = 0; d < 3; ++d) {
+      coord.push_back(this->coord[atom * 3 + d]);
+      spin.push_back(this->spin[atom * 3 + d]);
+    }
+  }
+  std::vector<std::vector<int>> rows = {{2}, {3}, {0}, {1}};
+  std::vector<int> centers(4), counts(4);
+  std::vector<int*> first(4);
+  deepmd::InputNlist list(4, centers.data(), counts.data(), first.data());
+  convert_nlist(list, rows);
+  std::reverse(centers.begin(), centers.end());
+
+  // An internal evaluation must leave the cached external list intact.
+  for (const int ago : {0, -1, 1}) {
+    SCOPED_TRACE(ago);
+    double energy;
+    std::vector<VALUETYPE> force, magnetic, virial, atom_energy, atom_virial;
+    if (ago >= 0) {
+      this->dp.compute(energy, force, magnetic, virial, atom_energy,
+                       atom_virial, coord, spin, type, this->box, 0, list, ago);
+    } else {
+      this->dp.compute(energy, force, magnetic, virial, atom_energy,
+                       atom_virial, coord, spin, type, this->box);
+    }
+    EXPECT_NEAR(energy, this->expected_tot_e, EPSILON);
+    ASSERT_EQ(force.size(), coord.size());
+    ASSERT_EQ(magnetic.size(), coord.size());
+    ASSERT_EQ(atom_energy.size(), order.size());
+    ASSERT_EQ(atom_virial.size(), order.size() * 9);
+    for (size_t i = 0; i < order.size(); ++i) {
+      const int src = order[i];
+      SCOPED_TRACE(i);
+      EXPECT_NEAR(atom_energy[i], this->expected_e[src], EPSILON);
+      for (int d = 0; d < 3; ++d) {
+        EXPECT_NEAR(force[i * 3 + d], this->expected_f[src * 3 + d], EPSILON);
+        EXPECT_NEAR(magnetic[i * 3 + d], this->expected_fm[src * 3 + d],
+                    EPSILON);
+      }
+      for (int d = 0; d < 9; ++d) {
+        EXPECT_NEAR(atom_virial[i * 9 + d], this->expected_v[src * 9 + d],
+                    EPSILON);
+      }
+    }
+  }
+}
+
+TYPED_TEST(TestInferDeepSpinNopbc, ghost_only_frames_reset_outputs) {
+  using T = TypeParam;
+  // Two frames, two ghosts per frame. No local atom contributes to a sum.
+  const std::vector<int> type = {1, 0};
+  const std::vector<T> spin = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0};
+  const auto box = concatenate_frames(this->box, this->box);
+  const deepmd::InputNlist empty;
+  for (const bool atomic : {false, true}) {
+    SCOPED_TRACE(atomic);
+    std::vector<double> energy(2, 1.);
+    std::vector<T> force(12, 1), magnetic(12, 1), virial(18, 1);
+    if (atomic) {
+      std::vector<T> atom_energy(4, 1), atom_virial(36, 1);
+      this->dp.compute(energy, force, magnetic, virial, atom_energy,
+                       atom_virial, this->coord, spin, type, box, 2, empty, 0);
+      EXPECT_EQ(atom_energy, std::vector<T>(4, 0));
+      EXPECT_EQ(atom_virial, std::vector<T>(36, 0));
+    } else {
+      this->dp.compute(energy, force, magnetic, virial, this->coord, spin, type,
+                       box, 2, empty, 0);
+    }
+    EXPECT_EQ(energy, std::vector<double>(2, 0.));
+    EXPECT_EQ(virial, std::vector<T>(18, 0));
+    EXPECT_EQ(force, std::vector<T>(12, 0));
+    EXPECT_EQ(magnetic, std::vector<T>(12, 0));
+  }
+}
+
+TEST(TestDeepSpinTF, float_spin_attributes_and_empty_neighbors) {
+  // The graph returns its input coordinates as forces. The virtual site is
+  // displaced by spin * virtual_len / spin_norm = spin / 4.
+  deepmd::convert_pbtxt_to_pb("../../tests/infer/deepspin_float.pbtxt",
+                              "deepspin_float.pb");
+  deepmd::DeepSpin model("deepspin_float.pb");
+  remove("deepspin_float.pb");
+  const std::vector<float> box = {10, 0, 0, 0, 10, 0, 0, 0, 10};
+  const std::vector<float> coord = {3, 4, 5};
+  const std::vector<float> spin = {2, -4, 1};
+  const std::vector<float> site = {3.5f, 3, 5.25f};
+  const std::vector<float> zero(3, 0);
+  double energy;
+  std::vector<float> force, magnetic, virial;
+  model.compute(energy, force, magnetic, virial, coord, spin, {0}, box);
+  EXPECT_EQ(force, coord);
+  EXPECT_EQ(magnetic, site);
+
+  // The highest real type need not be present on this rank.
+  int center = 0, count = 0;
+  int* row = nullptr;
+  deepmd::InputNlist list(1, &center, &count, &row);
+  model.compute(energy, force, magnetic, virial, coord, spin, {0}, box, 0, list,
+                0);
+  EXPECT_EQ(force, coord);
+  EXPECT_EQ(magnetic, site);
+
+  // A nonmagnetic atom has no virtual neighbor to populate its empty row.
+  model.compute(energy, force, magnetic, virial, coord, zero, {1}, box, 0, list,
+                0);
+  EXPECT_EQ(force, coord);
+  EXPECT_EQ(magnetic, zero);
+
+  // LAMMPS may encode NULL as -1 or the number of physical types.
+  // Neither value denotes a model-generated virtual atom.
+  for (int excluded : {-1, 2}) {
+    const std::vector<float> pair_coord = {3, 4, 5, 6, 7, 8};
+    const std::vector<float> pair_spin = {2, -4, 1, 0, 0, 0};
+    model.compute(energy, force, magnetic, virial, pair_coord, pair_spin,
+                  {0, excluded}, box, 0, list, 0);
+    EXPECT_EQ(force, (std::vector<float>{3, 4, 5, 0, 0, 0}));
+    EXPECT_EQ(magnetic, (std::vector<float>{3.5f, 3, 5.25f, 0, 0, 0}));
+  }
 }

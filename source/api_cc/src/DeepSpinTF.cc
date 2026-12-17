@@ -2,7 +2,9 @@
 #ifdef BUILD_TENSORFLOW
 #include "DeepSpinTF.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 
 #include "AtomMap.h"
@@ -11,6 +13,191 @@
 
 using namespace tensorflow;
 using namespace deepmd;
+
+namespace {
+
+int spin_frame_count(size_t natoms, size_t coords, size_t spins) {
+  if (coords != spins ||
+      (natoms == 0 ? coords != 0 : coords == 0 || coords % (3 * natoms) != 0)) {
+    throw deepmd_exception(
+        "Expected one coordinate and spin vector per atom and frame.");
+  }
+  return natoms == 0 ? 1 : coords / (3 * natoms);
+}
+
+// Each domain holds real atoms followed by just its magnetic partners.
+// The same indices drive coordinates, neighbor rows and output recovery.
+struct SpinLayout {
+  std::vector<int> real;
+  std::vector<int> partner;
+  int nloc;
+  int nall;
+
+  SpinLayout(const std::vector<int>& types,
+             int nghost,
+             int spin_types,
+             bool sort_types)
+      : real(types.size()), partner(types.size(), -1) {
+    const int count = types.size();
+    if (nghost < 0 || nghost > count) {
+      throw deepmd_exception("Invalid ghost count for spin inputs.");
+    }
+    auto append = [&](int begin, int end, int offset) {
+      // Keep the LAMMPS extension's type order within locals and ghosts.
+      // Internal lists are sorted later by AtomMap.
+      AtomMap sorted;
+      if (sort_types) {
+        sorted = AtomMap(types.begin() + begin, types.begin() + end);
+      }
+      int next = offset + end - begin;
+      for (int j = 0; j < end - begin; ++j) {
+        const int i = begin + (sort_types ? sorted.get_bkw_map()[j] : j);
+        real[i] = offset++;
+        if (types[i] >= 0 && types[i] < spin_types) {
+          partner[i] = next++;
+        }
+      }
+      return next;
+    };
+    nloc = append(0, count - nghost, 0);
+    nall = append(count - nghost, count, nloc);
+  }
+};
+
+template <typename T>
+void extend_coordinates(std::vector<T>& output,
+                        std::vector<int>& output_types,
+                        const std::vector<T>& coords,
+                        const std::vector<T>& spins,
+                        const std::vector<int>& types,
+                        const SpinLayout& layout,
+                        int real_types,
+                        int nframes,
+                        const std::vector<double>& norm,
+                        const std::vector<double>& length) {
+  if (nframes != spin_frame_count(types.size(), coords.size(), spins.size())) {
+    throw deepmd_exception("Inconsistent spin frame count.");
+  }
+  output.resize(static_cast<size_t>(nframes) * layout.nall * 3);
+  output_types.resize(layout.nall);
+  for (size_t i = 0; i < types.size(); ++i) {
+    const int type = types[i];
+    const int partner = layout.partner[i];
+    // A LAMMPS NULL type can equal the first virtual type id.
+    // Only generated partners may use ids outside the physical range.
+    output_types[layout.real[i]] = type < real_types ? type : -1;
+    if (partner >= 0) {
+      output_types[partner] = type + real_types;
+    }
+    for (int frame = 0; frame < nframes; ++frame) {
+      const size_t src = (frame * types.size() + i) * 3;
+      const size_t dst = static_cast<size_t>(frame) * layout.nall;
+      for (int d = 0; d < 3; ++d) {
+        output[(dst + layout.real[i]) * 3 + d] = coords[src + d];
+        if (partner >= 0) {
+          output[(dst + partner) * 3 + d] =
+              coords[src + d] +
+              spins[src + d] / norm.at(type) * length.at(type);
+        }
+      }
+    }
+  }
+}
+
+void extend_neighbors(const InputNlist& input,
+                      int nloc,
+                      const SpinLayout& layout,
+                      std::vector<int>& centers,
+                      std::vector<int>& counts,
+                      std::vector<std::vector<int>>& rows,
+                      std::vector<int*>& pointers) {
+  NeighborListData dense;
+  dense.copy_from_nlist(input, nloc);
+  centers.resize(layout.nloc);
+  std::iota(centers.begin(), centers.end(), 0);
+  rows.assign(layout.nloc, {});
+  for (int ii = 0; ii < input.inum; ++ii) {
+    const int i = input.ilist[ii];
+    const int center = layout.real[i];
+    const int partner = layout.partner[i];
+    auto& row = rows[center];
+    if (partner >= 0) {
+      row.push_back(partner);
+    }
+    for (int neighbor : dense.jlist[i]) {
+      if (neighbor < 0 || static_cast<size_t>(neighbor) >= layout.real.size()) {
+        throw deepmd_exception("Invalid neighbor in spin list.");
+      }
+      row.push_back(layout.real[neighbor]);
+      if (layout.partner[neighbor] >= 0) {
+        row.push_back(layout.partner[neighbor]);
+      }
+    }
+    if (partner >= 0) {
+      rows[partner] = row;
+      rows[partner].front() = center;
+    }
+  }
+  counts.resize(layout.nloc);
+  pointers.resize(layout.nloc);
+  for (int i = 0; i < layout.nloc; ++i) {
+    counts[i] = rows[i].size();
+    pointers[i] = rows[i].data();
+  }
+}
+
+template <typename T>
+void expand_spin_aparam(std::vector<T>& params,
+                        const SpinLayout& layout,
+                        int nframes,
+                        int width,
+                        bool all_atoms) {
+  if (width == 0) {
+    return;
+  }
+  const int count = all_atoms ? layout.nall : layout.nloc;
+  std::vector<T> expanded(static_cast<size_t>(nframes) * count * width, 0);
+  select_map<T>(expanded, params, layout.real, width, nframes, count,
+                params.size() / nframes / width);
+  params.swap(expanded);
+}
+
+template <typename T>
+void unpack_spin(const SpinLayout& layout,
+                 int nframes,
+                 bool atomic,
+                 const std::vector<T>& force,
+                 const std::vector<T>& energy,
+                 const std::vector<T>& virial,
+                 std::vector<T>& out_force,
+                 std::vector<T>& out_mag,
+                 std::vector<T>& out_energy,
+                 std::vector<T>& out_virial) {
+  const size_t count = layout.real.size();
+  out_force.resize(count * nframes * 3);
+  out_mag.assign(count * nframes * 3, 0);
+  if (atomic) {
+    out_energy.resize(count * nframes);
+    out_virial.resize(count * nframes * 9);
+  }
+  for (int frame = 0; frame < nframes; ++frame) {
+    const size_t start = static_cast<size_t>(frame) * layout.nall;
+    for (size_t i = 0; i < count; ++i) {
+      const size_t dst = frame * count + i;
+      const size_t src = start + layout.real[i];
+      std::copy_n(force.begin() + src * 3, 3, out_force.begin() + dst * 3);
+      if (layout.partner[i] >= 0) {
+        const size_t partner = start + layout.partner[i];
+        std::copy_n(force.begin() + partner * 3, 3, out_mag.begin() + dst * 3);
+      }
+      if (atomic) {
+        out_energy[dst] = energy[src];
+        std::copy_n(virial.begin() + src * 9, 9, out_virial.begin() + dst * 9);
+      }
+    }
+  }
+}
+}  // namespace
 
 // start multiple frames
 
@@ -26,7 +213,7 @@ static void run_model(
     const int nghost = 0) {
   unsigned nloc = atommap.get_type().size();
   unsigned nall = nloc + nghost;
-  dener.resize(nframes);
+  dener.assign(nframes, 0.0);
   if (nloc == 0) {
     // no backward map needed
     // dforce of size nall * 3
@@ -133,7 +320,7 @@ static void run_model(
     const int& nghost = 0) {
   unsigned nloc = atommap.get_type().size();
   unsigned nall = nloc + nghost;
-  dener.resize(nframes);
+  dener.assign(nframes, 0.0);
   if (nloc == 0) {
     // no backward map needed
     // dforce of size nall * 3
@@ -176,9 +363,23 @@ static void run_model(
   for (size_t ii = 0; ii < static_cast<size_t>(nframes) * nall * 3; ++ii) {
     dforce[ii] = of(ii);
   }
+  if (output_ae.NumElements() % nframes != 0) {
+    throw deepmd::deepmd_exception(
+        "TensorFlow atomic-energy output is not divisible by nframes.");
+  }
+  const size_t nloc_energy = output_ae.NumElements() / nframes;
+  if (nloc_energy > nall) {
+    throw deepmd::deepmd_exception(
+        "TensorFlow atomic-energy output has more atoms than the extended "
+        "DeepSpin system.");
+  }
+  // Spin models emit atomic energies for physical atoms only. The extended
+  // virtual atoms sort after all physical types, so keep their slots zero and
+  // use the actual output width as the per-frame source stride.
   for (int ii = 0; ii < nframes; ++ii) {
-    for (int jj = 0; jj < nloc; ++jj) {
-      datom_energy[ii * nall + jj] = oae(ii * nloc + jj);
+    for (size_t jj = 0; jj < nloc_energy; ++jj) {
+      datom_energy[static_cast<size_t>(ii) * nall + jj] =
+          oae(static_cast<size_t>(ii) * nloc_energy + jj);
     }
   }
   for (size_t ii = 0; ii < static_cast<size_t>(nframes) * nall * 9; ++ii) {
@@ -479,6 +680,31 @@ void DeepSpinTF::init(const std::string& model,
   cell_size = rcut;
   ntypes = get_scalar<int>("descrpt_attr/ntypes");
   ntypes_spin = get_scalar<int>("spin_attr/ntypes_spin");
+  if (ntypes_spin < 0 || ntypes_spin > ntypes - ntypes_spin) {
+    throw deepmd_exception("Invalid number of spin types.");
+  }
+  if (ntypes_spin > 0) {
+    if (dtype == tensorflow::DT_DOUBLE) {
+      get_vector<double>(virtual_len, "spin_attr/virtual_len");
+      get_vector<double>(spin_norm, "spin_attr/spin_norm");
+    } else {
+      std::vector<float> length, norm;
+      get_vector<float>(length, "spin_attr/virtual_len");
+      get_vector<float>(norm, "spin_attr/spin_norm");
+      virtual_len.assign(length.begin(), length.end());
+      spin_norm.assign(norm.begin(), norm.end());
+    }
+    if (spin_norm.size() < static_cast<size_t>(ntypes_spin) ||
+        virtual_len.size() < static_cast<size_t>(ntypes_spin)) {
+      throw deepmd_exception(
+          "Missing spin parameters for magnetic atom types.");
+    }
+    for (int i = 0; i < ntypes_spin; ++i) {
+      if (spin_norm[i] == 0) {
+        throw deepmd_exception("Magnetic spin normalization cannot be zero.");
+      }
+    }
+  }
   dfparam = get_scalar<int>("fitting_attr/dfparam");
   daparam = get_scalar<int>("fitting_attr/daparam");
   if (dfparam < 0) {
@@ -591,8 +817,13 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
                          const std::vector<VALUETYPE>& fparam_,
                          const std::vector<VALUETYPE>& aparam_,
                          const bool atomic) {
-  // if datype.size is 0, not clear nframes; but 1 is just ok
-  int nframes = datype_.size() > 0 ? (dcoord_.size() / 3 / datype_.size()) : 1;
+  const int nframes =
+      spin_frame_count(datype_.size(), dcoord_.size(), dspin_.size());
+  for (int type : datype_) {
+    if (type < 0 || type >= ntypes - ntypes_spin) {
+      throw deepmd_exception("Invalid real atom type in spin inputs.");
+    }
+  }
   int nloc = datype_.size();
   std::vector<VALUETYPE> fparam;
   std::vector<VALUETYPE> aparam;
@@ -602,50 +833,42 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
 
   std::vector<VALUETYPE> extend_dcoord;
   std::vector<int> extend_atype;
-  extend_nlist(extend_dcoord, extend_atype, dcoord_, dspin_, datype_);
+  const SpinLayout layout(datype_, 0, ntypes_spin, false);
+  extend_coordinates(extend_dcoord, extend_atype, dcoord_, dspin_, datype_,
+                     layout, ntypes - ntypes_spin, nframes, spin_norm,
+                     virtual_len);
+  expand_spin_aparam(aparam, layout, nframes, daparam, false);
 
-  atommap = deepmd::AtomMap(extend_atype.begin(), extend_atype.end());
+  const deepmd::AtomMap frame_map(extend_atype.begin(), extend_atype.end());
 
   std::vector<std::pair<std::string, Tensor>> input_tensors;
-  std::vector<VALUETYPE> dforce_tmp;
+  std::vector<VALUETYPE> dforce_tmp, energy_tmp, virial_tmp;
 
   if (dtype == tensorflow::DT_DOUBLE) {
     int ret = session_input_tensors<double>(
         input_tensors, extend_dcoord, ntypes, extend_atype, dbox, cell_size,
-        fparam, aparam, atommap, "", aparam_nall);
+        fparam, aparam, frame_map, "", aparam_nall);
     if (atomic) {
-      run_model<double>(dener, dforce_tmp, dvirial, datom_energy_,
-                        datom_virial_, session, input_tensors, atommap,
-                        nframes);
+      run_model<double>(dener, dforce_tmp, dvirial, energy_tmp, virial_tmp,
+                        session, input_tensors, frame_map, nframes);
     } else {
       run_model<double>(dener, dforce_tmp, dvirial, session, input_tensors,
-                        atommap, nframes);
+                        frame_map, nframes);
     }
   } else {
     int ret = session_input_tensors<float>(
         input_tensors, extend_dcoord, ntypes, extend_atype, dbox, cell_size,
-        fparam, aparam, atommap, "", aparam_nall);
+        fparam, aparam, frame_map, "", aparam_nall);
     if (atomic) {
-      run_model<float>(dener, dforce_tmp, dvirial, datom_energy_, datom_virial_,
-                       session, input_tensors, atommap, nframes);
+      run_model<float>(dener, dforce_tmp, dvirial, energy_tmp, virial_tmp,
+                       session, input_tensors, frame_map, nframes);
     } else {
       run_model<float>(dener, dforce_tmp, dvirial, session, input_tensors,
-                       atommap, nframes);
+                       frame_map, nframes);
     }
   }
-  // backward force and mag.
-  dforce_.resize(static_cast<size_t>(nframes) * nloc * 3);
-  dforce_mag_.resize(static_cast<size_t>(nframes) * nloc * 3);
-  for (int ii = 0; ii < nloc; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      dforce_[3 * ii + dd] = dforce_tmp[3 * ii + dd];
-      if (datype_[ii] < ntypes_spin) {
-        dforce_mag_[3 * ii + dd] = dforce_tmp[3 * (ii + nloc) + dd];
-      } else {
-        dforce_mag_[3 * ii + dd] = 0.0;
-      }
-    }
-  }
+  unpack_spin(layout, nframes, atomic, dforce_tmp, energy_tmp, virial_tmp,
+              dforce_, dforce_mag_, datom_energy_, datom_virial_);
 }
 
 template void DeepSpinTF::compute<double, ENERGYTYPE>(
@@ -727,18 +950,15 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
                          const std::vector<VALUETYPE>& aparam__,
                          const bool atomic) {
   int nall = datype_.size();
-  // if nall==0, unclear nframes, but 1 is ok
-  int nframes = nall > 0 ? (dcoord_.size() / nall / 3) : 1;
-  int nloc = nall - nghost;
-
+  const int nframes =
+      spin_frame_count(datype_.size(), dcoord_.size(), dspin_.size());
+  const SpinLayout layout(datype_, nghost, ntypes_spin, true);
+  const int nloc = nall - nghost;
+  extend_nghost = layout.nall - layout.nloc;
   std::vector<VALUETYPE> extend_dcoord;
-  extend(extend_inum, extend_ilist, extend_numneigh, extend_neigh,
-         extend_firstneigh, extend_dcoord, extend_dtype, extend_nghost,
-         new_idx_map, old_idx_map, lmp_list, dcoord_, datype_, nghost, dspin_,
-         ntypes, ntypes_spin);
-  InputNlist extend_lmp_list(extend_inum, &extend_ilist[0], &extend_numneigh[0],
-                             &extend_firstneigh[0]);
-  extend_lmp_list.set_mask(lmp_list.mask);
+  extend_coordinates(extend_dcoord, extend_dtype, dcoord_, dspin_, datype_,
+                     layout, ntypes - ntypes_spin, nframes, spin_norm,
+                     virtual_len);
   std::vector<VALUETYPE> fparam;
   std::vector<VALUETYPE> aparam_;
   validate_fparam_aparam(nframes, (aparam_nall ? nall : nloc), fparam_,
@@ -747,6 +967,7 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
   tile_fparam_aparam(aparam_, nframes, (aparam_nall ? nall : nloc) * daparam,
                      aparam__);
   std::vector<std::pair<std::string, Tensor>> input_tensors;
+  expand_spin_aparam(aparam_, layout, nframes, daparam, aparam_nall);
   // select real atoms
   std::vector<VALUETYPE> dcoord, dforce, aparam, datom_energy, datom_virial;
   std::vector<int> datype, fwd_map, bkw_map;
@@ -754,23 +975,31 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
   select_real_atoms_coord(dcoord, datype, aparam, nghost_real, fwd_map, bkw_map,
                           nall_real, nloc_real, extend_dcoord, extend_dtype,
                           aparam_, extend_nghost, ntypes, nframes, daparam,
-                          nall, aparam_nall);
+                          layout.nall, aparam_nall);
 
   if (ago == 0) {
     atommap = deepmd::AtomMap(datype.begin(), datype.begin() + nloc_real);
     assert(nloc_real == atommap.get_type().size());
 
-    nlist_data.copy_from_nlist(extend_lmp_list);
+    extend_neighbors(lmp_list, nloc, layout, extend_ilist, extend_numneigh,
+                     extend_neigh, extend_firstneigh);
+    extend_inum = layout.nloc;
+    InputNlist extend_lmp_list(extend_inum, extend_ilist.data(),
+                               extend_numneigh.data(),
+                               extend_firstneigh.data());
+    nlist_data.copy_from_nlist(extend_lmp_list, extend_inum);
     nlist_data.shuffle_exclude_empty(fwd_map);
     nlist_data.shuffle(atommap);
     nlist_data.make_inlist(nlist);
   }
 
   if (dtype == tensorflow::DT_DOUBLE) {
-    int ret = session_input_tensors<double>(
-        input_tensors, dcoord, ntypes, datype, dbox, nlist, fparam, aparam,
-        atommap, nghost_real, ago, "", aparam_nall);
-    assert(nloc_real == ret);
+    if (nloc_real > 0) {
+      int ret = session_input_tensors<double>(
+          input_tensors, dcoord, ntypes, datype, dbox, nlist, fparam, aparam,
+          atommap, nghost_real, ago, "", aparam_nall);
+      assert(nloc_real == ret);
+    }
     if (atomic) {
       run_model<double>(dener, dforce, dvirial, datom_energy, datom_virial,
                         session, input_tensors, atommap, nframes, nghost_real);
@@ -779,10 +1008,12 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
                         nframes, nghost_real);
     }
   } else {
-    int ret = session_input_tensors<float>(
-        input_tensors, dcoord, ntypes, datype, dbox, nlist, fparam, aparam,
-        atommap, nghost_real, ago, "", aparam_nall);
-    assert(nloc_real == ret);
+    if (nloc_real > 0) {
+      int ret = session_input_tensors<float>(
+          input_tensors, dcoord, ntypes, datype, dbox, nlist, fparam, aparam,
+          atommap, nghost_real, ago, "", aparam_nall);
+      assert(nloc_real == ret);
+    }
     if (atomic) {
       run_model<float>(dener, dforce, dvirial, datom_energy, datom_virial,
                        session, input_tensors, atommap, nframes, nghost_real);
@@ -792,37 +1023,21 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
     }
   }
 
-  // bkw map
-  std::vector<VALUETYPE> dforce_tmp, datom_energy_tmp, datom_virial_tmp;
-  dforce_tmp.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  datom_energy_tmp.resize(static_cast<size_t>(nframes) * fwd_map.size());
-  datom_virial_tmp.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
-  select_map<VALUETYPE>(dforce_tmp, dforce, bkw_map, 3, nframes, fwd_map.size(),
+  // Restore excluded sites before splitting real and magnetic outputs.
+  const size_t total = static_cast<size_t>(nframes) * layout.nall;
+  std::vector<VALUETYPE> force_tmp(total * 3, 0), energy_tmp, virial_tmp;
+  select_map<VALUETYPE>(force_tmp, dforce, bkw_map, 3, nframes, layout.nall,
                         nall_real);
-  select_map<VALUETYPE>(datom_energy_tmp, datom_energy, bkw_map, 1, nframes,
-                        fwd_map.size(), nall_real);
-  select_map<VALUETYPE>(datom_virial_tmp, datom_virial, bkw_map, 9, nframes,
-                        fwd_map.size(), nall_real);
-  // backward force and mag.
-  dforce_.resize(static_cast<size_t>(nframes) * nall * 3);
-  dforce_mag_.resize(static_cast<size_t>(nframes) * nall * 3);
-  datom_energy_.resize(static_cast<size_t>(nframes) * nall);
-  datom_virial_.resize(static_cast<size_t>(nframes) * nall * 9);
-  for (int ii = 0; ii < nall; ++ii) {
-    for (int dd = 0; dd < 3; ++dd) {
-      int new_idx = new_idx_map[ii];
-      dforce_[3 * ii + dd] = dforce_tmp[3 * new_idx + dd];
-      datom_energy_[ii] = datom_energy_tmp[new_idx];
-      datom_virial_[ii] = datom_virial_tmp[new_idx];
-      if (datype_[ii] < ntypes_spin && ii < nloc) {
-        dforce_mag_[3 * ii + dd] = dforce_tmp[3 * (new_idx + nloc) + dd];
-      } else if (datype_[ii] < ntypes_spin) {
-        dforce_mag_[3 * ii + dd] = dforce_tmp[3 * (new_idx + nghost) + dd];
-      } else {
-        dforce_mag_[3 * ii + dd] = 0.0;
-      }
-    }
+  if (atomic) {
+    energy_tmp.resize(total);
+    virial_tmp.resize(total * 9);
+    select_map<VALUETYPE>(energy_tmp, datom_energy, bkw_map, 1, nframes,
+                          layout.nall, nall_real);
+    select_map<VALUETYPE>(virial_tmp, datom_virial, bkw_map, 9, nframes,
+                          layout.nall, nall_real);
   }
+  unpack_spin(layout, nframes, atomic, force_tmp, energy_tmp, virial_tmp,
+              dforce_, dforce_mag_, datom_energy_, datom_virial_);
 }
 
 template void DeepSpinTF::compute<double, ENERGYTYPE>(
@@ -1002,163 +1217,22 @@ void DeepSpinTF::extend(int& extend_inum,
                         const std::vector<VALUETYPE>& spin,
                         const int numb_types,
                         const int numb_types_spin) {
-  extend_ilist.clear();
-  extend_numneigh.clear();
-  extend_neigh.clear();
-  extend_firstneigh.clear();
-  extend_dcoord.clear();
-  extend_atype.clear();
-  if (dtype == tensorflow::DT_DOUBLE) {
-    get_vector<double>(virtual_len, "spin_attr/virtual_len");
-    get_vector<double>(spin_norm, "spin_attr/spin_norm");
-  } else {
-    std::vector<float> virtual_len;
-    std::vector<float> spin_norm;
-    get_vector<float>(virtual_len, "spin_attr/virtual_len");
-    get_vector<float>(spin_norm, "spin_attr/spin_norm");
-  }
-
-  int nall = dcoord.size() / 3;
-  int nloc = nall - nghost;
-  assert(nloc == lmp_list.inum);
-
-  // record numb_types_real and nloc_virt
-  int numb_types_real = numb_types - numb_types_spin;
-  std::map<int, int> loc_type_count;
-  std::map<int, int>::iterator iter = loc_type_count.begin();
-  for (int i = 0; i < nloc; i++) {
-    iter = loc_type_count.find(atype[i]);
-    if (iter != loc_type_count.end()) {
-      iter->second += 1;
-    } else {
-      loc_type_count.insert(std::pair<int, int>(atype[i], 1));
-    }
-  }
-  assert(numb_types_real - 1 == loc_type_count.rbegin()->first);
-  int nloc_virt = 0;
-  for (int i = 0; i < numb_types_spin; i++) {
-    nloc_virt += loc_type_count[i];
-  }
-
-  // record nghost_virt
-  std::map<int, int> ghost_type_count;
-  for (int i = nloc; i < nall; i++) {
-    iter = ghost_type_count.find(atype[i]);
-    if (iter != ghost_type_count.end()) {
-      iter->second += 1;
-    } else {
-      ghost_type_count.insert(std::pair<int, int>(atype[i], 1));
-    }
-  }
-  int nghost_virt = 0;
-  for (int i = 0; i < numb_types_spin; i++) {
-    nghost_virt += ghost_type_count[i];
-  }
-
-  // for extended system, search new index by old index, and vice versa
-  extend_nghost = nghost + nghost_virt;
-  int extend_nloc = nloc + nloc_virt;
-  int extend_nall = extend_nloc + extend_nghost;
-  std::map<int, int> cum_loc_type_count;
-  std::map<int, int> cum_ghost_type_count;
-  cum_sum(cum_loc_type_count, loc_type_count);
-  cum_sum(cum_ghost_type_count, ghost_type_count);
-  std::vector<int> loc_type_reset(numb_types_real, 0);
-  std::vector<int> ghost_type_reset(numb_types_real, 0);
-
+  const int nframes =
+      spin_frame_count(atype.size(), dcoord.size(), spin.size());
+  const SpinLayout layout(atype, nghost, numb_types_spin, true);
+  extend_inum = layout.nloc;
+  extend_nghost = layout.nall - layout.nloc;
   new_idx_map.clear();
   old_idx_map.clear();
-  for (int ii = 0; ii < nloc; ii++) {
-    int new_idx = cum_loc_type_count[atype[ii]] + loc_type_reset[atype[ii]];
-    new_idx_map[ii] = new_idx;
-    old_idx_map[new_idx] = ii;
-    loc_type_reset[atype[ii]]++;
+  for (size_t i = 0; i < atype.size(); ++i) {
+    new_idx_map[i] = layout.real[i];
+    old_idx_map[layout.real[i]] = i;
   }
-  for (int ii = nloc; ii < nall; ii++) {
-    int new_idx = cum_ghost_type_count[atype[ii]] +
-                  ghost_type_reset[atype[ii]] + extend_nloc;
-    new_idx_map[ii] = new_idx;
-    old_idx_map[new_idx] = ii;
-    ghost_type_reset[atype[ii]]++;
-  }
-
-  // extend lmp_list
-  extend_inum = extend_nloc;
-
-  extend_ilist.resize(extend_nloc);
-  for (int ii = 0; ii < extend_nloc; ii++) {
-    extend_ilist[ii] = ii;
-  }
-
-  extend_neigh.resize(extend_nloc);
-  for (int ii = 0; ii < nloc; ii++) {
-    int jnum = lmp_list.numneigh[old_idx_map[ii]];
-    const int* jlist = lmp_list.firstneigh[old_idx_map[ii]];
-    if (atype[old_idx_map[ii]] < numb_types_spin) {
-      extend_neigh[ii].push_back(ii + nloc);
-    }
-    for (int jj = 0; jj < jnum; jj++) {
-      int new_idx = new_idx_map[jlist[jj]];
-      extend_neigh[ii].push_back(new_idx);
-      if (atype[jlist[jj]] < numb_types_spin && jlist[jj] < nloc) {
-        extend_neigh[ii].push_back(new_idx + nloc);
-      } else if (atype[jlist[jj]] < numb_types_spin && jlist[jj] < nall) {
-        extend_neigh[ii].push_back(new_idx + nghost);
-      }
-    }
-  }
-  for (int ii = nloc; ii < extend_nloc; ii++) {
-    extend_neigh[ii].assign(extend_neigh[ii - nloc].begin(),
-                            extend_neigh[ii - nloc].end());
-    std::vector<int>::iterator it =
-        find(extend_neigh[ii].begin(), extend_neigh[ii].end(), ii);
-    *it = ii - nloc;
-  }
-
-  extend_firstneigh.resize(extend_nloc);
-  extend_numneigh.resize(extend_nloc);
-  for (int ii = 0; ii < extend_nloc; ii++) {
-    extend_firstneigh[ii] = &extend_neigh[ii][0];
-    extend_numneigh[ii] = extend_neigh[ii].size();
-  }
-
-  // extend coord
-  extend_dcoord.resize(static_cast<size_t>(extend_nall) * 3);
-  for (int ii = 0; ii < nloc; ii++) {
-    for (int jj = 0; jj < 3; jj++) {
-      extend_dcoord[new_idx_map[ii] * 3 + jj] = dcoord[ii * 3 + jj];
-      if (atype[ii] < numb_types_spin) {
-        double temp_dcoord = dcoord[ii * 3 + jj] + spin[ii * 3 + jj] /
-                                                       spin_norm[atype[ii]] *
-                                                       virtual_len[atype[ii]];
-        extend_dcoord[(new_idx_map[ii] + nloc) * 3 + jj] = temp_dcoord;
-      }
-    }
-  }
-  for (int ii = nloc; ii < nall; ii++) {
-    for (int jj = 0; jj < 3; jj++) {
-      extend_dcoord[new_idx_map[ii] * 3 + jj] = dcoord[ii * 3 + jj];
-      if (atype[ii] < numb_types_spin) {
-        double temp_dcoord = dcoord[ii * 3 + jj] + spin[ii * 3 + jj] /
-                                                       spin_norm[atype[ii]] *
-                                                       virtual_len[atype[ii]];
-        extend_dcoord[(new_idx_map[ii] + nghost) * 3 + jj] = temp_dcoord;
-      }
-    }
-  }
-
-  // extend atype
-  extend_atype.resize(extend_nall);
-  for (int ii = 0; ii < nall; ii++) {
-    extend_atype[new_idx_map[ii]] = atype[ii];
-    if (atype[ii] < numb_types_spin) {
-      if (ii < nloc) {
-        extend_atype[new_idx_map[ii] + nloc] = atype[ii] + numb_types_real;
-      } else {
-        extend_atype[new_idx_map[ii] + nghost] = atype[ii] + numb_types_real;
-      }
-    }
-  }
+  extend_coordinates(extend_dcoord, extend_atype, dcoord, spin, atype, layout,
+                     numb_types - numb_types_spin, nframes, spin_norm,
+                     virtual_len);
+  extend_neighbors(lmp_list, atype.size() - nghost, layout, extend_ilist,
+                   extend_numneigh, extend_neigh, extend_firstneigh);
 }
 
 template void DeepSpinTF::extend<double>(
@@ -1205,41 +1279,12 @@ void DeepSpinTF::extend_nlist(std::vector<VALUETYPE>& extend_dcoord,
                               const std::vector<VALUETYPE>& dcoord_,
                               const std::vector<VALUETYPE>& dspin_,
                               const std::vector<int>& datype_) {
-  if (dtype == tensorflow::DT_DOUBLE) {
-    get_vector<double>(virtual_len, "spin_attr/virtual_len");
-    get_vector<double>(spin_norm, "spin_attr/spin_norm");
-  } else {
-    std::vector<float> virtual_len;
-    std::vector<float> spin_norm;
-    get_vector<float>(virtual_len, "spin_attr/virtual_len");
-    get_vector<float>(spin_norm, "spin_attr/spin_norm");
-  }
-  // extend coord and atype
-  int nloc = datype_.size();
-  int nloc_spin = 0;
-  for (int ii = 0; ii < nloc; ii++) {
-    if (datype_[ii] < ntypes_spin) {
-      nloc_spin += 1;
-    }
-  }
-  int extend_nall = nloc + nloc_spin;
-  extend_dcoord.resize(static_cast<size_t>(extend_nall) * 3);
-  extend_atype.resize(extend_nall);
-  for (int ii = 0; ii < nloc; ii++) {
-    extend_atype[ii] = datype_[ii];
-    if (datype_[ii] < ntypes_spin) {
-      extend_atype[ii + nloc] = datype_[ii] + ntypes - ntypes_spin;
-    }
-    for (int jj = 0; jj < 3; jj++) {
-      extend_dcoord[ii * 3 + jj] = dcoord_[ii * 3 + jj];
-      if (datype_[ii] < ntypes_spin) {
-        extend_dcoord[(ii + nloc) * 3 + jj] =
-            dcoord_[ii * 3 + jj] + dspin_[ii * 3 + jj] /
-                                       spin_norm[datype_[ii]] *
-                                       virtual_len[datype_[ii]];
-      }
-    }
-  }
+  const int nframes =
+      spin_frame_count(datype_.size(), dcoord_.size(), dspin_.size());
+  const SpinLayout layout(datype_, 0, ntypes_spin, false);
+  extend_coordinates(extend_dcoord, extend_atype, dcoord_, dspin_, datype_,
+                     layout, ntypes - ntypes_spin, nframes, spin_norm,
+                     virtual_len);
 }
 
 template void DeepSpinTF::extend_nlist<double>(

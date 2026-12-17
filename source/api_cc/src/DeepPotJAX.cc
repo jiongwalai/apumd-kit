@@ -19,6 +19,7 @@
 #include "common.h"
 #include "device.h"
 #include "errors.h"
+#include "jax_frame_inputs.h"
 
 #define PADDING_FACTOR 1.05
 
@@ -363,13 +364,17 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   std::vector<int> atype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
   int nall = datype.size();
-  // nlist passed to the model
-  int nframes = nall > 0 ? (dcoord.size() / 3 / nall) : 1;
-  int nghost = 0;
+  const int nghost = 0;
 
+  const int nframes =
+      jax_input::frame_count(dcoord.size(), datype.size(), nghost);
+  std::vector<VALUETYPE> tiled_aparam;
+  const auto& input_aparam = jax_input::parameter(
+      aparam_, static_cast<size_t>(nall - nghost) * daparam, nframes, "aparam",
+      tiled_aparam);
   select_real_atoms_coord(coord, atype, aparam, nghost_real, fwd_map, bkw_map,
-                          nall_real, nloc_real, dcoord, datype, aparam_, nghost,
-                          ntypes, nframes, daparam, nall, false);
+                          nall_real, nloc_real, dcoord, datype, input_aparam,
+                          nghost, ntypes, nframes, daparam, nall, false);
 
   if (nloc_real == 0) {
     // no real atoms, fill 0 for all outputs
@@ -385,8 +390,14 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   // cast coord, fparam, and aparam to double - I think it's useless to have a
   // float model interface
   std::vector<double> coord_double(coord.begin(), coord.end());
-  std::vector<double> box_double(box.begin(), box.end());
-  std::vector<double> fparam_double(fparam.begin(), fparam.end());
+  std::vector<VALUETYPE> tiled_box;
+  const auto& input_box =
+      jax_input::parameter(box, box.empty() ? 0 : 9, nframes, "box", tiled_box);
+  std::vector<double> box_double(input_box.begin(), input_box.end());
+  std::vector<VALUETYPE> tiled_fparam;
+  const auto& input_fparam =
+      jax_input::parameter(fparam, dfparam, nframes, "fparam", tiled_fparam);
+  std::vector<double> fparam_double(input_fparam.begin(), input_fparam.end());
   std::vector<double> aparam_double(aparam.begin(), aparam.end());
 
   TFE_Op* op;
@@ -404,14 +415,9 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   input_list[0] =
       add_input(op, coord_double, coord_shape, data_tensor[0], status);
   // atype
-  std::vector<int> atype_input(static_cast<size_t>(nframes) * nloc_real);
-  for (int ff = 0; ff < nframes; ++ff) {
-    std::copy(atype.begin(), atype.end(),
-              atype_input.begin() + static_cast<size_t>(ff) * nloc_real);
-  }
+  jax_input::repeat_frame(atype, nframes);
   std::vector<int64_t> atype_shape = {nframes, nloc_real};
-  input_list[1] =
-      add_input(op, atype_input, atype_shape, data_tensor[1], status);
+  input_list[1] = add_input(op, atype, atype_shape, data_tensor[1], status);
   // box
   int box_size = box_double.size() > 0 ? 3 : 0;
   std::vector<int64_t> box_shape = {nframes, box_size, box_size};
@@ -519,12 +525,16 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   std::vector<int> atype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
   int nall = datype.size();
-  // nlist passed to the model
-  int nframes = 1;
 
+  const int nframes =
+      jax_input::frame_count(dcoord.size(), datype.size(), nghost);
+  std::vector<VALUETYPE> tiled_aparam;
+  const auto& input_aparam = jax_input::parameter(
+      aparam_, static_cast<size_t>(nall - nghost) * daparam, nframes, "aparam",
+      tiled_aparam);
   select_real_atoms_coord(coord, atype, aparam, nghost_real, fwd_map, bkw_map,
-                          nall_real, nloc_real, dcoord, datype, aparam_, nghost,
-                          ntypes, nframes, daparam, nall, false);
+                          nall_real, nloc_real, dcoord, datype, input_aparam,
+                          nghost, ntypes, nframes, daparam, nall, false);
 
   if (nloc_real == 0) {
     // no real atoms, fill 0 for all outputs
@@ -540,7 +550,10 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   // cast coord, fparam, and aparam to double - I think it's useless to have a
   // float model interface
   std::vector<double> coord_double(coord.begin(), coord.end());
-  std::vector<double> fparam_double(fparam.begin(), fparam.end());
+  std::vector<VALUETYPE> tiled_fparam;
+  const auto& input_fparam =
+      jax_input::parameter(fparam, dfparam, nframes, "fparam", tiled_fparam);
+  std::vector<double> fparam_double(input_fparam.begin(), input_fparam.end());
   std::vector<double> aparam_double(aparam.begin(), aparam.end());
 
   // Recompute from the required count: integer growth can stall below 20.
@@ -549,8 +562,10 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
     padding_for_nloc = nloc_real;
   }
   // do padding
-  coord_double.resize(nframes * padding_to_nall * 3, 0.0);
-  atype.resize(nframes * padding_to_nall, -1);
+  jax_input::resize_frames(coord_double, nframes,
+                           static_cast<size_t>(padding_to_nall) * 3);
+  atype.resize(padding_to_nall, -1);
+  jax_input::repeat_frame(atype, nframes);
 
   TFE_Op* op;
   if (atomic) {
@@ -580,8 +595,7 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   }
   std::vector<int64_t> nlist_shape = {nframes, nloc_real,
                                       static_cast<int64_t>(max_size)};
-  std::vector<int64_t> nlist(static_cast<size_t>(nframes) * nloc_real *
-                             max_size);
+  std::vector<int64_t> nlist(static_cast<size_t>(nloc_real) * max_size);
   // pass nlist_data.jlist to nlist
   for (int ii = 0; ii < nloc_real; ii++) {
     for (int jj = 0; jj < max_size; jj++) {
@@ -592,13 +606,13 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
       }
     }
   }
+  jax_input::repeat_frame(nlist, nframes);
   input_list[2] = add_input(op, nlist, nlist_shape, data_tensor[2], status);
   // mapping; for now, set it to -1, assume it is not used
   std::vector<int64_t> mapping_shape = {nframes, padding_to_nall};
-  std::vector<int64_t> mapping(nframes * padding_to_nall, -1);
+  std::vector<int64_t> mapping(padding_to_nall, -1);
   // pass mapping if it is given in the neighbor list
   if (lmp_list.mapping) {
-    // assume nframes is 1
     for (size_t ii = 0; ii < nall_real; ii++) {
       mapping[ii] = fwd_map[lmp_list.mapping[bkw_map[ii]]];
     }
@@ -612,6 +626,7 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
         "Mapping is required for a message passing model. If you are using "
         "LAMMPS, set `atom_modify map yes`");
   }
+  jax_input::repeat_frame(mapping, nframes);
   input_list[3] = add_input(op, mapping, mapping_shape, data_tensor[3], status);
   // fparam
   std::vector<int64_t> fparam_shape = {nframes, dfparam};
@@ -652,12 +667,11 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
                                        atom_energy_double.end());
   atom_virial = std::vector<VALUETYPE>(atom_virial_double.begin(),
                                        atom_virial_double.end());
-  force.resize(static_cast<size_t>(nframes) * nall_real * 3);
-  atom_virial.resize(static_cast<size_t>(nframes) * nall_real * 9);
-
-  // nall atom_energy is required in the C++ API;
-  // we always forget it!
-  atom_energy.resize(static_cast<size_t>(nframes) * nall_real, 0.0);
+  // Remove model padding and supply zeros for ghost atomic energies.
+  jax_input::resize_frames(force, nframes, static_cast<size_t>(nall_real) * 3);
+  jax_input::resize_frames(atom_virial, nframes,
+                           static_cast<size_t>(nall_real) * 9);
+  jax_input::resize_frames(atom_energy, nframes, nall_real);
 
   force_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
   atom_energy_.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
