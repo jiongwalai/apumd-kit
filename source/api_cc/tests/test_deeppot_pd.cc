@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "DeepPot.h"
+#include "errors.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
 
@@ -85,6 +86,20 @@ class TestInferDeepPotAPd : public ::testing::Test {
 };
 
 TYPED_TEST_SUITE(TestInferDeepPotAPd, PDValueTypes);
+
+TYPED_TEST(TestInferDeepPotAPd, rejects_batched_input) {
+  auto coord = this->coord;
+  coord.insert(coord.end(), this->coord.begin(), this->coord.end());
+  auto box = this->box;
+  box.insert(box.end(), this->box.begin(), this->box.end());
+  std::vector<double> energy;
+  std::vector<TypeParam> force, virial;
+  EXPECT_THROW(this->dp.compute(energy, force, virial, coord, this->atype, box),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(
+      this->dp.compute(energy, force, virial, coord, this->atype, this->box),
+      deepmd::deepmd_exception);
+}
 
 TYPED_TEST(TestInferDeepPotAPd, cpu_build_nlist) {
   using VALUETYPE = TypeParam;
