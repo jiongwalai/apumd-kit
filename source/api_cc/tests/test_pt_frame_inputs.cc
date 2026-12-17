@@ -87,6 +87,39 @@ TEST(PTFrameInputs, ParametersCanBeBroadcastOrFrameSpecific) {
                deepmd::deepmd_exception);
 }
 
+TEST(PTFrameInputs, AtomicParametersFollowRetainedAtoms) {
+  deepmd::DeepPot model("../../tests/infer/fparam_aparam.pth");
+  auto compute = [&model](const Values& xyz, const std::vector<int>& atype,
+                          const Values& aparam) {
+    const int count = static_cast<int>(atype.size());
+    std::vector<std::vector<int>> neighbors(count);
+    std::vector<int> ilist(count), numneigh(count);
+    std::vector<int*> firstneigh(count);
+    for (int i = 0; i < count; ++i) {
+      ilist[i] = i;
+      for (int j = 0; j < count; ++j) {
+        if (j != i && atype[i] >= 0 && atype[j] >= 0) {
+          neighbors[i].push_back(j);
+        }
+      }
+      numneigh[i] = static_cast<int>(neighbors[i].size());
+      firstneigh[i] = neighbors[i].data();
+    }
+    deepmd::InputNlist list(count, ilist.data(), numneigh.data(),
+                            firstneigh.data());
+    double energy;
+    Values force, virial;
+    model.compute(energy, force, virial, xyz, atype, box, 0, list, 0,
+                  Values{0.15}, aparam);
+    return energy;
+  };
+  const Values xyz = {0., 0., 0., 1., 0., 0.};
+  const double compact = compute(xyz, {0, 0}, {0.2, 0.4});
+  // An excluded atom must remove one row, not change the parameter width.
+  const Values padded = {0., 0., 0., 4., 4., 4., 1., 0., 0.};
+  EXPECT_NEAR(compute(padded, {0, -1, 0}, {0.2, 0.9, 0.4}), compact, 1e-10);
+}
+
 TEST(PTFrameInputs, SpinBatchMatchesSingleFrames) {
   deepmd::DeepSpin model("../../tests/infer/deeppot_dpa_spin.pth");
   Values spin(coord.size(), 0.0);

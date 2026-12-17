@@ -250,9 +250,9 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   }
   std::unique_ptr<paddle_infer::Tensor> aparam_tensor;
   if (!aparam_.empty()) {
+    const int nparam = aparam_nall ? nall_real : nloc_real;
     aparam_tensor = predictor_fl->GetInputHandle("aparam");
-    aparam_tensor->Reshape(
-        {1, lmp_list.inum, static_cast<int>(aparam_.size()) / lmp_list.inum});
+    aparam_tensor->Reshape({1, nparam, daparam});
     aparam_tensor->CopyFromCpu((aparam_.data()));
   }
 
