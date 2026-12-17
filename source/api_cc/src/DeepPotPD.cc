@@ -352,6 +352,27 @@ void DeepPotPD::init(const std::string& model,
 }
 DeepPotPD::~DeepPotPD() {}
 
+namespace {
+// A single frame with no local contributions still uses the original atom
+// layout for forces and atomic outputs, including ghosts and excluded atoms.
+template <typename T>
+void zero_empty_frame(std::vector<ENERGYTYPE>& energy,
+                      std::vector<T>& force,
+                      std::vector<T>& virial,
+                      std::vector<T>& atom_energy,
+                      std::vector<T>& atom_virial,
+                      size_t nall,
+                      bool atomic) {
+  energy.assign(1, 0.0);
+  force.assign(nall * 3, 0.0);
+  virial.assign(9, 0.0);
+  if (atomic) {
+    atom_energy.assign(nall, 0.0);
+    atom_virial.assign(nall * 9, 0.0);
+  }
+}
+}  // namespace
+
 template <typename VALUETYPE, typename ENERGYVTYPE>
 void DeepPotPD::compute(ENERGYVTYPE& ener,
                         std::vector<VALUETYPE>& force,
@@ -376,6 +397,12 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
+  // Message-passing ranks must still participate in the exchange.
+  if (nloc_real == 0 && !do_message_passing) {
+    zero_empty_frame(ener, force, virial, atom_energy, atom_virial,
+                     atype.size(), atomic);
+    return;
+  }
   // Detect whether any NULL-type atoms were filtered out.
   bool has_null_atoms = (nall_real < nall);
   int nframes = 1;
@@ -567,6 +594,10 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   std::vector<VALUETYPE> coord_wrapped = coord;
   int natoms = atype.size();
   int nframes = 1;
+  if (natoms == 0) {
+    zero_empty_frame(ener, force, virial, atom_energy, atom_virial, 0, atomic);
+    return;
+  }
   auto coord_wrapped_Tensor = predictor->GetInputHandle("coord");
   coord_wrapped_Tensor->Reshape({1, natoms, 3});
   coord_wrapped_Tensor->CopyFromCpu(coord_wrapped.data());
