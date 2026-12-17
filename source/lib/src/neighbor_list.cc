@@ -885,7 +885,7 @@ int deepmd::build_nlist_cpu(InputNlist& nlist,
   const int mem_size = mem_size_;
   *max_list_size = 0;
   nlist.inum = nframes * nloc;
-  FPTYPE rcut2 = rcut * rcut;
+  const FPTYPE rcut2 = static_cast<FPTYPE>(rcut) * rcut;
   std::vector<int> jlist;
   jlist.reserve(mem_size);
   for (int ii = 0; ii < nlist.inum; ++ii) {
