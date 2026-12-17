@@ -67,6 +67,21 @@ def test_qnn_normalization_preserves_cnn_input(
     assert qnn["nvnmd"]["quantize_descriptor"]
 
 
+@pytest.mark.parametrize("version", [0, 1])
+def test_neighbor_limit_without_site_exit(
+    version: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neighbor overflow must keep the same exit status without site helpers."""
+    cfg = NvnmdConfig({})
+    cfg.init_config_by_version(version, 128)
+    dscp = cfg.config["dscp"]
+    dscp["sel"] = [60, 129] if version == 0 else 129
+    monkeypatch.delattr("builtins.exit", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        cfg.init_dscp(dscp)
+    assert exc.value.code == 1
+
+
 def test_unknown_table_version_rejected() -> None:
     cfg = NvnmdConfig({})
     with pytest.raises(ValueError, match="Unsupported NVNMD version"):

@@ -47,7 +47,12 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     out_weight = tmp_path / "weight_pt.npy"
     out_map = tmp_path / "map_pt.npy"
     out_model = tmp_path / "model.pb"
-    config_file = str(REF_DIR / "config_v1_cnn.npy")
+    # Wrapping writes hardware settings back to the input configuration.
+    ref_config = REF_DIR / "config_v1_cnn.npy"
+    original_config = ref_config.read_bytes()
+    config_path = tmp_path / ref_config.name
+    config_path.write_bytes(original_config)
+    config_file = str(config_path)
 
     dic = save_weight_pt(model, str(out_weight))
     assert "train_attr.min_nbor_dist" in dic
@@ -60,6 +65,7 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     assert isinstance(bcfg, str)
     assert len(bcfg) > 0
     wrap_obj.wrap()
+    assert ref_config.read_bytes() == original_config
     assert out_model.exists()
     assert out_model.stat().st_size > 0
 
