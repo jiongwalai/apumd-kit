@@ -22,6 +22,8 @@ torch.ops level:
 
 import os
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -331,6 +333,26 @@ class TestBondPrefetchP2b(unittest.TestCase):
                 os.environ.pop("DP_COMPRESS_PREFETCH_BONDS", None)
             else:
                 os.environ["DP_COMPRESS_PREFETCH_BONDS"] = saved
+
+
+class TestLowRankReport(unittest.TestCase):
+    def test_freeze_report_after_disabled_call(self) -> None:
+        from deepmd.kernels.cuda.dpa1 import canonical
+
+        desc = SimpleNamespace(compress_data=[torch.ones(4, 12, device="cpu")])
+        key = "DP_COMPRESS_LOW_RANK_REPORT"
+        with (
+            patch.object(canonical, "_low_rank_reported", False),
+            patch.dict(os.environ, {key: "0"}),
+        ):
+            with self.assertNoLogs(canonical.__name__, level="INFO"):
+                canonical._low_rank_freeze_report(desc)
+            os.environ[key] = "1"
+            with self.assertLogs(canonical.__name__, level="INFO") as captured:
+                canonical._low_rank_freeze_report(desc)
+                canonical._low_rank_freeze_report(desc)
+            self.assertEqual(len(captured.records), 1)
+            self.assertIn("direct_bytes", captured.records[0].getMessage())
 
 
 @unittest.skipUnless(_load_ops(), "requires CUDA GPU and P1 kernel library")

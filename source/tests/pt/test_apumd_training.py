@@ -10,10 +10,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-
 from deepmd.pt.apumd.entrypoints.freeze import (
     save_weight_pt,
 )
+from deepmd.pt.apumd.entrypoints.train import (
+    _make_qnn_step0_input,
+    _resolve_qnn_policy,
+    normalized_input,
+    normalized_input_qnn,
+)
+
 from deepmd.pt.apumd.entrypoints.mapt import (
     MapTable,
 )
@@ -61,14 +67,18 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     assert out_model.stat().st_size > 0
 
 
-def test_normalized_input_from_apumd_block_only(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            normalized_input,
-            normalized_input_qnn,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
+@pytest.mark.parametrize(
+    ("overrides", "start_lr", "stop_lr"),
+    [
+        (None, 1e-3, 3e-8),
+        ({}, 1e-3, 3e-8),
+        ({"qnn_start_lr": 1e-8}, 1e-8, 1e-8),
+        ({"qnn_start_lr": 1e-7, "qnn_stop_lr": 1e-9}, 1e-7, 1e-9),
+    ],
+)
+def test_normalized_input_from_apumd_block_only(
+    tmp_path: Path, overrides: dict | None, start_lr: float, stop_lr: float
+) -> None:
     input_json = tmp_path / "train.json"
     # The model is derived from the apumd block; model.* is ignored (B3).
     jdata = {
@@ -106,6 +116,10 @@ def test_normalized_input_from_apumd_block_only(tmp_path: Path):
             "numb_steps": 10,
         },
     }
+    policy = None
+    if overrides is not None:
+        jdata["apumd"].update(overrides)
+        policy = _resolve_qnn_policy(jdata)
     input_json.write_text(json.dumps(jdata), encoding="utf-8")
 
     cnn = normalized_input(
@@ -124,19 +138,17 @@ def test_normalized_input_from_apumd_block_only(tmp_path: Path):
         str(tmp_path / "cnn/config.npy"),
         str(tmp_path / "cnn/weight.npy"),
         str(tmp_path / "cnn/map.npy"),
+        qnn_policy=policy,
     )
-    # TF semantics: the user learning rate is kept unless apumd.qnn_start_lr is set.
-    assert qnn["learning_rate"]["start_lr"] == 1e-3
-    assert qnn["learning_rate"]["stop_lr"] == 3e-8
+    assert qnn["learning_rate"] == {
+        "type": "exp",
+        "start_lr": start_lr,
+        "stop_lr": stop_lr,
+        "decay_steps": 2500,
+    }
 
 
 def test_make_qnn_step0_input(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            _make_qnn_step0_input,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
 
     j = {
         "learning_rate": {

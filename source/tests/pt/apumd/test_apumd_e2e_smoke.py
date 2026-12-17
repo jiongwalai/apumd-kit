@@ -18,18 +18,9 @@ import pytest
 
 pytest.importorskip("torch")
 
-import torch
-
 from deepmd.pt.apumd.entrypoints.train import (
     train_apumd,
 )
-
-# source/tests/pt/__init__.py pins the default device to an invalid cuda ordinal
-# on purpose; this pipeline creates tensors without an explicit device.
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DATA = REPO_ROOT / "examples" / "nvnmd" / "data"

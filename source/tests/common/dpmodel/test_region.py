@@ -51,3 +51,18 @@ class TestRegion(unittest.TestCase):
                 np.testing.assert_allclose(
                     dists[ii][jj], expected, rtol=self.prec, atol=self.prec
                 )
+
+    def test_to_face_dist_array_api_strict(self) -> None:
+        import array_api_strict as xp
+
+        for shape in ((3, 3), (1, 3, 3), (4, 5, 3, 3)):
+            with self.subTest(shape=shape):
+                cells = np.broadcast_to(self.cell[0, 0], shape)
+                result = to_face_distance(xp.asarray(cells))
+                self.assertEqual(result.shape, (*shape[:-2], 3))
+                np.testing.assert_allclose(
+                    np.asarray(result),
+                    to_face_distance(cells),
+                    rtol=self.prec,
+                    atol=self.prec,
+                )
