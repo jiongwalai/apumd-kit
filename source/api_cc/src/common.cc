@@ -1073,13 +1073,14 @@ void deepmd::select_map(typename std::vector<VT>::iterator out,
                         const int& nframes,
                         const int& nall1,
                         const int& nall2) {
+  const typename std::vector<VT>::difference_type width = stride;
   for (int kk = 0; kk < nframes; ++kk) {
     for (int ii = 0; ii < idx_map.size(); ++ii) {
       if (idx_map[ii] >= 0) {
         int to_ii = idx_map[ii];
         for (int dd = 0; dd < stride; ++dd) {
-          *(out + kk * nall1 * stride + to_ii * stride + dd) =
-              *(in + kk * nall2 * stride + ii * stride + dd);
+          *(out + width * kk * nall1 + width * to_ii + dd) =
+              *(in + width * kk * nall2 + width * ii + dd);
         }
       }
     }
@@ -1115,11 +1116,12 @@ void deepmd::select_map_inv(typename std::vector<VT>::iterator out,
                             const typename std::vector<VT>::const_iterator in,
                             const std::vector<int>& idx_map,
                             const int& stride) {
+  const typename std::vector<VT>::difference_type width = stride;
   for (int ii = 0; ii < idx_map.size(); ++ii) {
     if (idx_map[ii] >= 0) {
       int from_ii = idx_map[ii];
       for (int dd = 0; dd < stride; ++dd) {
-        *(out + ii * stride + dd) = *(in + from_ii * stride + dd);
+        *(out + ii * width + dd) = *(in + from_ii * width + dd);
       }
     }
   }
