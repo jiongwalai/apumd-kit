@@ -8,6 +8,9 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
+# Callers may pass None explicitly for a missing optional file.
+_MISSING = object()
+
 
 class Fio:
     r"""Basic class for FIO."""
@@ -60,7 +63,7 @@ class FioDic:
     def __init__(self) -> None:
         pass
 
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=_MISSING):
         if file_name.endswith(".json"):
             return FioJsonDic().load(file_name, default_value)
         elif file_name.endswith(".npy"):
@@ -107,14 +110,14 @@ class FioNpyDic:
     def __init__(self) -> None:
         pass
 
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=_MISSING):
         if Fio().exits(file_name):
             log.info(f"load {file_name}")
             dat = np.load(file_name, allow_pickle=True)[0]
             return dat
         else:
             log.warning(f"can not find {file_name}")
-            return default_value
+            return {} if default_value is _MISSING else default_value
 
     def save(self, file_name="", dic={}) -> None:
         Fio().create_file_path(file_name)
@@ -127,7 +130,7 @@ class FioJsonDic:
     def __init__(self) -> None:
         pass
 
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=_MISSING):
         r"""Load .json file into dict."""
         if Fio().exits(file_name):
             log.info(f"load {file_name}")
@@ -137,7 +140,7 @@ class FioJsonDic:
             return dat
         else:
             log.warning(f"can not find {file_name}")
-            return default_value
+            return {} if default_value is _MISSING else default_value
 
     def save(self, file_name="", dic={}) -> None:
         r"""Save dict into .json file."""
@@ -185,7 +188,7 @@ class FioTxt:
     def __init__(self) -> None:
         pass
 
-    def load(self, file_name="", default_value=[]):
+    def load(self, file_name="", default_value=_MISSING):
         r"""Load .txt file into string list."""
         if Fio().exits(file_name):
             log.info(f"load {file_name}")
@@ -195,7 +198,7 @@ class FioTxt:
             return dat
         else:
             log.info(f"can not find {file_name}")
-            return default_value
+            return [] if default_value is _MISSING else default_value
 
     def save(self, file_name: str = "", data: list = []) -> None:
         r"""Save string list into .txt file."""

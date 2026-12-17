@@ -6,15 +6,6 @@ from typing import (
     Any,
 )
 
-from deepmd.tf.entrypoints.freeze import (
-    freeze,
-)
-from deepmd.tf.entrypoints.train import (
-    train,
-)
-from deepmd.tf.env import (
-    tf,
-)
 from deepmd.tf.apumd.data.data import (
     jdata_deepmd_input_tmp,
 )
@@ -24,15 +15,25 @@ from deepmd.tf.apumd.entrypoints.mapt import (
 from deepmd.tf.apumd.entrypoints.wrap import (
     wrap,
 )
+from deepmd.tf.entrypoints.freeze import (
+    freeze,
+)
+from deepmd.tf.entrypoints.train import (
+    train,
+)
+from deepmd.tf.env import (
+    tf,
+)
+from deepmd.utils.argcheck_apumd import (
+    ZBL_MODEL_KEYS,
+    validate_apumd_target_type_map,
+)
+
 from deepmd.tf.apumd.utils.config import (
     apumd_cfg,
 )
 from deepmd.tf.apumd.utils.fio import (
     FioDic,
-)
-from deepmd.utils.argcheck_apumd import (
-    ZBL_MODEL_KEYS,
-    validate_apumd_target_type_map,
 )
 
 log = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ jdata_cmd_freeze = {
 def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> str:
     r"""Normalize a input script file for continuous neural network."""
     f = FioDic()
-    jdata = f.load(fn, jdata_deepmd_input_tmp)
+    jdata = f.load(fn, copy.deepcopy(jdata_deepmd_input_tmp))
     # apumd
     jdata_apumd = copy.deepcopy(jdata_deepmd_input_tmp["apumd"])
     jdata_apumd["enable"] = True

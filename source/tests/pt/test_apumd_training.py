@@ -10,10 +10,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-
 from deepmd.pt.apumd.entrypoints.freeze import (
     save_weight_pt,
 )
+from deepmd.pt.apumd.entrypoints.train import (
+    _make_qnn_step0_input,
+    normalized_input,
+    normalized_input_qnn,
+)
+
 from deepmd.pt.apumd.entrypoints.mapt import (
     MapTable,
 )
@@ -62,13 +67,6 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
 
 
 def test_normalized_input_from_apumd_block_only(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            normalized_input,
-            normalized_input_qnn,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
     input_json = tmp_path / "train.json"
     # The model is derived from the apumd block; model.* is ignored (B3).
     jdata = {
@@ -131,12 +129,6 @@ def test_normalized_input_from_apumd_block_only(tmp_path: Path):
 
 
 def test_make_qnn_step0_input(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            _make_qnn_step0_input,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
 
     j = {
         "learning_rate": {

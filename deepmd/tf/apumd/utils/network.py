@@ -2,20 +2,20 @@
 import logging
 
 import numpy as np
-
+from deepmd.tf.apumd.utils.weight import (
+    get_constant_initializer,
+)
 from deepmd.tf.env import (
     GLOBAL_TF_FLOAT_PRECISION,
     op_module,
     tf,
 )
-from deepmd.tf.apumd.utils.config import (
-    get_device_config,
-)
-from deepmd.tf.apumd.utils.weight import (
-    get_constant_initializer,
-)
 from deepmd.tf.utils.network import (
     variable_summaries,
+)
+
+from deepmd.tf.apumd.utils.config import (
+    get_device_config,
 )
 
 log = logging.getLogger(__name__)
@@ -51,9 +51,7 @@ def matmul3_qq(a, b, nbit):
     a = tf.reshape(a, [-1, sh_a[1], 1, sh_a[2]])
     b = tf.reshape(tf.transpose(b, [0, 2, 1]), [-1, 1, sh_b[2], sh_b[1]])
     y = a * b
-    if nbit == -1:
-        y = y
-    else:
+    if nbit != -1:
         y = qf(y, nbit)
     y = tf.reduce_sum(y, axis=3)
     return y
