@@ -5,7 +5,9 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "common.h"
 #include "neighbor_list.h"
 
 namespace deepmd {
@@ -61,6 +63,42 @@ inline void build_comm_dict(torch::Dict<std::string, torch::Tensor>& comm_dict,
   comm_dict.insert_or_assign("send_num", sendnum_tensor);
   comm_dict.insert_or_assign("recv_num", recvnum_tensor);
   comm_dict.insert_or_assign("communicator", communicator_tensor);
+}
+
+/**
+ * @brief Build comm_dict with sendlist remapping for virtual (NULL-type) atoms.
+ *
+ * Calls remap_comm_sendlist() to remap indices through fwd_map, then
+ * build_comm_dict() to create tensors. Backend-specific entries (e.g.
+ * has_spin) should be added by the caller after this function returns.
+ *
+ * @param[out] comm_dict The communication dictionary to populate.
+ * @param[in] lmp_list The LAMMPS neighbor list containing communication info.
+ * @param[in] fwd_map Map from original atom index to real-atom index (-1 for
+ *            virtual atoms).
+ * @param[out] remapped_sendlist Storage for remapped send lists (kept alive for
+ *             tensor lifetime).
+ * @param[out] remapped_sendlist_ptrs Pointer array into remapped_sendlist.
+ * @param[out] remapped_sendnum Remapped send counts per swap.
+ * @param[out] remapped_recvnum Remapped recv counts per swap.
+ */
+inline void build_comm_dict_with_virtual_atoms(
+    torch::Dict<std::string, torch::Tensor>& comm_dict,
+    const InputNlist& lmp_list,
+    const std::vector<int>& fwd_map,
+    std::vector<std::vector<int>>& remapped_sendlist,
+    std::vector<int*>& remapped_sendlist_ptrs,
+    std::vector<int>& remapped_sendnum,
+    std::vector<int>& remapped_recvnum) {
+  remap_comm_sendlist(remapped_sendlist, remapped_sendnum, remapped_recvnum,
+                      lmp_list, fwd_map);
+  int nswap = lmp_list.nswap;
+  remapped_sendlist_ptrs.resize(nswap);
+  for (int s = 0; s < nswap; ++s) {
+    remapped_sendlist_ptrs[s] = remapped_sendlist[s].data();
+  }
+  build_comm_dict(comm_dict, lmp_list, remapped_sendlist_ptrs.data(),
+                  remapped_sendnum.data(), remapped_recvnum.data());
 }
 
 }  // namespace deepmd
