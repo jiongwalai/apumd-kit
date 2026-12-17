@@ -532,7 +532,7 @@ class TestNonBucketWidthP3(unittest.TestCase):
         self.assertEqual((width, ng), (self.WIDTH, self.NG))
         self.assertEqual(table.shape, (10, self.WIDTH * 6))
         self.assertEqual(gate.shape, (9, self.WIDTH))
-        self.assertTrue(torch.count_nonzero(table[:, self.NG * 6 :]) == 0)
+        self.assertEqual(torch.count_nonzero(table[:, self.NG * 6 :]).item(), 0)
         weight = (
             torch.arange(1, (self.NG * axis + tebd) + 1, device=torch.device("cpu"))
             .float()
@@ -541,8 +541,8 @@ class TestNonBucketWidthP3(unittest.TestCase):
         padded = padded_first_fitting_weight(weight, self.NG, self.WIDTH, axis, True)
         self.assertEqual(padded.shape[0], self.WIDTH * axis + tebd)
         self.assertTrue(torch.equal(padded[: self.NG * axis], weight[: self.NG * axis]))
-        self.assertTrue(
-            torch.count_nonzero(padded[self.NG * axis : self.WIDTH * axis]) == 0
+        self.assertEqual(
+            torch.count_nonzero(padded[self.NG * axis : self.WIDTH * axis]).item(), 0
         )
         self.assertTrue(
             torch.equal(padded[self.WIDTH * axis :], weight[self.NG * axis :])

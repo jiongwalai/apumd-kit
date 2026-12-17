@@ -5,18 +5,11 @@ import logging
 
 import numpy as np
 import torch
-
 from deepmd.pt.apumd.data.data import (
     jdata_deepmd_input,
 )
-from deepmd.pt.apumd.utils.config import (
-    apumd_cfg,
-)
 from deepmd.pt.apumd.utils.encode import (
     Encode,
-)
-from deepmd.pt.apumd.utils.fio import (
-    FioBin,
 )
 from deepmd.pt.apumd.utils.network import (
     map_flt_apumd,
@@ -29,6 +22,13 @@ from deepmd.pt.apumd.utils.pack import (
 from deepmd.pt.apumd.utils.weight import (
     get_fitnet_weight,
     get_type_weight,
+)
+
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
+)
+from deepmd.pt.apumd.utils.fio import (
+    FioBin,
 )
 
 log = logging.getLogger(__name__)
@@ -283,9 +283,8 @@ class Wrap:
         nbit = apumd_cfg.nbit
         ctrl = apumd_cfg.ctrl
 
-        if apumd_cfg.version == 1:
-            ntype = 1
-            ntype_max = 1
+        ntype = 1
+        ntype_max = 1
 
         nlayer_fit = fitn["nlayer_fit"]
         NNODE_FITS = fitn["NNODE_FITS"]
@@ -409,6 +408,11 @@ class Wrap:
         return NRs, NCs, WRs, WCs
 
     def wrap_map(self):
+        if apumd_cfg.version != 1:
+            raise ValueError(
+                "APUMD device package generation only supports VERSION=1 "
+                f"(got {apumd_cfg.version})"
+            )
         dscp = apumd_cfg.dscp
         maps = apumd_cfg.map
         nbit = apumd_cfg.nbit
@@ -417,9 +421,8 @@ class Wrap:
         NBIT_FLTE = nbit["NBIT_FLTE"]
         NBIT_FLTF = nbit["NBIT_FLTF"]
 
-        if apumd_cfg.version == 1:
-            ntype = 1
-            ntype_max = 1
+        ntype = 1
+        ntype_max = 1
 
         e = Encode()
         swts = []

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import logging
 import platform
 from ctypes import (
     CDLL,
@@ -17,6 +18,8 @@ from deepmd.env import (
     GLOBAL_CONFIG,
     SHARED_LIB_DIR,
 )
+
+log = logging.getLogger(__name__)
 
 
 def load_library(module_name: str) -> bool:
@@ -134,22 +137,31 @@ if GLOBAL_CONFIG.get("cibuildwheel", "0") == "1" and platform.system() in (
 ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
 
 
+# The APUMD network selects one backend for all of these operations.
+_APUMD_REQUIRED_OPS = (
+    "add",
+    "copy",
+    "dotmul",
+    "flt",
+    "map_flt",
+    "matmul_fitnet",
+    "matmul_flt",
+    "matmul_flt2fix",
+    "mul",
+    "quantize",
+    "tanh4",
+)
+
+
 def _apumd_op_registered() -> bool:
-    """Whether the loaded library really registered the APUMD kernels.
+    """Check every native operator before enabling APUMD dispatch.
 
-    ``torch.ops`` creates a namespace on first attribute access, so
-    ``hasattr(torch.ops, "deepmd_apumd")`` is true even when the loaded
-    ``libdeepmd_apumd_pt`` predates the APUMD kernels.  Probe a real op instead,
-    otherwise every call fails with ``AttributeError`` rather than falling back
-    to the pure-torch implementation.
+    Torch creates namespaces on demand. An older library can also register
+    a subset of the operations used by the network.
     """
-    return hasattr(torch.ops.deepmd_apumd, "flt")
+    namespace = torch.ops.deepmd_apumd
+    return all(hasattr(namespace, name) for name in _APUMD_REQUIRED_OPS)
 
-
-try:
-    ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
-except (ValueError, RuntimeError):
-    ENABLE_CUSTOMIZED_OP = False
 
 ENABLE_KERNELS_CUDA_OP = False
 if ENABLE_CUSTOMIZED_OP:
@@ -161,8 +173,8 @@ try:
     if _apumd_lib.is_file():
         torch.ops.load_library(str(_apumd_lib))
         ENABLE_APUMD_CXX_OP = _apumd_op_registered()
-except Exception:
-    pass
+except (OSError, RuntimeError) as exc:
+    log.warning("Failed to load optional APUMD library libdeepmd_apumd_pt.so: %s", exc)
 if not ENABLE_APUMD_CXX_OP and ENABLE_CUSTOMIZED_OP:
     ENABLE_APUMD_CXX_OP = _apumd_op_registered()
 

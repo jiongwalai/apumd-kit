@@ -59,9 +59,7 @@ def matmul3_qq(a: tf.Tensor, b: tf.Tensor, nbit: int) -> tf.Tensor:
     a = tf.reshape(a, [-1, sh_a[1], 1, sh_a[2]])
     b = tf.reshape(tf.transpose(b, [0, 2, 1]), [-1, 1, sh_b[2], sh_b[1]])
     y = a * b
-    if nbit == -1:
-        y = y
-    else:
+    if nbit != -1:
         y = qf(y, nbit)
     y = tf.reduce_sum(y, axis=3)
     return y

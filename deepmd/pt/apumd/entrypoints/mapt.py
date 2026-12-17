@@ -12,19 +12,12 @@ import os
 
 import numpy as np
 import torch
-
 from deepmd.pt.apumd.data.data import (
     jdata_deepmd_input,
     jdata_sys,
 )
-from deepmd.pt.apumd.utils.config import (
-    apumd_cfg,
-)
 from deepmd.pt.apumd.utils.dmin import (
     clamp_min_dist,
-)
-from deepmd.pt.apumd.utils.fio import (
-    FioDic,
 )
 from deepmd.pt.apumd.utils.network import (
     map_flt_apumd,
@@ -36,7 +29,19 @@ from deepmd.pt.apumd.utils.weight import (
     get_type_embedding_weight,
 )
 
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
+)
+from deepmd.pt.apumd.utils.fio import (
+    FioDic,
+)
+
 log = logging.getLogger(__name__)
+
+
+def _require_version_one() -> None:
+    if apumd_cfg.version != 1:
+        raise ValueError(f"APUMD mapping requires VERSION=1 (got {apumd_cfg.version})")
 
 
 class MapTable:
@@ -131,17 +136,16 @@ class MapTable:
             self.shift_Gs = 0
             self.shift_Gt = 0
 
+        _require_version_one()
         M = apumd_cfg.dscp["M1"]
-        if apumd_cfg.version == 1:
-            ndim = 1
+        ndim = 1
 
         dic_u2s, dic_u2s_ref = self.run_u2s()
         dic_s2g, dic_s2g_ref = self.run_s2g(
             with_reference=jdata_sys.get("debug", False)
         )
-        if apumd_cfg.version == 1:
-            dic_t2g = self.run_t2g()
-            dic_std = self.build_davg_dstd()
+        dic_t2g = self.run_t2g()
+        dic_std = self.build_davg_dstd()
 
         dic_map1 = {}
         u = np.reshape(dic_u2s["u"], [-1])
@@ -190,13 +194,12 @@ class MapTable:
             M,
         )
 
-        if apumd_cfg.version == 1:
-            dic_map3 = {}
-            dic_map3["t_ebd"] = dic_t2g["t_ebd"]
-            dic_map3["gt"] = dic_t2g["gt"]
-            dic_map4 = {}
-            dic_map4["davg_opp"] = dic_std["davg_opp"]
-            dic_map4["dstd_inv"] = dic_std["dstd_inv"]
+        dic_map3 = {}
+        dic_map3["t_ebd"] = dic_t2g["t_ebd"]
+        dic_map3["gt"] = dic_t2g["gt"]
+        dic_map4 = {}
+        dic_map4["davg_opp"] = dic_std["davg_opp"]
+        dic_map4["dstd_inv"] = dic_std["dstd_inv"]
 
         if jdata_sys.get("debug", False):
             dic_u2s_prd = self.mapping(dic_u2s_ref["u"], dic_map1, cfg_u2s)
@@ -209,9 +212,8 @@ class MapTable:
         self.map["cfg_s2g"] = cfg_s2g
         self.map.update(dic_map1)
         self.map.update(dic_map2)
-        if apumd_cfg.version == 1:
-            self.map.update(dic_map3)
-            self.map.update(dic_map4)
+        self.map.update(dic_map3)
+        self.map.update(dic_map4)
 
         FioDic().save(self.map_file, self.map)
         log.info("APUMD: finish building mapping table")
@@ -440,8 +442,8 @@ class MapTable:
 
     def build_u2s_grad(self) -> dict:
         r"""Build u2s graph with gradients."""
-        if apumd_cfg.version == 1:
-            ndim = 1
+        _require_version_one()
+        ndim = 1
 
         dic_ph = {}
         dic_ph["u"] = torch.zeros(1, 1, dtype=torch.float64, requires_grad=True)
@@ -459,8 +461,8 @@ class MapTable:
 
     def run_u2s(self) -> tuple[dict, dict]:
         r"""Run u2s graph to get mapping table values."""
-        if apumd_cfg.version == 1:
-            ndim = 1
+        _require_version_one()
+        ndim = 1
         avg, std = get_normalize(apumd_cfg.weight)
         avg = np.float64(avg)
         std = np.float64(std)
@@ -565,8 +567,8 @@ class MapTable:
 
     def build_s2g(self, s: torch.Tensor) -> list[torch.Tensor]:
         r"""Build s->G embedding from switch function s."""
-        if apumd_cfg.version == 1:
-            ntype = 1
+        _require_version_one()
+        ntype = 1
 
         xyz_scatters = []
         for tt2 in range(ntype):
@@ -577,10 +579,10 @@ class MapTable:
 
     def build_s2g_grad(self) -> dict:
         r"""Build s2g graph with gradients."""
+        _require_version_one()
         M1 = apumd_cfg.dscp["M1"]
-        if apumd_cfg.version == 1:
-            ndim = 1
-            shift = self.shift_Gs
+        ndim = 1
+        shift = self.shift_Gs
 
         dic_ph = {}
         dic_ph["s"] = torch.zeros(1, 1, dtype=torch.float64, requires_grad=True)

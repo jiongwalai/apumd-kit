@@ -297,7 +297,7 @@ def _low_rank_freeze_report(desc: Any) -> None:
     global _low_rank_reported
     if _low_rank_reported:
         return
-    _low_rank_reported = True
+    import logging
     import os
 
     if os.environ.get("DP_COMPRESS_LOW_RANK_REPORT", "") != "1":
@@ -307,6 +307,8 @@ def _low_rank_freeze_report(desc: Any) -> None:
     )
 
     report = low_rank_radial_analysis(desc.compress_data[0])
+    logging.getLogger(__name__).info("DPA1 low-rank radial analysis: %s", report)
+    _low_rank_reported = True
 
 
 def _resolve_force_route(graph: Any, do_atomic_virial: bool) -> str:

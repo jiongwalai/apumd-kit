@@ -12,21 +12,24 @@ from contextvars import (
 )
 
 import numpy as np
-
 from deepmd.tf.apumd.data.data import (
     APUMD_CITATION,
     APUMD_WELCOME,
     jdata_config_tmp,
     jdata_deepmd_input_tmp,
 )
-from deepmd.tf.apumd.utils.fio import (
-    FioDic,
-)
 from deepmd.tf.apumd.utils.op import (
     r2s,
 )
 from deepmd.utils.argcheck_apumd import (
     validate_apumd_target_type_map,
+)
+
+from deepmd.tf.apumd.utils.fio import (
+    FioDic,
+)
+from deepmd.utils.apumd_version import (
+    VERSION_PARAMS,
 )
 
 log = logging.getLogger(__name__)
@@ -448,49 +451,15 @@ class ApumdConfig:
         1.1.2.0 NI=256, M1=32, FIT_NODE=128
         1.1.3.0 NI=128, M1=64, FIT_NODE=256
         1.1.4.0 NI=256, M1=64, FIT_NODE=256
-        1.1.5.0 NI=256, M1=64, FIT_NODE=128
+        1.1.5.0 NI=128, M1=64, FIT_NODE=128
         FittingNetNodes=FIT_NODE-FIT_NODE-FIT_NODE-1
         """
+        if version not in VERSION_PARAMS:
+            raise ValueError(f"Unsupported APUMD version: {version}")
+        M1, FIT_NODE, MAX_NNEI, NSTDM = VERSION_PARAMS[version]
+        _, VERSION, SUB_VERSION, PATCH_VERSION = [int(v) for v in version.split(".")]
+        NSTDM_M1 = M1
         jdata = copy.deepcopy(jdata_config_tmp)
-        if version not in "1.1.1.0,1.1.2.0,1.1.3.0,1.1.4.0,1.1.5.0".split(","):
-            log.error("Your setting is invaild!")
-            exit()
-            return jdata
-        # modify according to version
-        fioObj = FioDic()
-        DEVICE, VERSION, SUB_VERSION, PATCH_VERSION = [
-            int(v) for v in version.split(".")
-        ]
-        if version == "1.1.1.0":
-            M1 = 32
-            FIT_NODE = 128
-            MAX_NNEI = 128
-            NSTDM = 32
-            NSTDM_M1 = M1
-        if version == "1.1.2.0":
-            M1 = 32
-            FIT_NODE = 128
-            MAX_NNEI = 256
-            NSTDM = 64
-            NSTDM_M1 = M1
-        if version == "1.1.3.0":
-            M1 = 64
-            FIT_NODE = 256
-            MAX_NNEI = 128
-            NSTDM = 64
-            NSTDM_M1 = M1
-        if version == "1.1.4.0":
-            M1 = 64
-            FIT_NODE = 256
-            MAX_NNEI = 256
-            NSTDM = 128
-            NSTDM_M1 = M1
-        if version == "1.1.5.0":
-            M1 = 64
-            FIT_NODE = 128
-            MAX_NNEI = 128
-            NSTDM = 64
-            NSTDM_M1 = M1
         jdata["dscp"]["sel"] = MAX_NNEI
         jdata["dscp"]["NI"] = MAX_NNEI
         # jdata['dscp']['neuron'] = [M1//4, M1//2, M1]

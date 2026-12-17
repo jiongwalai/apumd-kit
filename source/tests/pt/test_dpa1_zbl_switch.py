@@ -62,13 +62,6 @@ from deepmd.pt_expt.utils.canonical_graph import (
     neighbor_graph_from_canonical,
 )
 
-# source/tests/pt/__init__.py pins the default device to an invalid cuda ordinal
-# on purpose; the references here build their tensors without an explicit device.
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
-
 TYPE_MAP = ["a", "b"]
 RCUT = 4.0
 SW_RMIN = 1.0
@@ -129,6 +122,13 @@ if _cuda_available() and os.path.isfile(_library()):
 
 
 _definitions: list[torch.library.Library] = []
+
+
+@pytest.fixture(autouse=True)
+def _cpu_references():
+    """Keep the default device for reference tensors local to each test."""
+    with torch.device("cpu"):
+        yield
 
 
 @pytest.fixture(scope="module", autouse=True)
