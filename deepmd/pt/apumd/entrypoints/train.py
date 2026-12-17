@@ -682,7 +682,9 @@ def _wait_for_json_field(
                 d = d[k]
             if d == expected_value:
                 return
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError):
+            # Another rank may still be writing this JSON document. Use the
+            # same deadline and polling interval as for a stale value.
             pass
         if time.monotonic() > deadline:
             raise TimeoutError(

@@ -983,9 +983,9 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   // we always forget it!
   atom_energy.resize(static_cast<size_t>(nframes) * nall_real, 0.0);
 
-  force_.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  atom_energy_.resize(static_cast<size_t>(nframes) * fwd_map.size());
-  atom_virial_.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+  force_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
+  atom_energy_.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+  atom_virial_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
   select_map<VALUETYPE>(force_, force, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   select_map<VALUETYPE>(atom_energy_, atom_energy, bkw_map, 1, nframes,
@@ -1187,9 +1187,9 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   // we always forget it!
   atom_energy.resize(static_cast<size_t>(nframes) * nall_real, 0.0);
 
-  force_.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  atom_energy_.resize(static_cast<size_t>(nframes) * fwd_map.size());
-  atom_virial_.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+  force_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
+  atom_energy_.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+  atom_virial_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
   select_map<VALUETYPE>(force_, force, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   select_map<VALUETYPE>(atom_energy_, atom_energy, bkw_map, 1, nframes,
