@@ -743,9 +743,9 @@ void DeepPotTF::compute(ENERGYVTYPE& dener,
   }
 
   // bkw map
-  dforce_.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  datom_energy_.resize(static_cast<size_t>(nframes) * fwd_map.size());
-  datom_virial_.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+  dforce_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
+  datom_energy_.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+  datom_virial_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
   select_map<VALUETYPE>(dforce_, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   select_map<VALUETYPE>(datom_energy_, datom_energy, bkw_map, 1, nframes,
@@ -845,7 +845,7 @@ void DeepPotTF::compute_mixed_type(ENERGYVTYPE& dener,
   std::vector<std::pair<std::string, Tensor>> input_tensors;
 
   if (dtype == tensorflow::DT_DOUBLE) {
-    int nloc = session_input_tensors_mixed_type<double>(
+    session_input_tensors_mixed_type<double>(
         input_tensors, nframes, dcoord_, ntypes, datype_, dbox, cell_size,
         fparam, aparam, atommap, "", aparam_nall);
     if (atomic) {
@@ -856,7 +856,7 @@ void DeepPotTF::compute_mixed_type(ENERGYVTYPE& dener,
                         atommap, nframes);
     }
   } else {
-    int nloc = session_input_tensors_mixed_type<float>(
+    session_input_tensors_mixed_type<float>(
         input_tensors, nframes, dcoord_, ntypes, datype_, dbox, cell_size,
         fparam, aparam, atommap, "", aparam_nall);
     if (atomic) {

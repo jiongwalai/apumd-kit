@@ -162,6 +162,8 @@ class GeneralFitting(Fitting):
         self.numb_fparam = numb_fparam
         self.numb_aparam = numb_aparam
         self.dim_case_embd = dim_case_embd
+        if default_fparam is not None:
+            raise ValueError("default_fparam is not supported in PaddlePaddle.")
         self.default_fparam = default_fparam
         self.activation_function = activation_function
         self.precision = precision

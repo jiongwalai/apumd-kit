@@ -207,30 +207,6 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
     if (do_message_passing == 1 && nghost > 0) {
       throw deepmd::deepmd_exception(
           "(do_message_passing == 1 && nghost > 0) is not supported yet.");
-      // int nswap = lmp_list.nswap;
-      // auto sendproc_tensor = predictor_fl->GetInputHandle("sendproc");
-      // sendproc_tensor->Reshape({nswap});
-      // sendproc_tensor->CopyFromCpu(lmp_list.sendproc);
-      // auto recvproc_tensor = predictor_fl->GetInputHandle("recvproc");
-      // recvproc_tensor->Reshape({nswap});
-      // recvproc_tensor->CopyFromCpu(lmp_list.recvproc);
-      // auto firstrecv_tensor = predictor_fl->GetInputHandle("firstrecv");
-      // firstrecv_tensor->Reshape({nswap});
-      // firstrecv_tensor->CopyFromCpu(lmp_list.firstrecv);
-      // auto recvnum_tensor = predictor_fl->GetInputHandle("recvnum");
-      // recvnum_tensor->Reshape({nswap});
-      // recvnum_tensor->CopyFromCpu(lmp_list.recvnum);
-      // auto sendnum_tensor = predictor_fl->GetInputHandle("sendnum");
-      // sendnum_tensor->Reshape({nswap});
-      // sendnum_tensor->CopyFromCpu(lmp_list.sendnum);
-      // auto communicator_tensor =
-      // predictor_fl->GetInputHandle("communicator");
-      // communicator_tensor->Reshape({1});
-      // communicator_tensor->CopyFromCpu(static_cast<int*>(lmp_list.world));
-      // auto sendlist_tensor = predictor_fl->GetInputHandle("sendlist");
-
-      // int total_send =
-      //     std::accumulate(lmp_list.sendnum, lmp_list.sendnum + nswap, 0);
     }
     if (do_message_passing == 1 && nghost == 0) {
       throw deepmd::deepmd_exception(
@@ -250,9 +226,9 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   }
   std::unique_ptr<paddle_infer::Tensor> aparam_tensor;
   if (!aparam_.empty()) {
+    const int nparam = aparam_nall ? nall_real : nloc_real;
     aparam_tensor = predictor_fl->GetInputHandle("aparam");
-    aparam_tensor->Reshape(
-        {1, lmp_list.inum, static_cast<int>(aparam_.size()) / lmp_list.inum});
+    aparam_tensor->Reshape({1, nparam, daparam});
     aparam_tensor->CopyFromCpu((aparam_.data()));
   }
 
@@ -280,7 +256,7 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   virial_->CopyToCpu(virial.data());
 
   // bkw map
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
+  force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
   select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   if (atomic) {
@@ -291,8 +267,8 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
     atom_energy_->CopyToCpu(datom_energy.data());
     datom_virial.resize(numel(*atom_virial_));
     atom_virial_->CopyToCpu(datom_virial.data());
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+    atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+    atom_virial.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);
     select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,

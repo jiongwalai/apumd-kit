@@ -44,6 +44,28 @@ TEST_F(TestDeepPotJAXInputs, ZeroesReusedOutputsWhenAllLocalAtomsAreExcluded) {
   }
 }
 
+TEST_F(TestDeepPotJAXInputs, ClearsExcludedOutputsAcrossFrames) {
+  const std::vector<int> type = {0, 2, 1, 1};
+  const std::vector<double> coord = {0, 0, 0, 5, 5, 5, 0.9, 0, 0, -0.3, 0.9, 0,
+                                     0, 0, 0, 5, 5, 5, 1.1, 0, 0, -0.3, 0.9, 0};
+  const size_t size = 2 * type.size();
+  std::vector<double> box, energy, virial, force(size * 3, 1.0),
+      atom_energy(size, 1.0), atom_virial(size * 9, 1.0);
+  dp.compute(energy, force, virial, atom_energy, atom_virial, coord, type, box);
+  ASSERT_EQ(force.size(), size * 3);
+  ASSERT_EQ(atom_energy.size(), size);
+  ASSERT_EQ(atom_virial.size(), size * 9);
+  for (size_t ii = 1; ii < size; ii += type.size()) {
+    EXPECT_EQ(atom_energy[ii], 0.0);
+    for (int dd = 0; dd < 3; ++dd) {
+      EXPECT_EQ(force[ii * 3 + dd], 0.0);
+    }
+    for (int dd = 0; dd < 9; ++dd) {
+      EXPECT_EQ(atom_virial[ii * 9 + dd], 0.0);
+    }
+  }
+}
+
 TEST_F(TestDeepPotJAXInputs, BroadcastsTypesAcrossFrames) {
   std::vector<int> type = {0, 1, 1};
   std::vector<double> coord = {0, 0, 0, 0.9, 0, 0, -0.3, 0.9, 0,

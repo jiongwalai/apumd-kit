@@ -130,10 +130,12 @@ class DeepEval(DeepEvalBackend):
                         ] = state_dict[item].clone()
                 state_dict = state_dict_head
             model = get_model(self.input_param).to(DEVICE)
-            if not self.input_param.get("hessian_mode"):
-                model = torch.jit.script(model)
+            # Load before scripting so descriptor hooks can discard derived
+            # buffers. TorchScript treats non-persistent buffers as state.
             self.dp = ModelWrapper(model)
             self.dp.load_state_dict(state_dict)
+            if not self.input_param.get("hessian_mode"):
+                self.dp.model["Default"] = torch.jit.script(model)
         elif str(self.model_path).endswith(".pth"):
             model = torch.jit.load(model_file, map_location=env.DEVICE)
             self.dp = ModelWrapper(model)

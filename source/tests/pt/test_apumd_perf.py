@@ -46,7 +46,7 @@ def _build_time(conda: str, backend: str, output: Path) -> float:
     for line in result.stdout.splitlines():
         if line.startswith("map_seconds="):
             return float(line.split("=", 1)[1])
-    pytest.fail(f"Missing {backend} mapping time in output: {result.stdout}")
+    raise AssertionError(f"Missing {backend} mapping time in output: {result.stdout}")
 
 
 def test_mapt_build_perf_ratio_pt_vs_tf(tmp_path: Path):

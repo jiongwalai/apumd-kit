@@ -80,6 +80,7 @@ def get_filter_weight(weights: int, spe_j: int, layer_l: int):
         key = f"filter_type_all.idt_{layer_l}"
         idt = get_weight(weights, key)
         return weight, bias, idt
+    return None
 
 
 def get_filter_type_weight(weights: dict, layer_l: int):
@@ -147,6 +148,7 @@ def get_fitnet_weight(weights: dict, spe_i: int, layer_l: int, nlayer: int = 10)
             key = f"layer_{layer_l}.idt"
             idt = get_weight(weights, key)
         return weight, bias, idt
+    return None
 
 
 def get_type_weight(weights: dict, layer_l: int):

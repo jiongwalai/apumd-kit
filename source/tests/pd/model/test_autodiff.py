@@ -183,6 +183,14 @@ class TestEnergyModelSeAForce(unittest.TestCase, ForceTest):
         self.model = get_model(model_params).to(env.DEVICE)
 
 
+class TestEnergyModelSeATwoSidedForce(unittest.TestCase, ForceTest):
+    def setUp(self) -> None:
+        model_params = copy.deepcopy(model_se_e2_a)
+        model_params["descriptor"]["type_one_side"] = False
+        self.type_split = False
+        self.model = get_model(model_params).to(env.DEVICE)
+
+
 class TestEnergyModelSeAVirial(unittest.TestCase, VirialTest):
     def setUp(self) -> None:
         model_params = copy.deepcopy(model_se_e2_a)

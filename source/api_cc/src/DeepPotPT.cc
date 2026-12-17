@@ -156,7 +156,8 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt32);
   auto int_option =
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64);
-  // select real atoms
+  // The external neighbor list describes one frame. Compact local and ghost
+  // atoms together so that coordinates and neighbor indices share an order.
   std::vector<VALUETYPE> dcoord, dforce, aparam_, datom_energy, datom_virial;
   std::vector<int> datype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
@@ -164,7 +165,6 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
-  int nloc = nall_real - nghost_real;
   int nframes = 1;
   std::vector<VALUETYPE> coord_wrapped = dcoord;
   at::Tensor coord_wrapped_Tensor =
@@ -173,6 +173,8 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   std::vector<std::int64_t> atype_64(datype.begin(), datype.end());
   at::Tensor atype_Tensor =
       torch::from_blob(atype_64.data(), {1, nall_real}, int_option).to(device);
+  // Rebuild the compact list and ghost mapping together. Both are reused
+  // until the caller supplies a fresh neighbor list (ago == 0).
   if (ago == 0) {
     nlist_data.copy_from_nlist(lmp_list, nall - nghost);
     nlist_data.shuffle_exclude_empty(fwd_map);
@@ -224,13 +226,11 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   }
   c10::optional<torch::Tensor> aparam_tensor;
   if (!aparam_.empty()) {
-    aparam_tensor =
-        torch::from_blob(
-            const_cast<VALUETYPE*>(aparam_.data()),
-            {1, lmp_list.inum,
-             static_cast<std::int64_t>(aparam_.size()) / lmp_list.inum},
-            options)
-            .to(device);
+    // Only models with aparam_nall expect rows for retained ghost atoms.
+    const int nparam = aparam_nall ? nall_real : nloc_real;
+    aparam_tensor = torch::from_blob(const_cast<VALUETYPE*>(aparam_.data()),
+                                     {1, nparam, daparam}, options)
+                        .to(device);
   }
   c10::Dict<c10::IValue, c10::IValue> outputs =
       (do_message_passing)
@@ -260,8 +260,9 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
                 cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
 
-  // bkw map
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
+  // Scatter back to the caller's atom order. Clear reused buffers first
+  // because excluded atoms have no entry in bkw_map.
+  force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
   select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   if (atomic) {
@@ -281,8 +282,8 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
     datom_virial.assign(
         cpu_atom_virial_.data_ptr<VALUETYPE>(),
         cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+    atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+    atom_virial.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);
     select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,

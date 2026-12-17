@@ -187,7 +187,7 @@ class NvnmdConfig:
             for s in jdata["sel"]:
                 if s > self.max_nnei:
                     log.error("The sel cannot be greater than the max_nnei")
-                    exit(1)
+                    raise SystemExit(1)
             jdata["NNODE_FEAS"] = [1] + jdata["neuron"]
             jdata["nlayer_fea"] = len(jdata["neuron"])
             jdata["same_net"] = 1 if jdata["type_one_side"] else 0
@@ -205,7 +205,7 @@ class NvnmdConfig:
             jdata["SEL"] = jdata["sel"]
             if jdata["sel"] > self.max_nnei:
                 log.error("The sel cannot be greater than the max_nnei")
-                exit(1)
+                raise SystemExit(1)
             jdata["NNODE_FEAS"] = [1] + jdata["neuron"]
             jdata["nlayer_fea"] = len(jdata["neuron"])
             jdata["same_net"] = 1 if jdata["type_one_side"] else 0
@@ -258,7 +258,8 @@ class NvnmdConfig:
 
     def init_nbit(self, jdata: dict, jdata_parent: dict = {}) -> dict:
         r"""Initialize members about quantification precision."""
-        Na = jdata_parent["size"]["Na"]
+        # Require both size fields, even though only NaX sets the list width.
+        _ = jdata_parent["size"]["Na"]
         NaX = jdata_parent["size"]["NaX"]
         ntype_max = jdata_parent["dscp"]["ntype_max"]
         NSEL = jdata_parent["ctrl"]["NSEL"]

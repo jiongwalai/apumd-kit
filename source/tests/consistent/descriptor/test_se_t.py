@@ -73,22 +73,10 @@ class TestSeT(CommonTest, DescriptorTest, unittest.TestCase):
 
     @property
     def skip_pt(self) -> bool:
-        (
-            resnet_dt,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         return CommonTest.skip_pt
 
     @property
     def skip_dp(self) -> bool:
-        (
-            resnet_dt,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         return CommonTest.skip_dp
 
     @property
@@ -145,12 +133,6 @@ class TestSeT(CommonTest, DescriptorTest, unittest.TestCase):
         )
         self.natoms = np.array([6, 6, 2, 4], dtype=np.int32)
         # TF se_e2_a type_one_side=False requires atype sorted
-        (
-            resnet_dt,
-            excluded_types,
-            precision,
-            env_protection,
-        ) = self.param
         idx = np.argsort(self.atype)
         self.atype = self.atype[idx]
         self.coords = self.coords.reshape(-1, 3)[idx].ravel()
