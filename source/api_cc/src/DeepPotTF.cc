@@ -857,7 +857,7 @@ void DeepPotTF::compute_mixed_type(ENERGYVTYPE& dener,
   std::vector<std::pair<std::string, Tensor>> input_tensors;
 
   if (dtype == tensorflow::DT_DOUBLE) {
-    int nloc = session_input_tensors_mixed_type<double>(
+    session_input_tensors_mixed_type<double>(
         input_tensors, nframes, dcoord_, ntypes, datype_, dbox, cell_size,
         fparam, aparam, atommap, "", aparam_nall);
     if (atomic) {
@@ -868,7 +868,7 @@ void DeepPotTF::compute_mixed_type(ENERGYVTYPE& dener,
                         atommap, nframes);
     }
   } else {
-    int nloc = session_input_tensors_mixed_type<float>(
+    session_input_tensors_mixed_type<float>(
         input_tensors, nframes, dcoord_, ntypes, datype_, dbox, cell_size,
         fparam, aparam, atommap, "", aparam_nall);
     if (atomic) {

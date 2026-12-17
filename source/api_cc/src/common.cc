@@ -550,13 +550,16 @@ int deepmd::session_input_tensors(
     const deepmd::AtomMap& atommap,
     const std::string scope,
     const bool aparam_nall) {
-  // if datype.size is 0, not clear nframes; but 1 is just ok
+  // With no atoms the coordinates cannot encode a frame count. Use one empty
+  // frame.
   int nframes = datype_.size() > 0 ? (dcoord_.size() / 3 / datype_.size()) : 1;
   int nall = datype_.size();
   int nloc = nall;
   assert(nall * 3 * nframes == dcoord_.size());
   bool b_pbc = (dbox.size() == nframes * 9);
 
+  // All frames share one type list. Sort once and broadcast those types
+  // while applying the same permutation to each frame's coordinates.
   std::vector<int> datype = atommap.get_type();
   std::vector<int> type_count(ntypes, 0);
   for (unsigned ii = 0; ii < datype.size(); ++ii) {
@@ -573,6 +576,8 @@ int deepmd::session_input_tensors(
   TensorShape box_shape;
   box_shape.AddDim(nframes);
   box_shape.AddDim(9);
+  // For an internally built neighbor list, a six-element mesh signals
+  // periodic boundaries and an empty mesh selects a nonperiodic system.
   TensorShape mesh_shape;
   if (b_pbc) {
     mesh_shape.AddDim(6);
@@ -616,13 +621,13 @@ int deepmd::session_input_tensors(
   std::vector<VALUETYPE> dcoord(dcoord_);
   atommap.forward<VALUETYPE>(dcoord.begin(), dcoord_.begin(), 3, nframes, nall);
   std::vector<VALUETYPE> aparam_(aparam__);
+  // An empty atom axis has no parameter rows or stride to compute.
   if ((aparam_nall ? nall : nloc) > 0) {
     atommap.forward<VALUETYPE>(
         aparam_.begin(), aparam__.begin(),
         aparam__.size() / nframes / (aparam_nall ? nall : nloc), nframes,
         (aparam_nall ? nall : nloc));
   }
-  // if == 0, aparam__.size should also be 0, so no need to forward
 
   for (int ii = 0; ii < nframes; ++ii) {
     for (int jj = 0; jj < nall * 3; ++jj) {
@@ -694,13 +699,16 @@ int deepmd::session_input_tensors(
     const int ago,
     const std::string scope,
     const bool aparam_nall) {
-  // if datype.size is 0, not clear nframes; but 1 is just ok
+  // With no atoms the coordinates cannot encode a frame count. Use one empty
+  // frame.
   int nframes = datype_.size() > 0 ? (dcoord_.size() / 3 / datype_.size()) : 1;
   int nall = datype_.size();
   int nloc = nall - nghost;
   assert(nall * 3 * nframes == dcoord_.size());
   assert(dbox.size() == nframes * 9);
 
+  // Only local atoms are sorted by type. Keep the ghost suffix in the
+  // order expected by the external neighbor list.
   std::vector<int> datype = atommap.get_type();
   std::vector<int> type_count(ntypes, 0);
   for (unsigned ii = 0; ii < datype.size(); ++ii) {
@@ -756,13 +764,13 @@ int deepmd::session_input_tensors(
   std::vector<VALUETYPE> dcoord(dcoord_);
   atommap.forward<VALUETYPE>(dcoord.begin(), dcoord_.begin(), 3, nframes, nall);
   std::vector<VALUETYPE> aparam_(aparam__);
+  // An empty atom axis has no parameter rows or stride to compute.
   if ((aparam_nall ? nall : nloc) > 0) {
     atommap.forward<VALUETYPE>(
         aparam_.begin(), aparam__.begin(),
         aparam__.size() / nframes / (aparam_nall ? nall : nloc), nframes,
         (aparam_nall ? nall : nloc));
   }
-  // if == 0, aparam__.size should also be 0, so no need to forward
 
   for (int ii = 0; ii < nframes; ++ii) {
     for (int jj = 0; jj < nall * 3; ++jj) {
@@ -786,6 +794,8 @@ int deepmd::session_input_tensors(
     mesh(ii) = 0;
   }
 
+  // The mesh holds the list age, local count and three borrowed pointers.
+  // The caller must keep the neighbor arrays alive through the session run.
   const int stride = sizeof(int*) / sizeof(int);
   assert(stride * sizeof(int) == sizeof(int*));
   assert(stride <= 4);
@@ -840,6 +850,8 @@ int deepmd::session_input_tensors_mixed_type(
   assert(nall * 3 * nframes == dcoord_.size());
   bool b_pbc = (dbox.size() == nframes * 9);
 
+  // Types can differ between frames. Apply the same permutation to each
+  // frame's own type vector, coordinates and per-atom parameters.
   std::vector<int> datype(datype_);
   atommap.forward<int>(datype.begin(), datype_.begin(), 1, nframes, nall);
 
@@ -895,13 +907,13 @@ int deepmd::session_input_tensors_mixed_type(
   std::vector<VALUETYPE> dcoord(dcoord_);
   atommap.forward<VALUETYPE>(dcoord.begin(), dcoord_.begin(), 3, nframes, nall);
   std::vector<VALUETYPE> aparam_(aparam__);
+  // An empty atom axis has no parameter rows or stride to compute.
   if ((aparam_nall ? nall : nloc) > 0) {
     atommap.forward<VALUETYPE>(
         aparam_.begin(), aparam__.begin(),
         aparam__.size() / nframes / (aparam_nall ? nall : nloc), nframes,
         (aparam_nall ? nall : nloc));
   }
-  // if == 0, aparam__.size should also be 0, so no need to forward
 
   for (int ii = 0; ii < nframes; ++ii) {
     for (int jj = 0; jj < nall * 3; ++jj) {
@@ -939,6 +951,8 @@ int deepmd::session_input_tensors_mixed_type(
   }
   natoms(0) = nloc;
   natoms(1) = nall;
+  // Mixed-type graphs read the actual types from t_type. Their shared
+  // natoms vector puts the entire count in the first type slot.
   natoms(2) = nall;
   if (ntypes > 1) {
     for (int ii = 1; ii < ntypes; ++ii) {
