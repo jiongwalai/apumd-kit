@@ -8,6 +8,9 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
+# Callers may pass None explicitly for a missing optional file.
+_MISSING = object()
+
 
 class Fio:
     r"""Basic class for FIO."""
@@ -35,7 +38,7 @@ class Fio:
 
 
 class FioDic:
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=_MISSING):
         if file_name.endswith(".json"):
             return FioJsonDic().load(file_name, default_value)
         if file_name.endswith(".npy"):
@@ -64,12 +67,12 @@ class FioDic:
 
 
 class FioNpyDic:
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=_MISSING):
         if Fio().exits(file_name):
             log.info("load %s", file_name)
             return np.load(file_name, allow_pickle=True)[0]
         log.warning("can not find %s", file_name)
-        return default_value
+        return {} if default_value is _MISSING else default_value
 
     def save(self, file_name="", dic={}) -> None:
         Fio().create_file_path(file_name)
@@ -77,13 +80,13 @@ class FioNpyDic:
 
 
 class FioJsonDic:
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=_MISSING):
         if Fio().exits(file_name):
             log.info("load %s", file_name)
             with open(file_name, encoding="utf-8") as fr:
                 return json.loads(fr.read())
         log.warning("can not find %s", file_name)
-        return default_value
+        return {} if default_value is _MISSING else default_value
 
     def save(self, file_name="", dic={}) -> None:
         log.info("write jdata to %s", file_name)
@@ -112,14 +115,14 @@ class FioBin:
 
 
 class FioTxt:
-    def load(self, file_name="", default_value=[]):
+    def load(self, file_name="", default_value=_MISSING):
         if Fio().exits(file_name):
             log.info("load %s", file_name)
             with open(file_name, encoding="utf-8") as fr:
                 dat = fr.readlines()
             return [d.replace("\n", "") for d in dat]
         log.info("can not find %s", file_name)
-        return default_value
+        return [] if default_value is _MISSING else default_value
 
     def save(self, file_name: str = "", data: list = []) -> None:
         log.info("write string to txt file %s", file_name)

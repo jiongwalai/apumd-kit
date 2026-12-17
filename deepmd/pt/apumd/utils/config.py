@@ -7,7 +7,6 @@ that ``config.npy`` written by PT is field-by-field identical to TF.
 
 Intentional deviations from TF (all of them documented inline):
 
-* invalid settings raise ``ValueError`` instead of calling ``exit()``;
 * ``init_config_by_version`` also refreshes ``max_nnei`` / ``fea_size`` from
   the version table (TF keeps whatever ``jdata`` carried, which makes the
   standalone ``mapt`` step reject ``sel=256`` configs);
@@ -36,21 +35,24 @@ from typing import (
 )
 
 import numpy as np
-
 from deepmd.pt.apumd.data.data import (
     APUMD_CITATION,
     APUMD_WELCOME,
     jdata_config_tmp,
     jdata_deepmd_input_tmp,
 )
-from deepmd.pt.apumd.utils.fio import (
-    FioDic,
-)
 from deepmd.pt.apumd.utils.op import (
     r2s,
 )
 from deepmd.utils.argcheck_apumd import (
     validate_apumd_target_type_map,
+)
+
+from deepmd.pt.apumd.utils.fio import (
+    FioDic,
+)
+from deepmd.utils.apumd_version import (
+    VERSION_PARAMS,
 )
 
 if TYPE_CHECKING:
@@ -72,15 +74,6 @@ _LOAD_DELAY = 2.0
 
 # Defaults used when a (partial) jdata block omits a field.
 _APUMD_JDATA_DEFAULT = copy.deepcopy(jdata_deepmd_input_tmp["apumd"])
-
-#: version -> (fea_size/M1, net_size/FIT_NODE, MAX_NNEI, NSTDM)
-_VERSION_PARAMS = {
-    "1.1.1.0": (32, 128, 128, 32),
-    "1.1.2.0": (32, 128, 256, 64),
-    "1.1.3.0": (64, 256, 128, 64),
-    "1.1.4.0": (64, 256, 256, 128),
-    "1.1.5.0": (64, 128, 128, 64),
-}
 
 #: (max_nnei, fea_size, net_size) -> sub_version
 _SUB_VERSION_TABLE = {
@@ -638,12 +631,12 @@ class ApumdConfig:
         1.1.5.0 NI=128, M1=64, FIT_NODE=128
         FittingNetNodes=FIT_NODE-FIT_NODE-FIT_NODE-1
         """
-        params = _VERSION_PARAMS.get(version)
+        params = VERSION_PARAMS.get(version)
         if params is None:
             log.error("Your setting is invaild!")
             raise ValueError(
                 f"Your setting is invaild! Unsupported APUMD version: {version}; "
-                f"supported versions: {sorted(_VERSION_PARAMS)}"
+                f"supported versions: {sorted(VERSION_PARAMS)}"
             )
         M1, FIT_NODE, MAX_NNEI, NSTDM = params
         _, VERSION, SUB_VERSION, PATCH_VERSION = [int(v) for v in version.split(".")]
