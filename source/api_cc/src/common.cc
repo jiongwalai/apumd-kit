@@ -271,8 +271,16 @@ void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
 
     // Independently compute recvnum using firstrecv range.
     // In MPI, sendnum and recvnum are independent per process.
-    int firstrecv = lmp_list.firstrecv[s];
-    int orig_recvnum = lmp_list.recvnum[s];
+    const int orig_recvnum = lmp_list.recvnum[s];
+    if (orig_recvnum == 0) {
+      new_recvnum[s] = 0;
+      continue;
+    }
+    if (lmp_list.firstrecv == nullptr) {
+      throw deepmd_exception(
+          "Filtered communication requires the first received atom per swap.");
+    }
+    const int firstrecv = lmp_list.firstrecv[s];
     int recv_count = 0;
     for (int k = 0; k < orig_recvnum; ++k) {
       int orig_idx = firstrecv + k;
