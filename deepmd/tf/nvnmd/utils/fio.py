@@ -60,7 +60,7 @@ class FioDic:
     def __init__(self) -> None:
         pass
 
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=None):
         if file_name.endswith(".json"):
             return FioJsonDic().load(file_name, default_value)
         elif file_name.endswith(".npy"):
@@ -107,14 +107,14 @@ class FioNpyDic:
     def __init__(self) -> None:
         pass
 
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=None):
         if Fio().exits(file_name):
             log.info(f"load {file_name}")
             dat = np.load(file_name, allow_pickle=True)[0]
             return dat
         else:
             log.warning(f"can not find {file_name}")
-            return default_value
+            return {} if default_value is None else default_value
 
     def save(self, file_name="", dic={}) -> None:
         Fio().create_file_path(file_name)
@@ -127,7 +127,7 @@ class FioJsonDic:
     def __init__(self) -> None:
         pass
 
-    def load(self, file_name="", default_value={}):
+    def load(self, file_name="", default_value=None):
         r"""Load .json file into dict."""
         if Fio().exits(file_name):
             log.info(f"load {file_name}")
@@ -137,7 +137,7 @@ class FioJsonDic:
             return dat
         else:
             log.warning(f"can not find {file_name}")
-            return default_value
+            return {} if default_value is None else default_value
 
     def save(self, file_name="", dic={}) -> None:
         r"""Save dict into .json file."""

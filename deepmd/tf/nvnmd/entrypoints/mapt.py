@@ -82,7 +82,7 @@ class MapTable:
         self.weight_file = weight_file
         self.map_file = map_file
 
-        jdata = jdata_deepmd_input_v0["nvnmd"]
+        jdata = jdata_deepmd_input_v0["nvnmd"].copy()
         jdata["config_file"] = config_file
         jdata["weight_file"] = weight_file
         jdata["enable"] = True
@@ -104,16 +104,20 @@ class MapTable:
             self.shift_Gt = 1
         #
         M = nvnmd_cfg.dscp["M1"]
-        if nvnmd_cfg.version == 0:
-            ndim = nvnmd_cfg.dscp["ntype"]
-        if nvnmd_cfg.version == 1:
-            ndim = 1
+        ndim = nvnmd_cfg.dscp["ntype"] if nvnmd_cfg.version == 0 else 1
         # calculate grid point
         dic_u2s, dic_u2s_ref = self.run_u2s()
         dic_s2g, dic_s2g_ref = self.run_s2g()
+        extra_tables = {}
         if nvnmd_cfg.version == 1:
             dic_t2g = self.run_t2g()
             dic_std = self.build_davg_dstd()
+            extra_tables = {
+                "t_ebd": dic_t2g["t_ebd"],
+                "gt": dic_t2g["gt"],
+                "davg_opp": dic_std["davg_opp"],
+                "dstd_inv": dic_std["dstd_inv"],
+            }
         # build mapping table
         dic_map1 = {}
         ## u2s
@@ -153,15 +157,6 @@ class MapTable:
             ndim,
             M,
         )
-        if nvnmd_cfg.version == 1:
-            ## t2g
-            dic_map3 = {}
-            dic_map3["t_ebd"] = dic_t2g["t_ebd"]
-            dic_map3["gt"] = dic_t2g["gt"]
-            ## davg and dstd
-            dic_map4 = {}
-            dic_map4["davg_opp"] = dic_std["davg_opp"]
-            dic_map4["dstd_inv"] = dic_std["dstd_inv"]
         # run mapping to test
         if jdata_sys["debug"]:
             dic_u2s_prd = self.mapping2(dic_u2s_ref["u"], dic_map1, cfg_u2s)
@@ -174,9 +169,7 @@ class MapTable:
         self.map["cfg_s2g"] = cfg_s2g
         self.map.update(dic_map1)
         self.map.update(dic_map2)
-        if nvnmd_cfg.version == 1:
-            self.map.update(dic_map3)
-            self.map.update(dic_map4)
+        self.map.update(extra_tables)
         #
         FioDic().save(self.map_file, self.map)
         log.info("NVNMD: finish building mapping table")
@@ -402,10 +395,7 @@ class MapTable:
 
     def build_u2s_grad(self):
         r"""Build gradient of s with respect to u (r^2)."""
-        if nvnmd_cfg.version == 0:
-            ndim = nvnmd_cfg.dscp["ntype"]
-        if nvnmd_cfg.version == 1:
-            ndim = 1
+        ndim = nvnmd_cfg.dscp["ntype"] if nvnmd_cfg.version == 0 else 1
         #
         dic_ph = {}
         dic_ph["u"] = tf.placeholder(tf.float64, [None, 1], "t_u")
@@ -420,11 +410,7 @@ class MapTable:
 
     def run_u2s(self):
         r"""Build u->s graph and run it to get value of mapping table."""
-        ntype = nvnmd_cfg.dscp["ntype"]
-        if nvnmd_cfg.version == 0:
-            ndim = nvnmd_cfg.dscp["ntype"]
-        if nvnmd_cfg.version == 1:
-            ndim = 1
+        ndim = nvnmd_cfg.dscp["ntype"] if nvnmd_cfg.version == 0 else 1
         avg, std = get_normalize(nvnmd_cfg.weight)
         avg, std = np.float64(avg), np.float64(std)
         rc_max = nvnmd_cfg.dscp["rc_max"]
@@ -472,10 +458,7 @@ class MapTable:
         s is switch function
         G is embedding net output.
         """
-        if nvnmd_cfg.version == 0:
-            ntype = nvnmd_cfg.dscp["ntype"]
-        if nvnmd_cfg.version == 1:
-            ntype = 1
+        ntype = nvnmd_cfg.dscp["ntype"] if nvnmd_cfg.version == 0 else 1
         #
         xyz_scatters = []
         for tt2 in range(ntype):
@@ -493,7 +476,7 @@ class MapTable:
             ntype = nvnmd_cfg.dscp["ntype"]
             ndim = ntypex * ntype
             shift = 0
-        if nvnmd_cfg.version == 1:
+        else:
             ndim = 1
             shift = self.shift_Gs
         #
@@ -531,7 +514,7 @@ class MapTable:
         # the lower limit of switch function
         if nvnmd_cfg.version == 0:
             smin_ = np.floor(smin * prec - 1) / prec
-        if nvnmd_cfg.version == 1:
+        else:
             smin_ = 0
         #
         keys = list(dic_ph.keys())
