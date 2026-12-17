@@ -244,7 +244,7 @@ class ApumdConfig:
             log.error(
                 f"The sel ({jdata['sel']}) cannot be greater than the max_nnei ({self.max_nnei})"
             )
-            exit(1)
+            raise SystemExit(1)
         jdata["NNODE_FEAS"] = [1] + jdata["neuron"]
         jdata["nlayer_fea"] = len(jdata["neuron"])
         jdata["same_net"] = 1 if jdata["type_one_side"] else 0
@@ -286,7 +286,8 @@ class ApumdConfig:
 
     def init_nbit(self, jdata: dict, jdata_parent: dict = {}) -> dict:
         r"""Initialize members about quantification precision."""
-        Na = jdata_parent["size"]["Na"]
+        # Validate both size fields even though NaX sets the list width.
+        _ = jdata_parent["size"]["Na"]
         NaX = jdata_parent["size"]["NaX"]
         ntype_max = jdata_parent["dscp"]["ntype_max"]
         NSEL = jdata_parent["ctrl"]["NSEL"]

@@ -376,7 +376,6 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
-  int nloc = nall_real - nghost_real;
   // Detect whether any NULL-type atoms were filtered out.
   bool has_null_atoms = (nall_real < nall);
   int nframes = 1;
@@ -471,10 +470,10 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
     fparam_tensor->CopyFromCpu(fparam.data());
   }
   if (!aparam_.empty()) {
+    const int nparam = aparam_nall ? nall_real : nloc_real;
     std::unique_ptr<paddle_infer::Tensor> aparam_tensor;
     aparam_tensor = predictor_fl->GetInputHandle("aparam");
-    aparam_tensor->Reshape(
-        {1, lmp_list.inum, static_cast<int>(aparam_.size()) / lmp_list.inum});
+    aparam_tensor->Reshape({1, nparam, daparam});
     aparam_tensor->CopyFromCpu((aparam_.data()));
   }
 
@@ -502,7 +501,7 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   virial_->CopyToCpu(virial.data());
 
   // bkw map
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
+  force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
   select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   if (atomic) {
@@ -513,8 +512,8 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
     atom_energy_->CopyToCpu(datom_energy.data());
     datom_virial.resize(numel(*atom_virial_));
     atom_virial_->CopyToCpu(datom_virial.data());
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+    atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+    atom_virial.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);
     select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,

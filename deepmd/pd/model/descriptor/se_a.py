@@ -830,7 +830,10 @@ class DescrptBlockSeA(DescriptorBlock):
                         gr = paddle.matmul(rr.transpose([0, 2, 1]), gg)
 
                     if ti_mask is not None:
-                        xyz_scatter[ti_mask] += gr
+                        # Boolean indexed updates can corrupt coordinate gradients.
+                        xyz_scatter = paddle.index_add(
+                            xyz_scatter, paddle.nonzero(ti_mask).flatten(), 0, gr
+                        )
                     else:
                         xyz_scatter += gr
 
