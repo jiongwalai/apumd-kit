@@ -184,7 +184,7 @@ class Wrap:
         VERSION = ctrl["VERSION"]
         SUB_VERSION = ctrl["SUB_VERSION"]
         PATCH_VERSION = ctrl["PATCH_VERSION"]
-        MAX_NNEI = ctrl["MAX_NNEI"]
+        _ = ctrl["MAX_NNEI"]
         nhead = 128
         NBIT_MODEL_HEAD = nbit["NBIT_MODEL_HEAD"]
         NBIT_FIXD_FL = nbit["NBIT_FIXD_FL"]
@@ -269,7 +269,7 @@ class Wrap:
         w weight
         b bias
         """
-        dscp = apumd_cfg.dscp
+        _ = apumd_cfg.dscp
         fitn = apumd_cfg.fitn
         weight = apumd_cfg.weight
         nbit = apumd_cfg.nbit
@@ -281,7 +281,7 @@ class Wrap:
         nlayer_fit = fitn["nlayer_fit"]
         NNODE_FITS = fitn["NNODE_FITS"]
 
-        NBIT_FIT_DATA = nbit["NBIT_FIT_DATA"]
+        _ = nbit["NBIT_FIT_DATA"]
         NBIT_FIT_DATA_FL = nbit["NBIT_FIT_DATA_FL"]
         NBIT_FIT_WEIGHT = nbit["NBIT_FIT_WEIGHT"]
         NBIT_FIT_DISP = nbit["NBIT_FIT_DISP"]
@@ -483,7 +483,7 @@ class Wrap:
     def wrap_lut(self):
         r"""Wrap the LUT."""
         dscp = apumd_cfg.dscp
-        fitn = apumd_cfg.fitn
+        _ = apumd_cfg.fitn
         maps = apumd_cfg.map
         nbit = apumd_cfg.nbit
         weight = apumd_cfg.weight
@@ -493,7 +493,7 @@ class Wrap:
         ntype_max = dscp["ntype_max"]
         NBIT_FLTE = nbit["NBIT_FLTE"]
         NBIT_FLTF = nbit["NBIT_FLTF"]
-        NBIT_DATA = apumd_cfg.nbit["NBIT_FIT_DATA"]
+        _ = apumd_cfg.nbit["NBIT_FIT_DATA"]
         NBIT_WXDB = apumd_cfg.nbit["NBIT_FIT_WXDB"]
         NBIT_DATA_FL = apumd_cfg.nbit["NBIT_FIT_DATA_FL"]
 

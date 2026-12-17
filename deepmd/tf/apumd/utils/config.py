@@ -286,7 +286,8 @@ class ApumdConfig:
 
     def init_nbit(self, jdata: dict, jdata_parent: dict = {}) -> dict:
         r"""Initialize members about quantification precision."""
-        Na = jdata_parent["size"]["Na"]
+        # Validate both size fields even though NaX sets the list width.
+        _ = jdata_parent["size"]["Na"]
         NaX = jdata_parent["size"]["NaX"]
         ntype_max = jdata_parent["dscp"]["ntype_max"]
         NSEL = jdata_parent["ctrl"]["NSEL"]
