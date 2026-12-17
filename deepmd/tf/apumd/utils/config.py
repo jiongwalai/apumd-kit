@@ -46,8 +46,9 @@ class ApumdConfig:
 
     def init_from_jdata(self, jdata: dict = {}):
         r"""Initialize this class with `jdata` loaded from input script."""
-        if jdata == {}:
-            return None
+        if not jdata:
+            self.enable = False
+            return
         self.apumd_jdata2verion(jdata)
         self.max_nnei = jdata["max_nnei"]
         self.fea_size = jdata["fea_size"]
