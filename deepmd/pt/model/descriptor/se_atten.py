@@ -475,13 +475,13 @@ class DescrptBlockSeAtten(DescriptorBlock):
                     idx.append(ii * m1 + jj % m1)
             self.register_buffer(
                 "_apumd_gr2d_idx",
-                torch.tensor(idx, dtype=torch.long),
+                torch.tensor(idx, dtype=torch.long, device=env.DEVICE),
                 persistent=False,
             )
         else:
             self.register_buffer(
                 "_apumd_gr2d_idx",
-                torch.zeros(0, dtype=torch.long),
+                torch.zeros(0, dtype=torch.long, device=env.DEVICE),
                 persistent=False,
             )
         if self._apumd_force_two_side_strip:
