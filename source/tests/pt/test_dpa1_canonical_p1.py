@@ -134,8 +134,8 @@ class CanonicalCase:
             torch.arange(self.natoms, device=device),
             self.destination_row_ptr[1:] - self.destination_row_ptr[:-1],
         )
-        _destination_order, _dst_ptr, self.source_order, self.source_row_ptr = (
-            torch.ops.deepmd.build_graph_csr(edge_index, self.natoms, self.nedges)
+        _, _, self.source_order, self.source_row_ptr = torch.ops.deepmd.build_graph_csr(
+            edge_index, self.natoms, self.nedges
         )
         self.source_order = self.source_order.to(torch.uint32).contiguous()
         self.source_row_ptr = self.source_row_ptr.contiguous()
