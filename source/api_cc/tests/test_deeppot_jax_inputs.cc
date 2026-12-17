@@ -3,11 +3,58 @@
 
 #include <vector>
 
+#include "../src/jax_frame_inputs.h"
 #include "DeepPot.h"
+#include "common.h"
 #include "deeppot_universal_test_common.h"
 #include "neighbor_list.h"
 
 namespace {
+
+TEST(JAXFrameInputs, SharedParametersPrecedeAtomSelection) {
+  const std::vector<double> fparam = {1.5, 2.5};
+  const std::vector<double> aparam = {0.2, 0.4};
+  std::vector<double> fstorage, astorage;
+  const auto& frames =
+      deepmd::jax_input::parameter(fparam, 2, 2, "fparam", fstorage);
+  EXPECT_EQ(frames, (std::vector<double>{1.5, 2.5, 1.5, 2.5}));
+  const auto& atoms =
+      deepmd::jax_input::parameter(aparam, 2, 2, "aparam", astorage);
+  EXPECT_EQ(atoms, (std::vector<double>{0.2, 0.4, 0.2, 0.4}));
+  // Exclude the first local atom. Each retained value must come from its own
+  // frame with the unfiltered stride.
+  std::vector<double> selected(2);
+  deepmd::select_map<double>(selected, atoms, {-1, 0}, 1, 2, 1, 2);
+  EXPECT_EQ(selected, (std::vector<double>{0.4, 0.4}));
+}
+
+TEST(JAXFrameInputs, PreservesBatchesAndRejectsInvalidSizes) {
+  const std::vector<float> input = {1, 2, 3, 4};
+  std::vector<float> storage;
+  const auto& batch =
+      deepmd::jax_input::parameter(input, 2, 2, "aparam", storage);
+  EXPECT_EQ(batch, input);
+  EXPECT_TRUE(storage.empty());
+  EXPECT_THROW(deepmd::jax_input::parameter(input, 3, 2, "aparam", storage),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::jax_input::parameter(input, 1, 2, "fparam", storage),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::jax_input::frame_count(9, 2, 0),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::jax_input::frame_count(0, 2, 0),
+               deepmd::deepmd_exception);
+  EXPECT_THROW(deepmd::jax_input::frame_count(6, 2, 3),
+               deepmd::deepmd_exception);
+  EXPECT_EQ(deepmd::jax_input::frame_count(0, 0, 0), 1);
+}
+
+TEST(JAXFrameInputs, PadsAndTrimsEachFrameIndependently) {
+  std::vector<double> input = {1, 2, 3, 4};
+  deepmd::jax_input::resize_frames(input, 2, 3);
+  EXPECT_EQ(input, (std::vector<double>{1, 2, 0, 3, 4, 0}));
+  deepmd::jax_input::resize_frames(input, 2, 2);
+  EXPECT_EQ(input, (std::vector<double>{1, 2, 3, 4}));
+}
 
 class TestDeepPotJAXInputs : public ::testing::Test {
  protected:
@@ -85,6 +132,33 @@ TEST_F(TestDeepPotJAXInputs, BroadcastsTypesAcrossFrames) {
     std::vector<double> frame(start, start + 9), frame_force, frame_virial;
     double frame_energy;
     dp.compute(frame_energy, frame_force, frame_virial, frame, type, box);
+    EXPECT_NEAR(energy[ff], frame_energy, 1e-10);
+    ASSERT_EQ(frame_force.size(), 9);
+    for (int ii = 0; ii < 9; ++ii) {
+      EXPECT_NEAR(force[9 * ff + ii], frame_force[ii], 1e-10);
+    }
+  }
+}
+
+TEST_F(TestDeepPotJAXInputs, SharesExternalTopologyAcrossFrames) {
+  const std::vector<int> type = {0, 1, 1};
+  const std::vector<double> coord = {0, 0, 0, 0.9, 0, 0, -0.3, 0.9, 0,
+                                     0, 0, 0, 1.1, 0, 0, -0.3, 0.9, 0};
+  std::vector<std::vector<int>> rows = {{1, 2}, {0, 2}, {0, 1}};
+  std::vector<int> ilist(3), counts(3);
+  std::vector<int*> first(3);
+  deepmd::InputNlist list(3, ilist.data(), counts.data(), first.data());
+  deepmd::convert_nlist(list, rows);
+  std::vector<double> box, energy, force, virial;
+  dp.compute(energy, force, virial, coord, type, box, 0, list, 0);
+  ASSERT_EQ(energy.size(), 2);
+  ASSERT_EQ(force.size(), coord.size());
+  for (int ff = 0; ff < 2; ++ff) {
+    const auto start = coord.begin() + ff * 9;
+    std::vector<double> frame(start, start + 9), frame_force, frame_virial;
+    double frame_energy;
+    dp.compute(frame_energy, frame_force, frame_virial, frame, type, box, 0,
+               list, 1);
     EXPECT_NEAR(energy[ff], frame_energy, 1e-10);
     ASSERT_EQ(frame_force.size(), 9);
     for (int ii = 0; ii < 9; ++ii) {
