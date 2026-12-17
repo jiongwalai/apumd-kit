@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 import os
+from copy import (
+    deepcopy,
+)
 from typing import (
     Any,
 )
@@ -52,12 +55,12 @@ jdata_cmd_freeze = {
 }
 
 
-def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> str:
+def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> dict:
     r"""Normalize a input script file for continuous neural network."""
     f = FioDic()
-    jdata = f.load(fn, jdata_deepmd_input_v0)
+    jdata = deepcopy(f.load(fn, jdata_deepmd_input_v0))
     # nvnmd
-    jdata_nvnmd = jdata_deepmd_input_v0["nvnmd"]
+    jdata_nvnmd = jdata_deepmd_input_v0["nvnmd"].copy()
     jdata_nvnmd["enable"] = True
     jdata_nvnmd["config_file"] = CONFIG_CNN
     jdata_nvnmd_ = f.get(jdata, "nvnmd", jdata_nvnmd)
@@ -95,9 +98,9 @@ def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> str:
 
 def normalized_input_qnn(
     jdata: dict, PATH_QNN: str, CONFIG_CNN: str, WEIGHT_CNN: str, MAP_CNN: str
-) -> str:
+) -> dict:
     r"""Normalize a input script file for quantize neural network."""
-    jdata_nvnmd = jdata_deepmd_input_v0["nvnmd"]
+    jdata_nvnmd = jdata_deepmd_input_v0["nvnmd"].copy()
     jdata_nvnmd["enable"] = True
     jdata_nvnmd["version"] = nvnmd_cfg.version
     jdata_nvnmd["max_nnei"] = nvnmd_cfg.max_nnei
@@ -106,9 +109,10 @@ def normalized_input_qnn(
     jdata_nvnmd["map_file"] = MAP_CNN
     nvnmd_cfg.init_from_jdata(jdata_nvnmd)
     nvnmd_cfg.init_train_mode("qnn")
+    jdata = jdata.copy()
     jdata["nvnmd"] = nvnmd_cfg.get_nvnmd_jdata()
     # training
-    jdata2 = jdata["training"]
+    jdata2 = jdata["training"].copy()
     jdata2["disp_file"] = os.path.join(PATH_QNN, os.path.split(jdata2["disp_file"])[1])
     jdata2["save_ckpt"] = os.path.join(PATH_QNN, os.path.split(jdata2["save_ckpt"])[1])
     jdata["training"] = jdata2
@@ -183,6 +187,8 @@ def train_nvnmd(
         jdata = jdata_cmd_train.copy()
         jdata["INPUT"] = INPUT_QNN
         jdata["log_path"] = LOG_QNN
+        jdata["init_model"] = init_model
+        jdata["restart"] = restart
         jdata["skip_neighbor_stat"] = skip_neighbor_stat
         train(**jdata)
         tf.reset_default_graph()

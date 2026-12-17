@@ -5,7 +5,8 @@ from pathlib import (
 
 import numpy as np
 import pytest
-import torch
+
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 REF_DIR = Path(__file__).resolve().parents[1] / "tf" / "nvnmd" / "ref"
 
@@ -13,16 +14,15 @@ REF_DIR = Path(__file__).resolve().parents[1] / "tf" / "nvnmd" / "ref"
 @pytest.fixture
 def map_table(tmp_path: Path):
     """Use the version 1 APUMD fixture and write to a private output path."""
-    with torch.device("cpu"):
-        from deepmd.pt.apumd.entrypoints.mapt import (
-            MapTable,
-        )
+    from deepmd.pt.apumd.entrypoints.mapt import (
+        MapTable,
+    )
 
-        yield MapTable(
-            str(REF_DIR / "config_v1_cnn.npy"),
-            str(REF_DIR / "weight_v1_cnn.npy"),
-            str(tmp_path / "map.npy"),
-        )
+    return MapTable(
+        str(REF_DIR / "config_v1_cnn.npy"),
+        str(REF_DIR / "weight_v1_cnn.npy"),
+        str(tmp_path / "map.npy"),
+    )
 
 
 def test_mapt_init_only(map_table):
