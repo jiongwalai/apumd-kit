@@ -53,7 +53,7 @@ from deepmd.tf.apumd.descriptor.se_atten import (
     filter_lower_R42GR as filter_lower_R42GR_apumd,
 )
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    get_model_config,
 )
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
@@ -242,6 +242,7 @@ class DescrptSeAtten(DescrptSeA):
         **kwargs: Any,
     ) -> None:
         # Ensure compatibility with the deprecated stripped_type_embedding option.
+        apumd_cfg = get_model_config()
         if stripped_type_embedding is None:
             stripped_type_embedding = tebd_input_mode == "strip"
         else:
@@ -504,6 +505,7 @@ class DescrptSeAtten(DescrptSeA):
             The suffix of the type embedding scope, only for DescrptDPA1Compat
         """
         # do some checks before the mocel compression process
+        apumd_cfg = get_model_config()
         assert not self.filter_resnet_dt, (
             "Model compression error: descriptor resnet_dt must be false!"
         )
@@ -625,6 +627,7 @@ class DescrptSeAtten(DescrptSeA):
         descriptor
             The output descriptor
         """
+        apumd_cfg = get_model_config()
         davg = self.davg
         dstd = self.dstd
         if apumd_cfg.enable:
@@ -794,6 +797,7 @@ class DescrptSeAtten(DescrptSeA):
         suffix: str = "",
         trainable: bool = True,
     ) -> tuple[tf.Tensor, None]:
+        apumd_cfg = get_model_config()
         assert (
             input_dict is not None and input_dict.get("type_embedding") is not None
         ), "se_atten descriptor must use type_embedding"
@@ -1211,6 +1215,7 @@ class DescrptSeAtten(DescrptSeA):
         reuse: bool | None = None,
     ) -> tf.Tensor:
         """Input env matrix, returns R.G."""
+        apumd_cfg = get_model_config()
         outputs_size = [1, *self.filter_neuron]
         # cut-out inputs
         # with natom x (nei_type_i x 4)
@@ -1431,6 +1436,7 @@ class DescrptSeAtten(DescrptSeA):
         reuse: bool | None = None,
         trainable: bool = True,
     ) -> tf.Tensor:
+        apumd_cfg = get_model_config()
         nframes = tf.shape(tf.reshape(inputs, [-1, natoms[0], self.ndescrpt]))[0]
         # natom x (nei x 4)
         shape = inputs.get_shape().as_list()
