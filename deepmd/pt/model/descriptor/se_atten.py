@@ -265,11 +265,13 @@ class DescrptBlockSeAtten(DescriptorBlock):
             self.register_buffer(
                 "_apumd_gr2d_idx",
                 torch.tensor(idx, dtype=torch.long, device=env.DEVICE),
+                persistent=False,
             )
         else:
             self.register_buffer(
                 "_apumd_gr2d_idx",
                 torch.zeros(0, dtype=torch.long, device=env.DEVICE),
+                persistent=False,
             )
         if self._apumd_force_two_side_strip:
             self.tebd_dim_input = self.tebd_dim * 2
@@ -321,6 +323,17 @@ class DescrptBlockSeAtten(DescriptorBlock):
         self.compress_data = nn.ParameterList(
             [nn.Parameter(torch.zeros(0, dtype=self.prec, device=env.DEVICE))]
         )
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        """Discard legacy APUMD indices derived from the network dimensions."""
+        state_dict.pop(prefix + "_apumd_gr2d_idx", None)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
