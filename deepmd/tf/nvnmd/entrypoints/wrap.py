@@ -214,12 +214,12 @@ class Wrap:
         nlayer_fit = fitn["nlayer_fit"]
         if VERSION == 0:
             for tt in range(ntype):
-                w, b, _idt = get_fitnet_weight(weight, tt, nlayer_fit - 1, nlayer_fit)
+                _w, b, _idt = get_fitnet_weight(weight, tt, nlayer_fit - 1, nlayer_fit)
                 shift = atom_ener[tt] + b[0]
                 atom_ener_shift.append(shift)
         if VERSION == 1:
             for tt in range(ntype):
-                w, b, _idt = get_fitnet_weight(weight, 0, nlayer_fit - 1, nlayer_fit)
+                _w, b, _idt = get_fitnet_weight(weight, 0, nlayer_fit - 1, nlayer_fit)
                 shift = atom_ener[tt] + b[0]
                 atom_ener_shift.append(shift)
         atom_ener_shift = np.array(atom_ener_shift)
@@ -265,7 +265,7 @@ class Wrap:
             ntype_max = dscp["ntype_max"]
 
             # shift_idx_s2g
-            x_st, x_ed, x_dt, N0, N1 = mapt["cfg_s2g"][0]
+            x_st, _x_ed, x_dt, _N0, _N1 = mapt["cfg_s2g"][0]
             shift_idx_s2g = int(np.round(-x_st / x_dt))
             bs = e.dec2bin(shift_idx_s2g, NBIT_IDX_S2G)[0] + bs
             # sel

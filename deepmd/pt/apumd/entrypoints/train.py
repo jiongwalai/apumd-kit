@@ -5,7 +5,6 @@ import glob
 import json
 import logging
 import os
-from typing import Optional
 
 import numpy as np
 import torch
@@ -37,7 +36,7 @@ from deepmd.pt.apumd.utils.fio import (
 log = logging.getLogger(__name__)
 
 
-def _latest_ckpt_file(save_ckpt_prefix: str) -> Optional[str]:
+def _latest_ckpt_file(save_ckpt_prefix: str) -> str | None:
     cands = sorted(glob.glob(save_ckpt_prefix + "-*.pt"))
     if not cands:
         cands = sorted(glob.glob(save_ckpt_prefix + "*.pt"))
@@ -604,8 +603,8 @@ def _sanitize_apumd_params(user_input: dict) -> dict:
 def train_apumd(
     *,
     INPUT: str,
-    init_model: Optional[str],
-    restart: Optional[str],
+    init_model: str | None,
+    restart: str | None,
     skip_neighbor_stat: bool = False,
     **kwargs,
 ) -> None:
