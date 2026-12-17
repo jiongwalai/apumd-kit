@@ -9,6 +9,7 @@
 #include "common.h"
 #include "device.h"
 #include "errors.h"
+#include "pt_frame_inputs.h"
 
 using namespace deepmd;
 
@@ -142,6 +143,13 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   if (!gpu_enabled) {
     device = torch::Device(torch::kCPU);
   }
+  if (coord.size() != atype.size() * 3) {
+    throw deepmd_exception(
+        "PyTorch with an external neighbor list expects one frame.");
+  }
+  if (spin.size() != coord.size()) {
+    throw deepmd_exception("Spin and coordinate sizes must match.");
+  }
   int natoms = atype.size();
   auto options = torch::TensorOptions().dtype(torch::kFloat64);
   torch::ScalarType floatType = torch::kFloat64;
@@ -168,7 +176,17 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   at::Tensor coord_wrapped_Tensor =
       torch::from_blob(coord_wrapped.data(), {1, nall_real, 3}, options)
           .to(device);
-  std::vector<VALUETYPE> spin_wrapped = spin;
+  // ``select_real_atoms_coord`` compacts coordinates and atom types in
+  // ``bkw_map`` order.  Spin is another per-atom side channel, so it must use
+  // the same mapping; taking a prefix of the original spin buffer is only
+  // correct when every filtered NULL atom happens to be at the end.
+  std::vector<VALUETYPE> spin_wrapped(static_cast<size_t>(nall_real) * 3);
+  for (int ii = 0; ii < nall_real; ++ii) {
+    for (int dd = 0; dd < 3; ++dd) {
+      spin_wrapped[static_cast<size_t>(ii) * 3 + dd] =
+          spin[static_cast<size_t>(bkw_map[ii]) * 3 + dd];
+    }
+  }
   at::Tensor spin_wrapped_Tensor =
       torch::from_blob(spin_wrapped.data(), {1, nall_real, 3}, options)
           .to(device);
@@ -360,6 +378,9 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   if (!gpu_enabled) {
     device = torch::Device(torch::kCPU);
   }
+  if (spin.size() != coord.size()) {
+    throw deepmd_exception("Spin and coordinate sizes must match.");
+  }
   std::vector<VALUETYPE> coord_wrapped = coord;
   std::vector<VALUETYPE> spin_wrapped = spin;
   int natoms = atype.size();
@@ -370,44 +391,29 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
     floatType = torch::kFloat32;
   }
   auto int_options = torch::TensorOptions().dtype(torch::kInt64);
-  int nframes = 1;
+  const auto nframes = pt_input::frame_count(coord.size(), atype.size());
   std::vector<torch::jit::IValue> inputs;
   at::Tensor coord_wrapped_Tensor =
-      torch::from_blob(coord_wrapped.data(), {1, natoms, 3}, options)
+      torch::from_blob(coord_wrapped.data(), {nframes, natoms, 3}, options)
           .to(device);
   inputs.push_back(coord_wrapped_Tensor);
   std::vector<std::int64_t> atype_64(atype.begin(), atype.end());
   at::Tensor atype_Tensor =
-      torch::from_blob(atype_64.data(), {1, natoms}, int_options).to(device);
+      torch::from_blob(atype_64.data(), {1, natoms}, int_options)
+          .to(device)
+          .expand({nframes, natoms})
+          .contiguous();
   inputs.push_back(atype_Tensor);
   at::Tensor spin_wrapped_Tensor =
-      torch::from_blob(spin_wrapped.data(), {1, natoms, 3}, options).to(device);
+      torch::from_blob(spin_wrapped.data(), {nframes, natoms, 3}, options)
+          .to(device);
   inputs.push_back(spin_wrapped_Tensor);
-  c10::optional<torch::Tensor> box_Tensor;
-  if (!box.empty()) {
-    box_Tensor =
-        torch::from_blob(const_cast<VALUETYPE*>(box.data()), {1, 9}, options)
-            .to(device);
-  }
-  inputs.push_back(box_Tensor);
-  c10::optional<torch::Tensor> fparam_tensor;
-  if (!fparam.empty()) {
-    fparam_tensor =
-        torch::from_blob(const_cast<VALUETYPE*>(fparam.data()),
-                         {1, static_cast<std::int64_t>(fparam.size())}, options)
-            .to(device);
-  }
-  inputs.push_back(fparam_tensor);
-  c10::optional<torch::Tensor> aparam_tensor;
-  if (!aparam.empty()) {
-    aparam_tensor =
-        torch::from_blob(
-            const_cast<VALUETYPE*>(aparam.data()),
-            {1, natoms, static_cast<std::int64_t>(aparam.size()) / natoms},
-            options)
-            .to(device);
-  }
-  inputs.push_back(aparam_tensor);
+  inputs.push_back(
+      pt_input::optional_input(box, nframes, 9, options, device, "box"));
+  inputs.push_back(pt_input::optional_input(fparam, nframes, dfparam, options,
+                                            device, "fparam"));
+  inputs.push_back(pt_input::optional_input(aparam, nframes, daparam, options,
+                                            device, "aparam", natoms));
   bool do_atom_virial_tensor = atomic;
   inputs.push_back(do_atom_virial_tensor);
   c10::Dict<c10::IValue, c10::IValue> outputs =
