@@ -250,6 +250,12 @@ class TestDPA1(unittest.TestCase):
         state_dict["compress_info.0"] = des.compress_info[0]
         state_dict["compress_data.0"] = des.compress_data[0]
         des.load_state_dict(state_dict)
+        assert "_apumd_gr2d_idx" not in des.state_dict()
+        # Older APUMD checkpoints stored this derived index as a buffer.
+        derived = des._apumd_gr2d_idx.clone()
+        state_dict["_apumd_gr2d_idx"] = torch.tensor([42], device=env.DEVICE)
+        des.load_state_dict(state_dict, strict=True)
+        torch.testing.assert_close(des._apumd_gr2d_idx, derived)
         coord = self.coord
         atype = self.atype
         box = self.cell

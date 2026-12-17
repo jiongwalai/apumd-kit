@@ -9,6 +9,7 @@
 #include "common.h"
 #include "device.h"
 #include "errors.h"
+#include "pt_frame_inputs.h"
 
 using namespace deepmd;
 
@@ -140,6 +141,10 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   if (!gpu_enabled) {
     device = torch::Device(torch::kCPU);
   }
+  if (coord.size() != atype.size() * 3) {
+    throw deepmd_exception(
+        "PyTorch with an external neighbor list expects one frame.");
+  }
   int natoms = atype.size();
   auto options = torch::TensorOptions().dtype(torch::kFloat64);
   torch::ScalarType floatType = torch::kFloat64;
@@ -204,15 +209,8 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
       comm_dict.insert("recv_num", recvnum_tensor);
       comm_dict.insert("communicator", communicator_tensor);
     }
-    if (lmp_list.mapping) {
-      std::vector<std::int64_t> mapping(nall_real);
-      for (size_t ii = 0; ii < nall_real; ii++) {
-        mapping[ii] = lmp_list.mapping[fwd_map[ii]];
-      }
-      mapping_tensor =
-          torch::from_blob(mapping.data(), {1, nall_real}, int_option)
-              .to(device);
-    }
+    mapping_tensor =
+        pt_input::compact_mapping(lmp_list.mapping, fwd_map, bkw_map, device);
   }
   at::Tensor firstneigh = createNlistTensor(nlist_data.jlist);
   firstneigh_tensor = firstneigh.to(torch::kInt64).to(device);
@@ -346,41 +344,25 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
     floatType = torch::kFloat32;
   }
   auto int_options = torch::TensorOptions().dtype(torch::kInt64);
-  int nframes = 1;
+  const auto nframes = pt_input::frame_count(coord.size(), atype.size());
   std::vector<torch::jit::IValue> inputs;
   at::Tensor coord_wrapped_Tensor =
-      torch::from_blob(coord_wrapped.data(), {1, natoms, 3}, options)
+      torch::from_blob(coord_wrapped.data(), {nframes, natoms, 3}, options)
           .to(device);
   inputs.push_back(coord_wrapped_Tensor);
   std::vector<std::int64_t> atype_64(atype.begin(), atype.end());
   at::Tensor atype_Tensor =
-      torch::from_blob(atype_64.data(), {1, natoms}, int_options).to(device);
+      torch::from_blob(atype_64.data(), {1, natoms}, int_options)
+          .to(device)
+          .expand({nframes, natoms})
+          .contiguous();
   inputs.push_back(atype_Tensor);
-  c10::optional<torch::Tensor> box_Tensor;
-  if (!box.empty()) {
-    box_Tensor =
-        torch::from_blob(const_cast<VALUETYPE*>(box.data()), {1, 9}, options)
-            .to(device);
-  }
-  inputs.push_back(box_Tensor);
-  c10::optional<torch::Tensor> fparam_tensor;
-  if (!fparam.empty()) {
-    fparam_tensor =
-        torch::from_blob(const_cast<VALUETYPE*>(fparam.data()),
-                         {1, static_cast<std::int64_t>(fparam.size())}, options)
-            .to(device);
-  }
-  inputs.push_back(fparam_tensor);
-  c10::optional<torch::Tensor> aparam_tensor;
-  if (!aparam.empty()) {
-    aparam_tensor =
-        torch::from_blob(
-            const_cast<VALUETYPE*>(aparam.data()),
-            {1, natoms, static_cast<std::int64_t>(aparam.size()) / natoms},
-            options)
-            .to(device);
-  }
-  inputs.push_back(aparam_tensor);
+  inputs.push_back(
+      pt_input::optional_input(box, nframes, 9, options, device, "box"));
+  inputs.push_back(pt_input::optional_input(fparam, nframes, dfparam, options,
+                                            device, "fparam"));
+  inputs.push_back(pt_input::optional_input(aparam, nframes, daparam, options,
+                                            device, "aparam", natoms));
   bool do_atom_virial_tensor = atomic;
   inputs.push_back(do_atom_virial_tensor);
   c10::Dict<c10::IValue, c10::IValue> outputs =

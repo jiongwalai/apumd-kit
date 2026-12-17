@@ -127,7 +127,7 @@ class TestSeA(CommonTest, DescriptorTest, unittest.TestCase):
             precision,
             env_protection,
         ) = self.param
-        return env_protection != 0.0
+        return env_protection != 0.0 or CommonTest.skip_tf
 
     @property
     def skip_jax(self) -> bool:

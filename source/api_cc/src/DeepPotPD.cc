@@ -344,13 +344,15 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
                         const std::vector<VALUETYPE>& fparam,
                         const std::vector<VALUETYPE>& aparam,
                         const bool atomic) {
-  // select real atoms
-  std::vector<VALUETYPE> coord_wrapped = coord;
-  int natoms = atype.size();
-  int nframes = 1;
+  // The release Paddle export fixes the leading dimension to one frame.
+  if (coord.size() != atype.size() * 3 || (!box.empty() && box.size() != 9)) {
+    throw deepmd::deepmd_exception(
+        "Paddle inference expects a single frame of coordinates and cell");
+  }
+  const int natoms = atype.size();
   auto coord_wrapped_Tensor = predictor->GetInputHandle("coord");
   coord_wrapped_Tensor->Reshape({1, natoms, 3});
-  coord_wrapped_Tensor->CopyFromCpu(coord_wrapped.data());
+  coord_wrapped_Tensor->CopyFromCpu(coord.data());
 
   std::vector<std::int64_t> atype_64(atype.begin(), atype.end());
   auto atype_Tensor = predictor->GetInputHandle("atype");
@@ -365,13 +367,13 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   }
   std::unique_ptr<paddle_infer::Tensor> fparam_tensor;
   if (!fparam.empty()) {
-    fparam_tensor = predictor->GetInputHandle("box");
+    fparam_tensor = predictor->GetInputHandle("fparam");
     fparam_tensor->Reshape({1, static_cast<int>(fparam.size())});
     fparam_tensor->CopyFromCpu((fparam.data()));
   }
   std::unique_ptr<paddle_infer::Tensor> aparam_tensor;
   if (!aparam.empty()) {
-    aparam_tensor = predictor->GetInputHandle("box");
+    aparam_tensor = predictor->GetInputHandle("aparam");
     aparam_tensor->Reshape(
         {1, natoms, static_cast<int>(aparam.size()) / natoms});
     aparam_tensor->CopyFromCpu((aparam.data()));

@@ -6,6 +6,7 @@
 #include <tensorflow/c/c_api.h>
 #include <tensorflow/c/eager/c_api.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -373,11 +374,11 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   if (nloc_real == 0) {
     // no real atoms, fill 0 for all outputs
     // this can prevent a Xla error
-    ener.resize(nframes, 0.0);
-    force_.resize(static_cast<size_t>(nframes) * nall * 3, 0.0);
-    virial.resize(static_cast<size_t>(nframes) * 9, 0.0);
-    atom_energy_.resize(static_cast<size_t>(nframes) * nall, 0.0);
-    atom_virial_.resize(static_cast<size_t>(nframes) * nall * 9, 0.0);
+    ener.assign(nframes, 0.0);
+    force_.assign(static_cast<size_t>(nframes) * nall * 3, 0.0);
+    virial.assign(static_cast<size_t>(nframes) * 9, 0.0);
+    atom_energy_.assign(static_cast<size_t>(nframes) * nall, 0.0);
+    atom_virial_.assign(static_cast<size_t>(nframes) * nall * 9, 0.0);
     return;
   }
 
@@ -403,8 +404,14 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   input_list[0] =
       add_input(op, coord_double, coord_shape, data_tensor[0], status);
   // atype
+  std::vector<int> atype_input(static_cast<size_t>(nframes) * nloc_real);
+  for (int ff = 0; ff < nframes; ++ff) {
+    std::copy(atype.begin(), atype.end(),
+              atype_input.begin() + static_cast<size_t>(ff) * nloc_real);
+  }
   std::vector<int64_t> atype_shape = {nframes, nloc_real};
-  input_list[1] = add_input(op, atype, atype_shape, data_tensor[1], status);
+  input_list[1] =
+      add_input(op, atype_input, atype_shape, data_tensor[1], status);
   // box
   int box_size = box_double.size() > 0 ? 3 : 0;
   std::vector<int64_t> box_shape = {nframes, box_size, box_size};
@@ -522,11 +529,11 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   if (nloc_real == 0) {
     // no real atoms, fill 0 for all outputs
     // this can prevent a Xla error
-    ener.resize(nframes, 0.0);
-    force_.resize(static_cast<size_t>(nframes) * nall * 3, 0.0);
-    virial.resize(static_cast<size_t>(nframes) * 9, 0.0);
-    atom_energy_.resize(static_cast<size_t>(nframes) * nall, 0.0);
-    atom_virial_.resize(static_cast<size_t>(nframes) * nall * 9, 0.0);
+    ener.assign(nframes, 0.0);
+    force_.assign(static_cast<size_t>(nframes) * nall * 3, 0.0);
+    virial.assign(static_cast<size_t>(nframes) * 9, 0.0);
+    atom_energy_.assign(static_cast<size_t>(nframes) * nall, 0.0);
+    atom_virial_.assign(static_cast<size_t>(nframes) * nall * 9, 0.0);
     return;
   }
 
@@ -536,12 +543,10 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   std::vector<double> fparam_double(fparam.begin(), fparam.end());
   std::vector<double> aparam_double(aparam.begin(), aparam.end());
 
-  if (padding_for_nloc != nloc_real) {
+  // Recompute from the required count: integer growth can stall below 20.
+  if (padding_for_nloc != nloc_real || padding_to_nall < nall_real) {
     padding_to_nall = nall_real * PADDING_FACTOR;
     padding_for_nloc = nloc_real;
-  }
-  while (padding_to_nall < nall_real) {
-    padding_to_nall *= PADDING_FACTOR;
   }
   // do padding
   coord_double.resize(nframes * padding_to_nall * 3, 0.0);
@@ -595,7 +600,7 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   if (lmp_list.mapping) {
     // assume nframes is 1
     for (size_t ii = 0; ii < nall_real; ii++) {
-      mapping[ii] = lmp_list.mapping[fwd_map[ii]];
+      mapping[ii] = fwd_map[lmp_list.mapping[bkw_map[ii]]];
     }
   } else if (nloc_real == nall_real) {
     // no ghost atoms

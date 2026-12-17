@@ -99,7 +99,7 @@ class TestSeT(CommonTest, DescriptorTest, unittest.TestCase):
             precision,
             env_protection,
         ) = self.param
-        return env_protection != 0.0 or excluded_types
+        return env_protection != 0.0 or excluded_types or CommonTest.skip_tf
 
     skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
     skip_jax = not INSTALLED_JAX

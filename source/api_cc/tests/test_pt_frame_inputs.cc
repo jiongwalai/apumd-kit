@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include <gtest/gtest.h>
+
+#include <vector>
+
+#include "DeepPot.h"
+#include "DeepSpin.h"
+#ifdef BUILD_PYTORCH
+#include "../src/pt_frame_inputs.h"
+#endif
+
+namespace {
+using Values = std::vector<double>;
+const Values coord = {12.83, 2.56, 2.18, 12.09, 2.87, 2.74, 0.25, 3.32, 1.68,
+                      3.36,  3.00, 1.81, 3.51,  2.51, 2.60, 4.27, 3.22, 1.56};
+const Values box = {13., 0., 0., 0., 13., 0., 0., 0., 13.};
+const std::vector<int> types = {0, 1, 1, 0, 1, 1};
+
+Values join_frames(Values first, const Values& second) {
+  first.insert(first.end(), second.begin(), second.end());
+  return first;
+}
+
+void check_frame(const Values& batch, const Values& frame, size_t index) {
+  ASSERT_EQ(batch.size(), frame.size() * 2);
+  for (size_t ii = 0; ii < frame.size(); ++ii) {
+    EXPECT_NEAR(batch[index * frame.size() + ii], frame[ii], 1e-10);
+  }
+}
+
+#ifdef BUILD_PYTORCH
+TEST(PTFrameInputs, OwnsCompactMappingOnCpu) {
+  // Original atom 1 is excluded. Atom 3 is a ghost of atom 2.
+  const int mapping[] = {0, 1, 2, 2};
+  const std::vector<int> fwd = {0, -1, 1, 2}, bkw = {0, 2, 3};
+  auto cached =
+      deepmd::pt_input::compact_mapping(mapping, fwd, bkw, torch::kCPU);
+  ASSERT_TRUE(cached.has_value());
+  // A borrowed from_blob buffer is not resizable on CPU.
+  EXPECT_TRUE(cached->storage().resizable());
+  EXPECT_TRUE(cached->equal(torch::tensor({{0, 1, 1}}, torch::kInt64)));
+  EXPECT_FALSE(
+      deepmd::pt_input::compact_mapping(nullptr, fwd, bkw, torch::kCPU));
+}
+#endif
+
+TEST(PTFrameInputs, EnergyBatchMatchesSingleFrames) {
+  deepmd::DeepPot model("../../tests/infer/deeppot_sea.pth");
+  Values coord2 = coord, box2 = box;
+  coord2[3] += 0.1;
+  box2[0] += 0.25;
+  Values e, f, v, ae, av;
+  model.compute(e, f, v, ae, av, join_frames(coord, coord2), types,
+                join_frames(box, box2));
+  ASSERT_EQ(e.size(), 2);
+  for (size_t ii = 0; ii < 2; ++ii) {
+    Values se, sf, sv, sae, sav;
+    model.compute(se, sf, sv, sae, sav, ii ? coord2 : coord, types,
+                  ii ? box2 : box);
+    check_frame(e, se, ii);
+    check_frame(f, sf, ii);
+    check_frame(v, sv, ii);
+    check_frame(ae, sae, ii);
+    check_frame(av, sav, ii);
+  }
+  coord2.pop_back();
+  EXPECT_THROW(model.compute(e, f, v, coord2, types, box),
+               deepmd::deepmd_exception);
+}
+
+TEST(PTFrameInputs, ParametersCanBeBroadcastOrFrameSpecific) {
+  deepmd::DeepPot model("../../tests/infer/fparam_aparam.pth");
+  const Values fp = {0.15, 0.35};
+  const Values ap(types.size(), 0.23);
+  const std::vector<int> all_zero(types.size(), 0);
+  Values e, f, v;
+  model.compute(e, f, v, join_frames(coord, coord), all_zero, box, fp, ap);
+  ASSERT_EQ(e.size(), 2);
+  for (size_t ii = 0; ii < 2; ++ii) {
+    Values se, sf, sv;
+    model.compute(se, sf, sv, coord, all_zero, box, Values{fp[ii]}, ap);
+    check_frame(e, se, ii);
+    check_frame(f, sf, ii);
+    check_frame(v, sv, ii);
+  }
+  EXPECT_THROW(model.compute(e, f, v, coord, all_zero, box, fp, ap),
+               deepmd::deepmd_exception);
+}
+
+TEST(PTFrameInputs, SpinBatchMatchesSingleFrames) {
+  deepmd::DeepSpin model("../../tests/infer/deeppot_dpa_spin.pth");
+  Values spin(coord.size(), 0.0);
+  spin[0] = 0.13;
+  spin[9] = 0.14;
+  Values spin2 = spin, coord2 = coord;
+  spin2[9] += 0.2;
+  coord2[3] += 0.1;
+  Values e, f, fm, v;
+  model.compute(e, f, fm, v, join_frames(coord, coord2),
+                join_frames(spin, spin2), types, box);
+  ASSERT_EQ(e.size(), 2);
+  for (size_t ii = 0; ii < 2; ++ii) {
+    Values se, sf, sfm, sv;
+    model.compute(se, sf, sfm, sv, ii ? coord2 : coord, ii ? spin2 : spin,
+                  types, box);
+    check_frame(e, se, ii);
+    check_frame(f, sf, ii);
+    check_frame(fm, sfm, ii);
+    check_frame(v, sv, ii);
+  }
+  EXPECT_THROW(
+      model.compute(e, f, fm, v, join_frames(coord, coord2), spin, types, box),
+      deepmd::deepmd_exception);
+}
+}  // namespace
