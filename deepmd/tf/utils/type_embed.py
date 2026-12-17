@@ -28,7 +28,7 @@ from deepmd.tf.utils.graph import (
     get_type_embedding_net_variables_from_graph_def,
 )
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    get_model_config,
 )
 from deepmd.tf.utils.network import (
     embedding_net,
@@ -175,6 +175,7 @@ class TypeEmbedNet:
         embedded_types
             The computational graph for embedded types
         """
+        apumd_cfg = get_model_config()
         assert ntypes == self.ntypes
         if not self.use_econf_tebd:
             types = tf.convert_to_tensor(list(range(ntypes)), dtype=tf.int32)

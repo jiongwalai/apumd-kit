@@ -10,7 +10,7 @@ from deepmd.tf.env import (
 )
 
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    get_device_config,
 )
 from deepmd.tf.apumd.utils.weight import (
     get_normalize,
@@ -26,12 +26,14 @@ def build_davg_dstd():
     r"""Get the davg and dstd from the dictionary apumd_cfg.
     The davg and dstd have been obtained by training CNN.
     """
+    apumd_cfg = get_device_config()
     davg, dstd = get_normalize(apumd_cfg.weight)
     return davg, dstd
 
 
 def check_switch_range(davg, dstd) -> None:
     r"""Check the range of switch, let it in range [-2, 14]."""
+    apumd_cfg = get_device_config()
     rmin = apumd_cfg.dscp["rcut_smth"]
     ntype = apumd_cfg.dscp["ntype"]
     NIDP = apumd_cfg.dscp["NIDP"]
@@ -67,6 +69,7 @@ def check_switch_range(davg, dstd) -> None:
 
 def build_op_descriptor():
     r"""Replace se_a.py/DescrptSeA/build."""
+    apumd_cfg = get_device_config()
     if apumd_cfg.quantize_descriptor:
         # [rij^2, xij, yij, zij]
         return op_module.prod_env_mat_a_mix_nvnmd_quantize
@@ -77,6 +80,7 @@ def build_op_descriptor():
 def build_recovered(
     descrpt, t_avg, t_std, atype, Na, ntypes, rcut_r_smth, filter_precision
 ):
+    apumd_cfg = get_device_config()
     NIDP = apumd_cfg.dscp["NIDP"]
     # look up for avg and std
     t_avg = tf.reshape(t_avg, [ntypes, -1, 4])
@@ -126,6 +130,7 @@ def descrpt2shkr(inputs):
     where :math:`r_{ji} = (x_{ji}, y_{ji}, z_{ji})` and
     :math:`h_{ji} = \frac{s_{ji} r_{ji}}`.
     """
+    apumd_cfg = get_device_config()
     NIDP = apumd_cfg.dscp["NIDP"]
     ndescrpt = NIDP * 4
 
@@ -194,6 +199,7 @@ def descrpt2shkr(inputs):
 
 def filter_lower_R42GR(inputs_i, atype, nei_type_vec, recovered_switch):
     r"""Replace se_a.py/DescrptSeA/_filter_lower."""
+    apumd_cfg = get_device_config()
     shape_i = inputs_i.get_shape().as_list()
     inputs_reshape = tf.reshape(inputs_i, [-1, 4])
     M1 = apumd_cfg.dscp["M1"]
@@ -264,6 +270,7 @@ def filter_lower_R42GR(inputs_i, atype, nei_type_vec, recovered_switch):
 
 def filter_GR2D(xyz_scatter_1):
     r"""Replace se_a.py/_filter."""
+    apumd_cfg = get_device_config()
     NIX = apumd_cfg.dscp["NIX"]
     M1 = apumd_cfg.dscp["M1"]
     M2 = apumd_cfg.dscp["M2"]
