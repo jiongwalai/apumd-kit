@@ -588,8 +588,6 @@ def _cpu_force_virial(*args: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Ten
     same attribution (force = sum(dst) - sum(src) per node, each edge's
     -g (x) r term attributed to its source node) in floating point.
     """
-    from deepmd.kernels.cuda.dpa1.canonical import _cpu_backward
-
     (
         descriptor_gradient,
         moment,
