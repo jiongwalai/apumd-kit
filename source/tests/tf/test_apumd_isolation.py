@@ -140,3 +140,23 @@ def test_predictions_ignore_exported_weights(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(apumd_cfg, "weight", {"t_bias_atom_e": np.array([5.0, 6.0])})
     for actual, expected in zip(_predict(), reference, strict=True):
         np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_restore_without_frame_parameters() -> None:
+    """Mode-2 checkpoints without frame parameters omit the empty matrix."""
+    from deepmd.tf.apumd.utils.network import (
+        one_layer_f,
+    )
+
+    config = ApumdConfig({})
+    config.numb_fparam = 0
+    config.restore_fitting_net = True
+    config.weight = {}
+    with tf.Graph().as_default(), config.model_build(), tf.variable_scope("layer_0"):
+        matrix = one_layer_f(
+            [1, 8], 128, 0.0, 1.0, tf.float64, True, None, 3, True, "layer_0"
+        )
+        assert matrix.name == "layer_0/fweight:0"
+        with tf.Session() as sess:
+            sess.run(tf.global_variables_initializer())
+            assert sess.run(matrix).shape == (0, 128)
