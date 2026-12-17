@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import pytest
+
 from deepmd.pt.apumd.entrypoints.freeze import (
     convert_pt_name_to_apumd,
     save_weight_pt,
 )
+
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 
 def test_convert_mapping_basic():

@@ -23,10 +23,7 @@ from deepmd.pt.apumd.entrypoints.wrap import (
     Wrap,
 )
 
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 
 class _DummyModel:
@@ -38,8 +35,9 @@ class _DummyModel:
 
 
 def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
+    tf_dir = Path(__file__).resolve().parents[1] / "tf"
     ref_weight = np.load(
-        "source/tests/tf/apumd/ref/weight_v0_cnn.npy", allow_pickle=True
+        tf_dir / "nvnmd" / "ref" / "weight_v1_cnn.npy", allow_pickle=True
     )[0]
     state = OrderedDict()
     for key, val in ref_weight.items():
@@ -50,7 +48,7 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     out_weight = tmp_path / "weight_pt.npy"
     out_map = tmp_path / "map_pt.npy"
     out_model = tmp_path / "model.pb"
-    config_file = "source/tests/tf/apumd/ref/config_v0_cnn.npy"
+    config_file = str(tf_dir / "apumd" / "ref" / "config_v1_cnn.npy")
 
     dic = save_weight_pt(model, str(out_weight))
     assert "train_attr.min_nbor_dist" in dic
