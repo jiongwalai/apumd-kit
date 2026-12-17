@@ -251,13 +251,10 @@ void DeepPotPT::compute(ENERGYVTYPE& ener,
   }
   c10::optional<torch::Tensor> aparam_tensor;
   if (!aparam_.empty()) {
-    aparam_tensor =
-        torch::from_blob(
-            const_cast<VALUETYPE*>(aparam_.data()),
-            {1, lmp_list.inum,
-             static_cast<std::int64_t>(aparam_.size()) / lmp_list.inum},
-            options)
-            .to(device);
+    const int nparam = aparam_nall ? nall_real : nloc_real;
+    aparam_tensor = torch::from_blob(const_cast<VALUETYPE*>(aparam_.data()),
+                                     {1, nparam, daparam}, options)
+                        .to(device);
   }
   // Build charge_spin tensor (always float64): use the runtime value when
   // provided, otherwise fall back to the model's stored default_chg_spin.
