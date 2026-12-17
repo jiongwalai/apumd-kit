@@ -895,7 +895,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
         nfnl = dmatrix.shape[0]
         # nfnl x nnei x 4
         rr = dmatrix
-        rr = rr * exclude_mask[:, :, None] * nlist_mask.view(-1, self.nnei, 1)
+        rr = rr * exclude_mask[:, :, None]
+        if self._apumd_enable:
+            rr = rr * nlist_mask.view(-1, self.nnei, 1)
         ss = rr[:, :, :1]
         diff_flat = diff.view(nfnl, nnei, 3)
         nlist_mask_flat = nlist_mask.view(nfnl, nnei)
