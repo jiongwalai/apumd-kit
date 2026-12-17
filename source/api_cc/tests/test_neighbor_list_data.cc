@@ -109,6 +109,54 @@ TEST(TestNeighborListData, CopyFromNlistInumZero) {
   EXPECT_TRUE(data.jlist.empty());
 }
 
+TEST(TestNeighborListData, DenseRowsUseOnlyListedCenters) {
+  // Only two centers are listed. Rows absent from the list may be stale.
+  int centers[] = {3, 0};
+  int counts[] = {1, 1, 1, 2};
+  int a[] = {3}, stale[] = {1}, b[] = {0, 0x102};
+  int* rows[] = {a, stale, stale, b};
+  InputNlist src(2, centers, counts, rows);
+  src.set_mask(0xff);
+  NeighborListData data;
+  data.jlist = {{1}, {0}, {1}, {2}};
+  data.copy_from_nlist(src, 4);
+  EXPECT_EQ(data.ilist, (std::vector<int>{0, 1, 2, 3}));
+  EXPECT_EQ(data.jlist, (std::vector<std::vector<int>>{{3}, {}, {}, {0, 2}}));
+
+  data.shuffle_exclude_empty({0, -1, 1, 2});
+  data.padding();
+  EXPECT_EQ(data.ilist, (std::vector<int>{0, 1, 2}));
+  EXPECT_EQ(data.jlist,
+            (std::vector<std::vector<int>>{{2, -1}, {-1, -1}, {0, 1}}));
+
+  data.copy_from_nlist(InputNlist{}, 3);
+  EXPECT_EQ(data.ilist, (std::vector<int>{0, 1, 2}));
+  EXPECT_EQ(data.jlist, (std::vector<std::vector<int>>{{}, {}, {}}));
+}
+
+TEST(TestNeighborListData, DenseRowsValidateLocalIndices) {
+  NeighborListData data;
+  int center = 2, count = 0;
+  InputNlist src(1, &center, &count, nullptr);
+  EXPECT_THROW(data.copy_from_nlist(src, 2), deepmd_exception);
+  center = -1;
+  EXPECT_THROW(data.copy_from_nlist(src, 2), deepmd_exception);
+  EXPECT_THROW(data.copy_from_nlist(src, 0), deepmd_exception);
+  center = 0;
+  count = -1;
+  EXPECT_THROW(data.copy_from_nlist(src, 1), deepmd_exception);
+}
+
+TEST(TestNeighborListData, KeepPackedRowsWithoutLocalSize) {
+  int centers[] = {3, 0}, counts[] = {1, 0};
+  int neighbor = 2;
+  int* rows[] = {&neighbor, nullptr};
+  NeighborListData data;
+  data.copy_from_nlist(InputNlist(2, centers, counts, rows));
+  EXPECT_EQ(data.ilist, (std::vector<int>{3, 0}));
+  EXPECT_EQ(data.jlist, (std::vector<std::vector<int>>{{2}, {}}));
+}
+
 // Round-trip: convert_nlist(jagged) → copy_from_nlist → make_inlist
 // must preserve both empty and non-empty rows without UB.
 TEST(TestNeighborListData, RoundTripWithEmptyRows) {

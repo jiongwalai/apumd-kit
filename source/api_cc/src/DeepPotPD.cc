@@ -226,7 +226,7 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   atype_Tensor->CopyFromCpu(datype.data());
 
   if (ago == 0) {
-    nlist_data.copy_from_nlist(lmp_list);
+    nlist_data.copy_from_nlist(lmp_list, nall - nghost);
     nlist_data.shuffle_exclude_empty(fwd_map);
     nlist_data.padding();
     if (do_message_passing == 1 && nghost > 0) {
