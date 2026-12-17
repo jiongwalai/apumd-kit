@@ -185,7 +185,6 @@ class MapTable:
                 dats = []
                 for ii in range(len(val)):
                     val_i = val[ii]
-                    nr = np.shape(val_i)[0]
                     nc = np.shape(val_i)[1] // 4
                     dat_i = np.zeros([n, nc])  # pylint: disable=no-explicit-dtype
                     for kk in range(n):
@@ -392,6 +391,7 @@ class MapTable:
             s = tf.reshape(s, [-1, 1])
             h = tf.reshape(h, [-1, 1])
             return [s], [h]
+        return None
 
     def build_u2s_grad(self):
         r"""Build gradient of s with respect to u (r^2)."""
