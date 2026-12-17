@@ -525,10 +525,19 @@ TYPED_TEST(TestInferDeepPotA, cpu_lmp_nlist_type_sel_atomic) {
 
   // dp compute
   double ener;
-  std::vector<VALUETYPE> force_(nall * 3, 0.0), virial(9, 0.0), atomic_energy,
-      atomic_virial;
+  // Pre-fill reused outputs to expose stale values at excluded atoms.
+  std::vector<VALUETYPE> force_(nall * 3, 1.0), virial(9, 0.0),
+      atomic_energy(nall, 1.0), atomic_virial(nall * 9, 1.0);
   dp.compute(ener, force_, virial, atomic_energy, atomic_virial, coord_cpy,
              atype_cpy, box, nall - nloc, inlist, 0);
+  ASSERT_EQ(atomic_energy.size(), nall);
+  ASSERT_EQ(atomic_virial.size(), nall * 9);
+  for (int ii = 0; ii < nvir; ++ii) {
+    EXPECT_EQ(atomic_energy[ii], 0.0);
+    for (int dd = 0; dd < 9; ++dd) {
+      EXPECT_EQ(atomic_virial[ii * 9 + dd], 0.0);
+    }
+  }
   // fold back
   std::vector<VALUETYPE> force;
   _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);

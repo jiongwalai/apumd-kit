@@ -289,8 +289,8 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   //               cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
 
   // bkw map
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  force_mag.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
+  force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
+  force_mag.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
   select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   select_map<VALUETYPE>(force_mag, dforce_mag, bkw_map, 3, nframes,
@@ -314,7 +314,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
     // datom_virial.assign(
     //     cpu_atom_virial_.data_ptr<VALUETYPE>(),
     //     cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
+    atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
     // atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);

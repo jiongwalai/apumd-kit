@@ -449,7 +449,8 @@ TYPED_TEST(TestInferDeepSpinDpaPtNopbc, cpu_lmp_nlist_null_atom_in_middle) {
       {1, 2, 4, 5, 6}, {0, 2, 4, 5, 6}, {0, 1, 4, 5, 6}, {},
       {0, 1, 2, 5, 6}, {0, 1, 2, 4, 6}, {0, 1, 2, 4, 5}};
   double padded_energy;
-  std::vector<VALUETYPE> padded_force, padded_force_mag, padded_virial;
+  std::vector<VALUETYPE> padded_force(padded_coord.size(), 1.0),
+      padded_force_mag(padded_spin.size(), 1.0), padded_virial;
   compute_with_nlist(padded_energy, padded_force, padded_force_mag,
                      padded_virial, padded_coord, padded_spin, padded_atype,
                      padded_nlist);
