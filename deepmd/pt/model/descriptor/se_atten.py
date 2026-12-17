@@ -1114,7 +1114,6 @@ class GatedAttentionLayer(nn.Module):
             stddev=1.0,
             precision=precision,
             seed=child_seed(seed, 0),
-            trainable=trainable,
         )
         self.out_proj = MLPLayer(
             hidden_dim,
@@ -1125,8 +1124,9 @@ class GatedAttentionLayer(nn.Module):
             stddev=1.0,
             precision=precision,
             seed=child_seed(seed, 1),
-            trainable=trainable,
         )
+        # The release MLPLayer uses the standard PyTorch parameter API.
+        self.requires_grad_(trainable)
 
     def forward(
         self,

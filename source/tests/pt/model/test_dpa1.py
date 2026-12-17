@@ -154,3 +154,18 @@ class TestDescrptSeAtten(unittest.TestCase, TestCaseSingleFrameWithNlist):
             # dd1 = DescrptDPA1.deserialize(dd0.serialize())
             model = torch.jit.script(dd0)
             # model = torch.jit.script(dd1)
+
+
+def test_attention_projection_trainability() -> None:
+    """The release MLP must respect the attention layer's freeze setting."""
+    from deepmd.pt.model.descriptor.se_atten import (
+        GatedAttentionLayer,
+    )
+
+    for trainable in (False, True):
+        layer = GatedAttentionLayer(
+            nnei=4, embed_dim=8, hidden_dim=8, num_heads=1, trainable=trainable
+        )
+        for projection in (layer.in_proj, layer.out_proj):
+            assert projection.matrix.requires_grad is trainable
+            assert projection.bias.requires_grad is trainable
