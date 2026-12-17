@@ -6,6 +6,7 @@
 #include "DeepPot.h"
 #include "DeepSpin.h"
 #ifdef BUILD_PYTORCH
+#include "../src/pt_comm.h"
 #include "../src/pt_frame_inputs.h"
 #endif
 
@@ -29,6 +30,48 @@ void check_frame(const Values& batch, const Values& frame, size_t index) {
 }
 
 #ifdef BUILD_PYTORCH
+TEST(PTFrameInputs, RefreshCommunicationOnRebuild) {
+  torch::Dict<std::string, torch::Tensor> comm;
+  auto rebuild = [&](const deepmd::InputNlist& list) {
+    deepmd::build_comm_dict(comm, list, list.sendlist, list.sendnum,
+                            list.recvnum);
+  };
+
+  int atom = 0;
+  int* rows[] = {&atom, &atom};
+  int one = 1;
+  deepmd::InputNlist first(0, nullptr, nullptr, nullptr, 1, &one, &one, nullptr,
+                           rows, &one, &one, nullptr);
+  rebuild(first);
+  ASSERT_EQ(comm.at("send_num").size(0), 1);
+  EXPECT_EQ(comm.at("communicator").item<int64_t>(), 0);
+
+  // A new domain decomposition can replace every buffer and the swap count.
+  int send[] = {1, 0}, recv[] = {0, 1};
+  int src[] = {2, 3}, dst[] = {3, 2};
+  int* new_rows[] = {&atom, nullptr};
+  int64_t world = 17;
+  deepmd::InputNlist second(0, nullptr, nullptr, nullptr, 2, send, recv,
+                            nullptr, new_rows, src, dst, &world);
+  rebuild(second);
+  EXPECT_EQ(comm.size(), 6u);
+  for (auto key :
+       {"send_list", "send_proc", "recv_proc", "send_num", "recv_num"}) {
+    EXPECT_EQ(comm.at(key).size(0), 2);
+  }
+  EXPECT_EQ(comm.at("send_list").data_ptr(), static_cast<void*>(new_rows));
+  EXPECT_EQ(comm.at("send_proc").data_ptr<int>(), src);
+  EXPECT_EQ(comm.at("recv_proc").data_ptr<int>(), dst);
+  EXPECT_EQ(comm.at("send_num").data_ptr<int>(), send);
+  EXPECT_EQ(comm.at("recv_num").data_ptr<int>(), recv);
+  EXPECT_EQ(comm.at("communicator").data_ptr<int64_t>(), &world);
+
+  rebuild(deepmd::InputNlist{});
+  EXPECT_EQ(comm.at("send_list").numel(), 0);
+  EXPECT_EQ(comm.at("send_num").numel(), 0);
+  EXPECT_EQ(comm.at("communicator").item<int64_t>(), 0);
+}
+
 TEST(PTFrameInputs, OwnsCompactMappingOnCpu) {
   // Original atom 1 is excluded. Atom 3 is a ghost of atom 2.
   const int mapping[] = {0, 1, 2, 2};

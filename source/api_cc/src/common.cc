@@ -292,7 +292,6 @@ void deepmd::NeighborListData::shuffle_exclude_empty(
       new_ilist.push_back(ilist[ii]);
     }
   }
-  int new_inum = new_ilist.size();
   for (int ii = 0; ii < jlist.size(); ++ii) {
     if (ilist[ii] >= 0) {
       std::vector<int> tmp_jlist;

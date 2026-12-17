@@ -165,6 +165,27 @@ void DeepPotPD::init(const std::string& model,
 }
 DeepPotPD::~DeepPotPD() {}
 
+namespace {
+// A single frame with no local contributions still uses the original atom
+// layout for forces and atomic outputs, including ghosts and excluded atoms.
+template <typename T>
+void zero_empty_frame(std::vector<ENERGYTYPE>& energy,
+                      std::vector<T>& force,
+                      std::vector<T>& virial,
+                      std::vector<T>& atom_energy,
+                      std::vector<T>& atom_virial,
+                      size_t nall,
+                      bool atomic) {
+  energy.assign(1, 0.0);
+  force.assign(nall * 3, 0.0);
+  virial.assign(9, 0.0);
+  if (atomic) {
+    atom_energy.assign(nall, 0.0);
+    atom_virial.assign(nall * 9, 0.0);
+  }
+}
+}  // namespace
+
 template <typename VALUETYPE, typename ENERGYVTYPE>
 void DeepPotPD::compute(ENERGYVTYPE& ener,
                         std::vector<VALUETYPE>& force,
@@ -189,7 +210,11 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
-  int nloc = nall_real - nghost_real;
+  if (nloc_real == 0) {
+    zero_empty_frame(ener, force, virial, atom_energy, atom_virial,
+                     atype.size(), atomic);
+    return;
+  }
   int nframes = 1;
   std::vector<VALUETYPE> coord_wrapped = dcoord;
   auto coord_wrapped_Tensor = predictor_fl->GetInputHandle("coord");
@@ -215,7 +240,8 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   }
   std::vector<int> firstneigh = createNlistTensorPD(nlist_data.jlist);
   firstneigh_tensor = predictor_fl->GetInputHandle("nlist");
-  firstneigh_tensor->Reshape({1, nloc, (int)firstneigh.size() / (int)nloc});
+  firstneigh_tensor->Reshape(
+      {1, nloc_real, static_cast<int>(firstneigh.size() / nloc_real)});
   firstneigh_tensor->CopyFromCpu(firstneigh.data());
   bool do_atom_virial_tensor = atomic;
   std::unique_ptr<paddle_infer::Tensor> fparam_tensor;
@@ -326,6 +352,10 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
         "Paddle inference expects a single frame of coordinates and cell");
   }
   const int natoms = atype.size();
+  if (natoms == 0) {
+    zero_empty_frame(ener, force, virial, atom_energy, atom_virial, 0, atomic);
+    return;
+  }
   auto coord_wrapped_Tensor = predictor->GetInputHandle("coord");
   coord_wrapped_Tensor->Reshape({1, natoms, 3});
   coord_wrapped_Tensor->CopyFromCpu(coord.data());
