@@ -131,8 +131,7 @@ def descrpt2shkr(inputs):
     :math:`h_{ji} = \frac{s_{ji} r_{ji}}`.
     """
     apumd_cfg = get_device_config()
-    NIDP = apumd_cfg.dscp["NIDP"]
-    ndescrpt = NIDP * 4
+    _ = apumd_cfg.dscp["NIDP"]
 
     # (nf*na*ni, 4)
     inputs_reshape = tf.reshape(inputs, [-1, 4])

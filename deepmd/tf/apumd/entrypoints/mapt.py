@@ -202,7 +202,6 @@ class MapTable:
                 dats = []
                 for ii in range(len(val)):
                     val_i = val[ii]
-                    nr = np.shape(val_i)[0]
                     nc = np.shape(val_i)[1] // 4
                     dat_i = np.zeros([n, nc], dtype=GLOBAL_NP_FLOAT_PRECISION)
                     for kk in range(n):

@@ -2,6 +2,7 @@
 import copy
 import logging
 import os
+from pathlib import Path
 from typing import (
     Any,
 )
@@ -188,11 +189,8 @@ def train_apumd(
     LOG_CNN = os.path.join(PATH_CNN, "train.log")
     MODEL_CNN = os.path.join(PATH_CNN, "model.pb")
 
-    # normailize input file
-    try:
-        os.remove(CONFIG_CNN)
-    except FileNotFoundError:
-        pass
+    # A fresh training directory has no previous configuration to remove.
+    Path(CONFIG_CNN).unlink(missing_ok=True)
     jdata_s1 = normalized_input(INPUT, PATH_CNN, CONFIG_CNN)
     FioDic().save(INPUT_CNN, jdata_s1)
     apumd_cfg.save(CONFIG_CNN)
