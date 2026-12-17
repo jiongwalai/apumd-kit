@@ -969,11 +969,21 @@ void check_lmp_nlist_type_sel(deepmd::DeepPot& dp,
   }
 
   double energy = 0.0;
-  std::vector<ValueType> force_all(nall * 3, 0.0), virial(9, 0.0);
+  // Pre-fill reused outputs to expose stale values at excluded atoms.
+  std::vector<ValueType> force_all(nall * 3, 1.0), virial(9, 0.0);
   if (atomic) {
-    std::vector<ValueType> atomic_energy, atomic_virial;
+    std::vector<ValueType> atomic_energy(nall, 1.0),
+        atomic_virial(nall * 9, 1.0);
     dp.compute(energy, force_all, virial, atomic_energy, atomic_virial,
                coord_cpy, atype_cpy, box, nall - nloc, inlist, 0);
+    ASSERT_EQ(atomic_energy.size(), nall);
+    ASSERT_EQ(atomic_virial.size(), nall * 9);
+    for (int ii = 0; ii < nvir; ++ii) {
+      EXPECT_EQ(atomic_energy[ii], 0.0);
+      for (int dd = 0; dd < 9; ++dd) {
+        EXPECT_EQ(atomic_virial[ii * 9 + dd], 0.0);
+      }
+    }
   } else {
     dp.compute(energy, force_all, virial, coord_cpy, atype_cpy, box,
                nall - nloc, inlist, 0);
