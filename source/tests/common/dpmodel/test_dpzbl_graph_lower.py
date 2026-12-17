@@ -113,6 +113,21 @@ def test_zbl_model_serves_the_graph_lower(tmp_path):
     assert tm.supports_canonical_graph()
 
 
+def test_zbl_attention_retains_dense_neighbor_slots(tmp_path):
+    """A switched attention model must match its dense neighbor-list export."""
+    table = _pair_table_file(tmp_path / "table.txt")
+    ds = DescrptDPA1(rcut=RCUT, rcut_smth=0.5, sel=DP_SEL, ntypes=2, attn_layer=1)
+    ft = InvarFitting("energy", 2, ds.get_dim_out(), 1, mixed_types=True)
+    dp = DPAtomicModel(ds, ft, type_map=TYPE_MAP)
+    pair = PairTabAtomicModel(tab_file=table, rcut=RCUT, sel=ZBL_SEL, type_map=TYPE_MAP)
+    am = DPZBLLinearEnergyAtomicModel(
+        dp, pair, sw_rmin=1.0, sw_rmax=2.0, type_map=TYPE_MAP
+    )
+    assert dp.uses_graph_lower()
+    assert pair.uses_graph_lower()
+    assert not am.uses_graph_lower()
+
+
 def test_pair_tab_graph_matches_dense(tmp_path):
     tab_file = _pair_table_file(tmp_path / "table.txt")
     tm = PairTabAtomicModel(
