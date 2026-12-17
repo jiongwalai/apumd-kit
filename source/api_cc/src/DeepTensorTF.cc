@@ -97,14 +97,13 @@ void DeepTensorTF::get_vector(std::vector<VT> &vec,
 
 template <typename MODELTYPE, typename VALUETYPE>
 void DeepTensorTF::run_model(
-    std::vector<VALUETYPE> &d_tensor_,
-    Session *session,
-    const std::vector<std::pair<std::string, Tensor>> &input_tensors,
-    const AtomMap &atommap,
-    const std::vector<int> &sel_fwd,
-    const int nghost) {
+    std::vector<VALUETYPE>& d_tensor_,
+    Session* session,
+    const std::vector<std::pair<std::string, Tensor>>& input_tensors,
+    const AtomMap& atommap,
+    const std::vector<int>& sel_fwd,
+    const int /*nghost*/) {
   unsigned nloc = atommap.get_type().size();
-  unsigned nall = nloc + nghost;
   if (nloc == 0) {
     // return empty
     d_tensor_.clear();
