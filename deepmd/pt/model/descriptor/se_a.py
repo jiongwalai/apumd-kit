@@ -470,7 +470,13 @@ class DescrptSeA(BaseDescriptor, torch.nn.Module):
 @DescriptorBlock.register("se_e2_a")
 class DescrptBlockSeA(DescriptorBlock):
     ndescrpt: Final[int]
-    __constants__: ClassVar[list] = ["ndescrpt"]
+    # These flags are fixed at construction. TorchScript can then discard
+    # the eager APUMD table lookups when scripting an ordinary descriptor.
+    __constants__: ClassVar[list] = [
+        "ndescrpt",
+        "_apumd_enable",
+        "_apumd_quantize_descriptor",
+    ]
 
     def __init__(
         self,
