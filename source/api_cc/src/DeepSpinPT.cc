@@ -160,7 +160,6 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
-  int nloc = nall_real - nghost_real;
   // Detect whether any NULL-type atoms were filtered out.
   bool has_null_atoms = (nall_real < nall);
   int nframes = 1;
@@ -216,13 +215,10 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   }
   c10::optional<torch::Tensor> aparam_tensor;
   if (!aparam_.empty()) {
-    aparam_tensor =
-        torch::from_blob(
-            const_cast<VALUETYPE*>(aparam_.data()),
-            {1, lmp_list.inum,
-             static_cast<std::int64_t>(aparam_.size()) / lmp_list.inum},
-            options)
-            .to(device);
+    const int nparam = aparam_nall ? nall_real : nloc_real;
+    aparam_tensor = torch::from_blob(const_cast<VALUETYPE*>(aparam_.data()),
+                                     {1, nparam, daparam}, options)
+                        .to(device);
   }
   auto outputs =
       (do_message_passing)
@@ -268,8 +264,8 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   }
 
   // bkw map
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  force_mag.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
+  force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
+  force_mag.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
   select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   select_map<VALUETYPE>(force_mag, dforce_mag, bkw_map, 3, nframes,
@@ -284,7 +280,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
     datom_energy.assign(
         cpu_atom_energy_.data_ptr<VALUETYPE>(),
         cpu_atom_energy_.data_ptr<VALUETYPE>() + cpu_atom_energy_.numel());
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
+    atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);
     if (outputs.contains(c10::IValue("extended_virial"))) {
@@ -295,7 +291,8 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
       datom_virial.assign(
           cpu_atom_virial_.data_ptr<VALUETYPE>(),
           cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
-      atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+      atom_virial.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9,
+                         0.0);
       select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,
                             fwd_map.size(), nall_real);
     } else {

@@ -31,6 +31,7 @@ stays the python reference (as in the master-aligned fork of
 :mod:`deepmd.kernels`).
 """
 
+import importlib
 import os
 import unittest
 from typing import (
@@ -70,7 +71,6 @@ def _reference_moments(
     stride0, stride1 = case.stride0, case.stride1
     protection = getattr(case, "protection", 1e-8)
     node_count = case.atype.numel()
-    physical = int(case.destination_row_ptr[-1])
     width = table.shape[1] // 6
     segments = table.shape[0]
     first_stride = int((upper - lower) / stride0)
@@ -206,7 +206,6 @@ def _reference_edge_gradient(
     """fp64 autograd reference of the backward: the edge gradients of
     ``sum(grrg * dgrad)`` through the reference moments.
     """
-    device = case.edge_vec.device
     vec = case.edge_vec.clone().to(torch.float64).requires_grad_(True)
     moments = _reference_moments(
         case,
@@ -268,8 +267,8 @@ class TestAxisLimitsP3(unittest.TestCase):
 
 def _kernels_python_available() -> bool:
     try:
-        import deepmd.kernels.cuda.dpa1.canonical
-        import deepmd.kernels.cuda.dpa1.graph_compress  # noqa: F401
+        importlib.import_module("deepmd.kernels.cuda.dpa1.canonical")
+        importlib.import_module("deepmd.kernels.cuda.dpa1.graph_compress")
     except Exception:
         return False
     return True

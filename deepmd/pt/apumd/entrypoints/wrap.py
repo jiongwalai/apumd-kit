@@ -277,7 +277,7 @@ class Wrap:
         return bs
 
     def wrap_fitn(self):
-        dscp = apumd_cfg.dscp
+        _ = apumd_cfg.dscp
         fitn = apumd_cfg.fitn
         weight = apumd_cfg.weight
         nbit = apumd_cfg.nbit
