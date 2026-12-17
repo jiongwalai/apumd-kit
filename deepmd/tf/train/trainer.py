@@ -88,7 +88,7 @@ log = logging.getLogger(__name__)
 
 # apumd
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    ApumdConfig,
 )
 
 # nvnmd
@@ -125,15 +125,19 @@ class DPTrainer:
             nvnmd_cfg.save()
 
         # apumd
-        self.apumd_param = jdata.get("apumd", {})
-        apumd_cfg.init_from_jdata(self.apumd_param)
-        if apumd_cfg.enable:
-            apumd_cfg.init_from_deepmd_input(model_param)
-            apumd_cfg.disp_message()
-            apumd_cfg.save()
+        self.apumd_param = jdata.get("apumd") or {}
+        self.apumd_config = ApumdConfig(
+            self.apumd_param if self.apumd_param.get("enable") else {}
+        )
+        if self.apumd_config.enable:
+            self.apumd_config.init_from_deepmd_input(model_param)
+            self.apumd_config.disp_message()
+            self.apumd_config.save()
 
-        # init model
-        self.model = Model(**model_param)
+        # Model initialization and graph construction may be interleaved
+        # with other trainers and with standalone map or wrap commands.
+        with self.apumd_config.model_build():
+            self.model = Model(**model_param)
         self.fitting = self.model.get_fitting()
 
         def get_lr_and_coef(
@@ -272,7 +276,8 @@ class DPTrainer:
 
             # neighbor_stat is moved to train.py as duplicated
         else:
-            self.model.enable_compression()
+            with self.apumd_config.model_build():
+                self.model.enable_compression()
 
         if self.is_compress or self.model_type == "compressed_model":
             tf.constant("compressed_model", name="model_type", dtype=tf.string)
@@ -283,7 +288,8 @@ class DPTrainer:
             self.model.enable_mixed_precision(self.mixed_prec)
 
         self._build_lr()
-        self._build_network(data, suffix)
+        with self.apumd_config.model_build():
+            self._build_network(data, suffix)
         self._build_training()
 
     def _build_lr(self) -> None:

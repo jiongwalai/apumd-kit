@@ -133,7 +133,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         # the pair sums of the composition -- so it combines with the module.
         long_range_models = [m for m in models if m.has_long_range()]
         if long_range_models:
-            if not all(m.uses_graph_lower() for m in models):
+            if not self._can_share_graph(models):
                 raise NotImplementedError(
                     "a sub-model carrying a long-range module is evaluated on the "
                     "NeighborGraph lower, which every sub-model of the composition "
@@ -402,16 +402,25 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """Retain every neighbor if any child requires the complete graph."""
         return any(model.requires_full_neighbor_list() for model in self.models)
 
-    def uses_graph_lower(self) -> bool:
-        """Graph-capable iff EVERY child supports the graph lower.
+    @staticmethod
+    def _can_share_graph(models: list[BaseAtomicModel]) -> bool:
+        """Check that the shared graph preserves every child's neighbor contract."""
+        if not all(model.uses_graph_lower() for model in models):
+            return False
+        if any(isinstance(model, PairTabAtomicModel) for model in models):
+            # The table was trained with a finite neighbor capacity. Its graph
+            # kernel sums every supplied edge, so an unbounded sibling would
+            # change which pairs contribute. Attention also depends on the
+            # dense slot layout and must match the neighbor-list export.
+            return not any(
+                model.requires_full_neighbor_list() or model.uses_compact_edge_pairs()
+                for model in models
+            )
+        return True
 
-        All children evaluate on the one shared graph, so a single
-        dense-only child (e.g. ``PairTabAtomicModel`` in standard DP+ZBL)
-        forces the whole composition onto the dense route; a graph
-        descriptor plus an analytical graph term (ZBL bridging) stays on the
-        graph route.
-        """
-        return all(m.uses_graph_lower() for m in self.models)
+    def uses_graph_lower(self) -> bool:
+        """Evaluate on a shared graph only when every child accepts its edges."""
+        return self._can_share_graph(self.models)
 
     def fused_decomposition(self) -> "tuple[Any, Any] | None":
         """Merge the children's parts when the composition is their plain sum.

@@ -116,19 +116,18 @@ class TensorFlowBackend(Backend):
         from deepmd.tf.utils.serialization import (
             serialize_from_file,
         )
+        from deepmd.utils.tf_apumd_graph import (
+            is_tf_apumd_graph,
+        )
 
         def hook(model_file: str) -> dict:
-            # A TF-APUMD graph moves to another backend by its weight names:
-            # deepmd.pt.apumd.entrypoints.tf2pt builds the dictionary of the
-            # PyTorch model of the same contract. The generic serializer
-            # knows neither the type-embedding branch of its first fitting
-            # layer nor its empty neighbor slots.
-            from deepmd.pt.apumd.entrypoints.tf2pt import (
-                is_tf_apumd_graph,
-                tf_apumd_model_data,
-            )
-
+            # Importing the converter initializes PyTorch, which is optional
+            # for ordinary TensorFlow graphs.
             if is_tf_apumd_graph(model_file):
+                from deepmd.pt.apumd.entrypoints.tf2pt import (
+                    tf_apumd_model_data,
+                )
+
                 return tf_apumd_model_data(model_file)
             return serialize_from_file(model_file)
 
