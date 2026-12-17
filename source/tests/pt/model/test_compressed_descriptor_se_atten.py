@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from contextlib import (
+    ExitStack,
+)
 from typing import (
     Any,
 )
@@ -22,12 +25,6 @@ from deepmd.pt.utils.nlist import (
 from ...consistent.common import (
     parameterized,
 )
-
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
-
 
 def eval_pt_descriptor(
     pt_obj: Any, natoms, coords, atype, box, mixed_types: bool = False
@@ -85,6 +82,9 @@ def eval_pt_descriptor_with_gradient(
 @parameterized(("float32", "float64"), (True, False), (1, 2, 3, 4))
 class TestDescriptorSeAtten(unittest.TestCase):
     def setUp(self) -> None:
+        devices = ExitStack()
+        self.addCleanup(devices.close)
+        devices.enter_context(torch.device("cpu"))
         (self.dtype, self.type_one_side, self.lmax) = self.param
         if self.dtype == "float32":
             self.atol = 1e-5
