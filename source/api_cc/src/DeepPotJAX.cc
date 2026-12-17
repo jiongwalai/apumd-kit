@@ -870,11 +870,11 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   if (nloc_real == 0) {
     // no real atoms, fill 0 for all outputs
     // this can prevent a Xla error
-    ener.resize(nframes, 0.0);
-    force_.resize(static_cast<size_t>(nframes) * nall * 3, 0.0);
-    virial.resize(static_cast<size_t>(nframes) * 9, 0.0);
-    atom_energy_.resize(static_cast<size_t>(nframes) * nall, 0.0);
-    atom_virial_.resize(static_cast<size_t>(nframes) * nall * 9, 0.0);
+    ener.assign(nframes, 0.0);
+    force_.assign(static_cast<size_t>(nframes) * nall * 3, 0.0);
+    virial.assign(static_cast<size_t>(nframes) * 9, 0.0);
+    atom_energy_.assign(static_cast<size_t>(nframes) * nall, 0.0);
+    atom_virial_.assign(static_cast<size_t>(nframes) * nall * 9, 0.0);
     return;
   }
 
@@ -1036,11 +1036,11 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   if (nloc_real == 0) {
     // no real atoms, fill 0 for all outputs
     // this can prevent a Xla error
-    ener.resize(nframes, 0.0);
-    force_.resize(static_cast<size_t>(nframes) * nall * 3, 0.0);
-    virial.resize(static_cast<size_t>(nframes) * 9, 0.0);
-    atom_energy_.resize(static_cast<size_t>(nframes) * nall, 0.0);
-    atom_virial_.resize(static_cast<size_t>(nframes) * nall * 9, 0.0);
+    ener.assign(nframes, 0.0);
+    force_.assign(static_cast<size_t>(nframes) * nall * 3, 0.0);
+    virial.assign(static_cast<size_t>(nframes) * 9, 0.0);
+    atom_energy_.assign(static_cast<size_t>(nframes) * nall, 0.0);
+    atom_virial_.assign(static_cast<size_t>(nframes) * nall * 9, 0.0);
     return;
   }
 
@@ -1056,12 +1056,10 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
 
   int nall_model = nall_real;
   if (uses_xla_compilation_) {
-    if (padding_for_nloc != nloc_real) {
+    // Recompute from the required count: integer growth can stall below 20.
+    if (padding_for_nloc != nloc_real || padding_to_nall < nall_real) {
       padding_to_nall = nall_real * PADDING_FACTOR;
       padding_for_nloc = nloc_real;
-    }
-    while (padding_to_nall < nall_real) {
-      padding_to_nall *= PADDING_FACTOR;
     }
     nall_model = padding_to_nall;
   }
