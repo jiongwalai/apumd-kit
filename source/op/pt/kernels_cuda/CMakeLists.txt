@@ -137,13 +137,9 @@ else()
   set_target_properties(deepmd_kernels_cuda PROPERTIES INSTALL_RPATH
                                                        "$ORIGIN")
 endif()
-# Same reasoning as deepmd_op_pt: resolve dependencies from deepmd/lib first
-# (old-style DT_RPATH), not from the build environment.
-set_property(TARGET deepmd_kernels_cuda PROPERTY INSTALL_RPATH_USE_LINK_PATH
-                                                 OFF)
-set_property(TARGET deepmd_kernels_cuda PROPERTY BUILD_RPATH_USE_ORIGIN ON)
-set_property(TARGET deepmd_kernels_cuda PROPERTY SKIP_BUILD_RPATH ON)
-target_link_options(deepmd_kernels_cuda PRIVATE "-Wl,--disable-new-dtags")
+if(DEEPMD_HAS_NO_NEW_DTAGS)
+  target_link_options(deepmd_kernels_cuda PRIVATE "LINKER:--disable-new-dtags")
+endif()
 
 if(BUILD_PY_IF)
   install(TARGETS deepmd_kernels_cuda DESTINATION deepmd/lib/)
