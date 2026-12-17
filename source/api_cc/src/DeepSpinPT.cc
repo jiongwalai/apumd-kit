@@ -170,6 +170,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
+  const bool has_null_atoms = nall_real < nall;
   int nframes = 1;
   std::vector<VALUETYPE> coord_wrapped = dcoord;
   at::Tensor coord_wrapped_Tensor =
@@ -197,8 +198,14 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
     nlist_data.shuffle_exclude_empty(fwd_map);
     nlist_data.padding();
     if (do_message_passing) {
-      build_comm_dict(comm_dict, lmp_list, lmp_list.sendlist, lmp_list.sendnum,
-                      lmp_list.recvnum);
+      if (has_null_atoms) {
+        build_comm_dict_with_virtual_atoms(
+            comm_dict, lmp_list, fwd_map, remapped_sendlist,
+            remapped_sendlist_ptrs, remapped_sendnum, remapped_recvnum);
+      } else {
+        build_comm_dict(comm_dict, lmp_list, lmp_list.sendlist,
+                        lmp_list.sendnum, lmp_list.recvnum);
+      }
       comm_dict.insert_or_assign("has_spin", torch::tensor({1}, int32_option));
     }
     mapping_tensor =

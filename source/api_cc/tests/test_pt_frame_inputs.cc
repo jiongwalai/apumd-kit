@@ -72,6 +72,53 @@ TEST(PTFrameInputs, RefreshCommunicationOnRebuild) {
   EXPECT_EQ(comm.at("communicator").item<int64_t>(), 0);
 }
 
+TEST(PTFrameInputs, RemapFilteredCommunicationBySwap) {
+  // The first swap sends two real atoms and receives one. The second
+  // forwards that ghost and receives two atoms from a different rank.
+  const std::vector<int> map = {0, -1, 1, -1, 2, 3, 4};
+  int send[] = {3, 2}, recv[] = {2, 2}, first[] = {3, 5};
+  int local[] = {2, 1, 0}, ghost[] = {3, 4};
+  int* rows[] = {local, ghost};
+  int src[] = {1, 2}, dst[] = {2, 1};
+  deepmd::InputNlist list(0, nullptr, nullptr, nullptr, 2, send, recv, first,
+                          rows, src, dst, nullptr);
+  torch::Dict<std::string, torch::Tensor> comm;
+  std::vector<std::vector<int>> compact;
+  std::vector<int*> ptrs;
+  std::vector<int> counts, incoming;
+  auto rebuild = [&]() {
+    deepmd::build_comm_dict_with_virtual_atoms(comm, list, map, compact, ptrs,
+                                               counts, incoming);
+  };
+  rebuild();
+  EXPECT_EQ(compact, (std::vector<std::vector<int>>{{1, 0}, {2}}));
+  EXPECT_EQ(counts, (std::vector<int>{2, 1}));
+  EXPECT_EQ(incoming, (std::vector<int>{1, 2}));
+  ASSERT_EQ(ptrs.size(), 2u);
+  EXPECT_EQ(ptrs[0], compact[0].data());
+  EXPECT_EQ(ptrs[1], compact[1].data());
+  EXPECT_EQ(comm.at("send_list").data_ptr(), static_cast<void*>(ptrs.data()));
+  EXPECT_EQ(comm.at("send_num").data_ptr<int>(), counts.data());
+  EXPECT_EQ(comm.at("recv_num").data_ptr<int>(), incoming.data());
+
+  // A new list can filter out an entire send even when its peer sends data.
+  list.nswap = 1;
+  send[0] = 1;
+  local[0] = 1;
+  rebuild();
+  EXPECT_EQ(comm.at("send_num").item<int>(), 0);
+  EXPECT_EQ(comm.at("recv_num").item<int>(), 1);
+  ASSERT_EQ(compact.size(), 1u);
+  EXPECT_TRUE(compact[0].empty());
+
+  recv[0] = 0;
+  list.firstrecv = nullptr;
+  rebuild();
+  EXPECT_EQ(comm.at("recv_num").item<int>(), 0);
+  recv[0] = 1;
+  EXPECT_THROW(rebuild(), deepmd::deepmd_exception);
+}
+
 TEST(PTFrameInputs, OwnsCompactMappingOnCpu) {
   // Original atom 1 is excluded. Atom 3 is a ghost of atom 2.
   const int mapping[] = {0, 1, 2, 2};

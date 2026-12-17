@@ -36,8 +36,8 @@ struct NeighborListData {
   /**
    * @brief Copy the neighbor list from an InputNlist.
    * @param[in] inlist The input neighbor list.
-   * @param[in] natoms The number of atoms to copy. If natoms is -1, copy all
-   * atoms.
+   * @param[in] natoms Local atom count for a dense, atom-indexed list. Missing
+   * centers have empty rows. The default preserves the input's packed rows.
    */
   void copy_from_nlist(const InputNlist& inlist, const int natoms = -1);
   void shuffle(const std::vector<int>& fwd_map);
@@ -152,6 +152,27 @@ void select_map_inv(typename std::vector<VT>::iterator out,
                     const typename std::vector<VT>::const_iterator in,
                     const std::vector<int>& fwd_map,
                     const int& stride);
+
+/**
+ * @brief Remap communication sendlist for message passing with NULL-type atoms.
+ *
+ * When NULL-type (virtual) atoms are present, the original LAMMPS sendlist
+ * contains indices referring to virtual atoms that have been filtered out by
+ * select_real_atoms_coord. This function remaps those indices through fwd_map
+ * and independently recomputes recvnum using firstrecv.
+ *
+ * @param[out] new_sendlist Remapped send lists per swap (vector of vectors).
+ * @param[out] new_sendnum Number of atoms to send per swap after remapping.
+ * @param[out] new_recvnum Number of atoms to receive per swap after remapping.
+ * @param[in] lmp_list The LAMMPS neighbor list containing communication info.
+ * @param[in] fwd_map Forward map from original atom index to real-atom index
+ *            (-1 for virtual/NULL atoms).
+ */
+void remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
+                         std::vector<int>& new_sendnum,
+                         std::vector<int>& new_recvnum,
+                         const InputNlist& lmp_list,
+                         const std::vector<int>& fwd_map);
 
 /**
  * @brief Get the number of threads from the environment variable.
