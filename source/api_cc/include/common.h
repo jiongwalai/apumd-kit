@@ -39,8 +39,8 @@ struct NeighborListData {
   /**
    * @brief Copy the neighbor list from an InputNlist.
    * @param[in] inlist The input neighbor list.
-   * @param[in] natoms The number of atoms to copy. If natoms is -1, copy all
-   * atoms.
+   * @param[in] natoms Local atom count for a dense, atom-indexed list. Missing
+   * centers have empty rows. The default preserves the input's packed rows.
    */
   void copy_from_nlist(const InputNlist& inlist, const int natoms = -1);
   void shuffle(const std::vector<int>& fwd_map);

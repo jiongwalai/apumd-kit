@@ -39,7 +39,7 @@ if(BUILD_CPP_IF AND INSTALL_TENSORFLOW)
   )
 endif()
 
-if(BUILD_CPP_IF
+if((BUILD_CPP_IF OR (BUILD_PY_IF AND NOT TENSORFLOW_ROOT))
    AND USE_TF_PYTHON_LIBS
    AND NOT CMAKE_CROSSCOMPILING
    AND NOT SKBUILD
@@ -316,6 +316,32 @@ else(BUILD_CPP_IF)
     set(TensorFlow_FOUND FALSE)
   endif()
 endif(BUILD_CPP_IF)
+
+# Python-only builds link tensorflow_framework, which does not export
+# TF_Version. Use the wheel metadata reader from the Python build backend
+# when CMake is invoked directly, without its precomputed version.
+if(BUILD_PY_IF AND NOT BUILD_CPP_IF AND NOT TENSORFLOW_VERSION)
+  if(NOT Python_EXECUTABLE)
+    find_package(Python COMPONENTS Interpreter REQUIRED)
+  endif()
+  execute_process(
+    COMMAND
+      "${Python_EXECUTABLE}" -S
+      "${CMAKE_CURRENT_LIST_DIR}/../../backend/tf_version.py"
+      "${TENSORFLOW_ROOT}"
+    OUTPUT_VARIABLE TENSORFLOW_VERSION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _tf_version_status
+    ERROR_VARIABLE _tf_version_error)
+  if(NOT _tf_version_status EQUAL 0 OR NOT TENSORFLOW_VERSION)
+    message(
+      FATAL_ERROR
+        "Cannot determine the TensorFlow version in ${TENSORFLOW_ROOT}. "
+        "Set TENSORFLOW_VERSION explicitly. ${_tf_version_error}")
+  endif()
+  unset(_tf_version_status)
+  unset(_tf_version_error)
+endif()
 
 # detect TensorFlow version
 if(NOT DEFINED TENSORFLOW_VERSION)
