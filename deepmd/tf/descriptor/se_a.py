@@ -42,7 +42,7 @@ from deepmd.tf.apumd.descriptor.se_a import (
     filter_lower_R42GR as filter_lower_R42GR_apumd,
 )
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    get_model_config,
 )
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
@@ -628,6 +628,7 @@ class DescrptSeA(DescrptSe):
         descriptor
             The output descriptor
         """
+        apumd_cfg = get_model_config()
         davg = self.davg
         dstd = self.dstd
         if apumd_cfg.enable:
@@ -810,6 +811,7 @@ class DescrptSeA(DescrptSe):
         suffix: str = "",
         trainable: bool = True,
     ) -> tuple[tf.Tensor, tf.Tensor]:
+        apumd_cfg = get_model_config()
         if input_dict is not None:
             type_embedding = input_dict.get("type_embedding")
             if type_embedding is not None:
@@ -1023,6 +1025,7 @@ class DescrptSeA(DescrptSe):
         suffix: str = "",
     ) -> tf.Tensor:
         """Input env matrix, returns R.G."""
+        apumd_cfg = get_model_config()
         outputs_size = [1, *self.filter_neuron]
         # cut-out inputs
         # with natom x (nei_type_i x 4)
@@ -1260,6 +1263,7 @@ class DescrptSeA(DescrptSe):
         reuse: bool | None = None,
         trainable: bool = True,
     ) -> tf.Tensor:
+        apumd_cfg = get_model_config()
         nframes = tf.shape(tf.reshape(inputs, [-1, natoms[0], self.ndescrpt]))[0]
         # natom x (nei x 4)
         shape = inputs.get_shape().as_list()

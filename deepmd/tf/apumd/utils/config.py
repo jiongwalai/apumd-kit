@@ -1,7 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import logging
-
 import copy
+import logging
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    contextmanager,
+)
+from contextvars import (
+    ContextVar,
+)
+
 import numpy as np
 
 from deepmd.tf.apumd.data.data import (
@@ -46,6 +55,15 @@ class ApumdConfig:
         self.save_path = "apumd/config.npy"
         self.weight = {}
         self.init_from_jdata(jdata)
+
+    @contextmanager
+    def model_build(self) -> Iterator[None]:
+        """Bind this trainer's configuration for the duration of graph construction."""
+        token = _model_config.set(self)
+        try:
+            yield
+        finally:
+            _model_config.reset(token)
 
     def init_from_jdata(self, jdata: dict = {}):
         r"""Initialize this class with `jdata` loaded from input script."""
@@ -295,12 +313,12 @@ class ApumdConfig:
         r"""Set the number of type."""
         self.dscp["ntype"] = ntype
         self.config["dscp"]["ntype"] = ntype
-        apumd_cfg.save()
+        self.save()
 
     def get_s_range(self, davg, dstd):
         r"""Get the range of switch function."""
-        rmin = apumd_cfg.dscp["rcut_smth"]
-        rmax = apumd_cfg.dscp["rcut"]
+        rmin = self.dscp["rcut_smth"]
+        rmax = self.dscp["rcut"]
         ntype = self.dscp["ntype"]
         dmin = self.dscp["dmin"]
         s0 = r2s(dmin, rmin, rmax)
@@ -310,7 +328,7 @@ class ApumdConfig:
         smax = np.max(smax_)
         self.dscp["smin"] = smin
         self.dscp["smax"] = smax
-        apumd_cfg.save()
+        self.save()
         # check
         log.info(f"the range of s is [{smin}, {smax}]")
         if smax - smin > 32.0:
@@ -501,5 +519,21 @@ class ApumdConfig:
         return jdata1, jdata2
 
 
-# global configuration for apumd
+# Model construction must not inherit the settings used to pack a device file.
+_model_config: ContextVar[ApumdConfig] = ContextVar(
+    "tf_apumd_model_config", default=ApumdConfig({})
+)
+
+
+def get_model_config() -> ApumdConfig:
+    """Return the current trainer's settings or the disabled model default."""
+    return _model_config.get()
+
+
+# The standalone normalization, map and wrap commands share this export state.
 apumd_cfg = ApumdConfig(jdata_deepmd_input_tmp["apumd"])
+
+
+def get_device_config() -> ApumdConfig:
+    """Use the trainer's settings for a graph or the explicit APUMD command's settings."""
+    return _model_config.get(apumd_cfg)

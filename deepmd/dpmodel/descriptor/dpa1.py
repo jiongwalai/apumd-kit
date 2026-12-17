@@ -1910,7 +1910,11 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
 
         # nfnl x nnei x 4
         rr = xp.reshape(dmatrix, (nf * nloc, nnei, 4))
-        valid_edge = exclude_mask & nlist_mask
+        # Dense DeePMD includes the normalized zero of a vacant slot.
+        # APUMD masks it here and handles legacy TF padding separately.
+        valid_edge = exclude_mask
+        if self._apumd_enable:
+            valid_edge = valid_edge & nlist_mask
         rr = rr * xp.astype(valid_edge[:, :, None], rr.dtype)
         # nfnl x nnei x 1
         ss = rr[..., 0:1]

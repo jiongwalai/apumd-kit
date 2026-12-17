@@ -1745,28 +1745,6 @@ def descrpt_se_atten_common_args() -> list[Argument]:
         Argument("attn_layer", int, optional=True, default=2, doc=doc_attn_layer),
         Argument("attn_dotr", bool, optional=True, default=True, doc=doc_attn_dotr),
         Argument("attn_mask", bool, optional=True, default=False, doc=doc_attn_mask),
-        Argument(
-            "apumd_enable",
-            bool,
-            optional=True,
-            default=False,
-            doc=supported_backends("pt")
-            + "[APUMD fork] Persist the APUMD-flavored descriptor build (gr2d "
-            "index buffers and the strip two-side tebd input) inside the model "
-            "config, so that fresh-process rebuilds (dp test, dp --pt compress, "
-            "standalone mapt) match the trained weights. Set by "
-            "finalize_apumd_model; not intended for hand-written inputs.",
-        ),
-        Argument(
-            "apumd_two_side_strip",
-            bool,
-            optional=True,
-            default=False,
-            doc=supported_backends("pt")
-            + "[APUMD fork] The APUMD strip mode doubles the type-embedding "
-            "input width of the filter network (tebd_dim * 2). Persisted with "
-            "apumd_enable for the same fresh-process rebuild reasons.",
-        ),
     ]
 
 
@@ -1815,6 +1793,22 @@ def descrpt_se_atten_args() -> list[Argument]:
 
     return [
         *descrpt_se_atten_common_args(),
+        # Keep these optional. A default would inject PT checkpoint metadata
+        # into ordinary DPA1 inputs for every backend, including Paddle.
+        Argument(
+            "apumd_enable",
+            bool,
+            optional=True,
+            doc=supported_backends("pt", "pt_expt")
+            + "Restore the APUMD descriptor layout from a saved model.",
+        ),
+        Argument(
+            "apumd_two_side_strip",
+            bool,
+            optional=True,
+            doc=supported_backends("pt", "pt_expt")
+            + "Restore the two-sided type embedding of an APUMD strip model.",
+        ),
         Argument(
             "stripped_type_embedding",
             bool,
