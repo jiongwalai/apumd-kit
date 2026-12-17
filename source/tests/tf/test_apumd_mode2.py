@@ -262,9 +262,7 @@ class TestApumdEntrypointsV1(unittest.TestCase):
         jdata_cf["config_file"] = str(
             tests_path / "apumd" / "ref" / "config_v1_cnn.npy"
         )
-        jdata_cf["weight_file"] = str(
-            self.shared / "weight_v1_cnn.npy"
-        )
+        jdata_cf["weight_file"] = str(self.shared / "weight_v1_cnn.npy")
         jdata_cf["map_file"] = str(self.out / "map_v1_cnn.npy")
         jdata_cf["enable"] = True
         apumd_cfg.init_from_jdata(jdata_cf)
@@ -411,7 +409,11 @@ class TestApumdEntrypointsV1(unittest.TestCase):
 
         tf.reset_default_graph()
         jdata = {}
-        jdata["apumd_config"] = str(tests_path / "apumd" / "ref" / "config_v1_cnn.npy")
+        # The wrapper writes the table dimensions back into its input config.
+        ref_config = tests_path / "apumd" / "ref" / "config_v1_cnn.npy"
+        config = self.out / ref_config.name
+        config.write_bytes(ref_config.read_bytes())
+        jdata["apumd_config"] = str(config)
         jdata["apumd_weight"] = str(self.shared / "weight_v1_cnn.npy")
         jdata["apumd_map"] = str(self.out / "map_v1_cnn.npy")
         jdata["apumd_model"] = str(self.out / "model_v1_qnn.pb")

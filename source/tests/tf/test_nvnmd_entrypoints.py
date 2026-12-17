@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
@@ -862,7 +866,15 @@ class TestNvnmdEntrypointsV1(tf.test.TestCase):
 
         tf.reset_default_graph()
         jdata = {}
-        jdata["nvnmd_config"] = str(tests_path / "nvnmd" / "ref" / "config_v1_cnn.npy")
+        # The wrapper writes the table dimensions back into its input config.
+        ref_config = tests_path / "nvnmd" / "ref" / "config_v1_cnn.npy"
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.addCleanup(setattr, nvnmd_cfg, "save_path", nvnmd_cfg.save_path)
+        self.addCleanup(setattr, nvnmd_cfg, "config_file", nvnmd_cfg.config_file)
+        config = Path(work.name) / ref_config.name
+        config.write_bytes(ref_config.read_bytes())
+        jdata["nvnmd_config"] = str(config)
         jdata["nvnmd_weight"] = str(tests_path / "nvnmd" / "ref" / "weight_v1_cnn.npy")
         jdata["nvnmd_map"] = str(tests_path / "nvnmd" / "out" / "map_v1_cnn.npy")
         jdata["nvnmd_model"] = str(tests_path / "nvnmd" / "out" / "model_v1_qnn.pb")
