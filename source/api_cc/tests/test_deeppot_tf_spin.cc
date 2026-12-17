@@ -546,3 +546,134 @@ TYPED_TEST(TestInferDeepSpinNopbc, cpu_lmp_nlist_atomic_two_frames) {
                             EPSILON);
   }
 }
+
+TYPED_TEST(TestInferDeepSpinNopbc, interleaved_spin_types) {
+  using VALUETYPE = TypeParam;
+  // Place both magnetic atoms after nonmagnetic ones. The last atom's
+  // original index cannot be used as an offset into the two virtual sites.
+  const std::vector<int> order = {2, 0, 3, 1};
+  std::vector<int> type;
+  std::vector<VALUETYPE> coord, spin;
+  for (const int atom : order) {
+    type.push_back(this->atype[atom]);
+    for (int d = 0; d < 3; ++d) {
+      coord.push_back(this->coord[atom * 3 + d]);
+      spin.push_back(this->spin[atom * 3 + d]);
+    }
+  }
+  std::vector<std::vector<int>> rows = {{2}, {3}, {0}, {1}};
+  std::vector<int> centers(4), counts(4);
+  std::vector<int*> first(4);
+  deepmd::InputNlist list(4, centers.data(), counts.data(), first.data());
+  convert_nlist(list, rows);
+  std::reverse(centers.begin(), centers.end());
+
+  // An internal evaluation must leave the cached external list intact.
+  for (const int ago : {0, -1, 1}) {
+    SCOPED_TRACE(ago);
+    double energy;
+    std::vector<VALUETYPE> force, magnetic, virial, atom_energy, atom_virial;
+    if (ago >= 0) {
+      this->dp.compute(energy, force, magnetic, virial, atom_energy,
+                       atom_virial, coord, spin, type, this->box, 0, list, ago);
+    } else {
+      this->dp.compute(energy, force, magnetic, virial, atom_energy,
+                       atom_virial, coord, spin, type, this->box);
+    }
+    EXPECT_NEAR(energy, this->expected_tot_e, EPSILON);
+    ASSERT_EQ(force.size(), coord.size());
+    ASSERT_EQ(magnetic.size(), coord.size());
+    ASSERT_EQ(atom_energy.size(), order.size());
+    ASSERT_EQ(atom_virial.size(), order.size() * 9);
+    for (size_t i = 0; i < order.size(); ++i) {
+      const int src = order[i];
+      SCOPED_TRACE(i);
+      EXPECT_NEAR(atom_energy[i], this->expected_e[src], EPSILON);
+      for (int d = 0; d < 3; ++d) {
+        EXPECT_NEAR(force[i * 3 + d], this->expected_f[src * 3 + d], EPSILON);
+        EXPECT_NEAR(magnetic[i * 3 + d], this->expected_fm[src * 3 + d],
+                    EPSILON);
+      }
+      for (int d = 0; d < 9; ++d) {
+        EXPECT_NEAR(atom_virial[i * 9 + d], this->expected_v[src * 9 + d],
+                    EPSILON);
+      }
+    }
+  }
+}
+
+TYPED_TEST(TestInferDeepSpinNopbc, ghost_only_frames_reset_outputs) {
+  using T = TypeParam;
+  // Two frames, two ghosts per frame. No local atom contributes to a sum.
+  const std::vector<int> type = {1, 0};
+  const std::vector<T> spin = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0};
+  const auto box = concatenate_frames(this->box, this->box);
+  const deepmd::InputNlist empty;
+  for (const bool atomic : {false, true}) {
+    SCOPED_TRACE(atomic);
+    std::vector<double> energy(2, 1.);
+    std::vector<T> force(12, 1), magnetic(12, 1), virial(18, 1);
+    if (atomic) {
+      std::vector<T> atom_energy(4, 1), atom_virial(36, 1);
+      this->dp.compute(energy, force, magnetic, virial, atom_energy,
+                       atom_virial, this->coord, spin, type, box, 2, empty, 0);
+      EXPECT_EQ(atom_energy, std::vector<T>(4, 0));
+      EXPECT_EQ(atom_virial, std::vector<T>(36, 0));
+    } else {
+      this->dp.compute(energy, force, magnetic, virial, this->coord, spin, type,
+                       box, 2, empty, 0);
+    }
+    EXPECT_EQ(energy, std::vector<double>(2, 0.));
+    EXPECT_EQ(virial, std::vector<T>(18, 0));
+    EXPECT_EQ(force, std::vector<T>(12, 0));
+    EXPECT_EQ(magnetic, std::vector<T>(12, 0));
+  }
+}
+
+TEST(TestDeepSpinTF, float_spin_attributes_and_empty_neighbors) {
+#ifndef BUILD_TENSORFLOW
+  GTEST_SKIP() << "Skip because TensorFlow support is not enabled.";
+#endif
+  // The graph returns its input coordinates as forces. The virtual site is
+  // displaced by spin * virtual_len / spin_norm = spin / 4.
+  deepmd::convert_pbtxt_to_pb("../../tests/infer/deepspin_float.pbtxt",
+                              "deepspin_float.pb");
+  deepmd::DeepSpin model("deepspin_float.pb");
+  remove("deepspin_float.pb");
+  const std::vector<float> box = {10, 0, 0, 0, 10, 0, 0, 0, 10};
+  const std::vector<float> coord = {3, 4, 5};
+  const std::vector<float> spin = {2, -4, 1};
+  const std::vector<float> site = {3.5f, 3, 5.25f};
+  const std::vector<float> zero(3, 0);
+  double energy;
+  std::vector<float> force, magnetic, virial;
+  model.compute(energy, force, magnetic, virial, coord, spin, {0}, box);
+  EXPECT_EQ(force, coord);
+  EXPECT_EQ(magnetic, site);
+
+  // The highest real type need not be present on this rank.
+  int center = 0, count = 0;
+  int* row = nullptr;
+  deepmd::InputNlist list(1, &center, &count, &row);
+  model.compute(energy, force, magnetic, virial, coord, spin, {0}, box, 0, list,
+                0);
+  EXPECT_EQ(force, coord);
+  EXPECT_EQ(magnetic, site);
+
+  // A nonmagnetic atom has no virtual neighbor to populate its empty row.
+  model.compute(energy, force, magnetic, virial, coord, zero, {1}, box, 0, list,
+                0);
+  EXPECT_EQ(force, coord);
+  EXPECT_EQ(magnetic, zero);
+
+  // LAMMPS may encode NULL as -1 or the number of physical types.
+  // Neither value denotes a model-generated virtual atom.
+  for (int excluded : {-1, 2}) {
+    const std::vector<float> pair_coord = {3, 4, 5, 6, 7, 8};
+    const std::vector<float> pair_spin = {2, -4, 1, 0, 0, 0};
+    model.compute(energy, force, magnetic, virial, pair_coord, pair_spin,
+                  {0, excluded}, box, 0, list, 0);
+    EXPECT_EQ(force, (std::vector<float>{3, 4, 5, 0, 0, 0}));
+    EXPECT_EQ(magnetic, (std::vector<float>{3.5f, 3, 5.25f, 0, 0, 0}));
+  }
+}
