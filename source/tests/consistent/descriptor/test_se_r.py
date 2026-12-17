@@ -26,11 +26,11 @@ from .common import (
 if INSTALLED_PT:
     from deepmd.pt.model.descriptor.se_r import DescrptSeR as DescrptSeRPT
 else:
-    DescrptSeAPT = None
+    DescrptSeRPT = None
 if INSTALLED_TF:
     from deepmd.tf.descriptor.se_r import DescrptSeR as DescrptSeRTF
 else:
-    DescrptSeATF = None
+    DescrptSeRTF = None
 from deepmd.utils.argcheck import (
     descrpt_se_r_args,
 )
