@@ -69,6 +69,7 @@ TEST(JAXFrameInputs, PadsAndTrimsEachFrameIndependently) {
   EXPECT_EQ(input, (std::vector<double>{1, 2, 3, 4}));
 }
 
+#ifdef BUILD_JAX
 class TestDeepPotJAXInputs : public ::testing::Test {
  protected:
   deepmd::DeepPot dp;
@@ -204,4 +205,5 @@ TEST_F(TestDeepPotJAXInputs, RemapsFilteredAtomsWhenGhostCountGrows) {
   }
 }
 
+#endif  // BUILD_JAX
 }  // namespace
