@@ -20,39 +20,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # linux-64
-          - os: ubuntu-latest
-            python: 311
-            platform_id: manylinux_x86_64
-            dp_variant: cuda
-            cuda_version: 12.2
-          - os: ubuntu-latest
-            python: 311
-            platform_id: manylinux_x86_64
-            dp_variant: cuda
-            cuda_version: 11.8
-            dp_pkg_name: deepmd-kit-cu11
-          # macos-x86-64
-          - os: macos-15-intel
-            python: 311
-            platform_id: macosx_x86_64
-            dp_variant: cpu
-          # macos-arm64
-          - os: macos-15
-            python: 311
-            platform_id: macosx_arm64
-            dp_variant: cpu
-          # win-64
-          - os: windows-2022
-            python: 311
-            platform_id: win_amd64
-            dp_variant: cpu
-          # linux-aarch64
-          - os: ubuntu-24.04-arm
-            python: 310
-            platform_id: manylinux_aarch64
-            dp_variant: cpu
+        # Omit desktop wheels before scheduling. Tags always build every platform.
+        include: >-
+          ${{ fromJSON(format('[{0}{1}{2}]',
+            '{"os": "ubuntu-latest", "python": 311,
+              "platform_id": "manylinux_x86_64", "dp_variant": "cuda",
+              "cuda_version": 12.2},
+             {"os": "ubuntu-latest", "python": 311,
+              "platform_id": "manylinux_x86_64", "dp_variant": "cuda",
+              "cuda_version": 11.8, "dp_pkg_name": "deepmd-kit-cu11"}',
+            (vars.APUMD_LINUX_ONLY != 'true' || startsWith(github.ref, 'refs/tags/'))
+            && ',{"os": "macos-15-intel", "python": 311,
+              "platform_id": "macosx_x86_64", "dp_variant": "cpu"},
+             {"os": "macos-15", "python": 311,
+              "platform_id": "macosx_arm64", "dp_variant": "cpu"},
+             {"os": "windows-2022", "python": 311,
+              "platform_id": "win_amd64", "dp_variant": "cpu"}' || '',
+            ',{"os": "ubuntu-24.04-arm", "python": 310,
+              "platform_id": "manylinux_aarch64", "dp_variant": "cpu"}'
+          )) }}
     steps:
       - uses: actions/checkout@v4
         with:
