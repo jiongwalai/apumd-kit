@@ -14,7 +14,7 @@ if(ENABLE_TENSORFLOW)
     runUnitTests_cc deepmd_backend_tf TensorFlow::tensorflow_cc
     TensorFlow::tensorflow_framework)
 endif()
-if(ENABLE_PYTORCH)
+if(ENABLE_PYTORCH AND "${OP_CXX_ABI_PT}" EQUAL "${OP_CXX_ABI}")
   target_compile_definitions(runUnitTests_cc PRIVATE BUILD_PYTORCH)
   # Link torch so __has_include(<torch/csrc/inductor/...>) succeeds and
   # BUILD_PT_EXPT is set for the test binary; otherwise pt_expt tests all
