@@ -122,6 +122,7 @@ def skip_model_tests(test_obj):
 class TestEnergyModelDP(unittest.TestCase, EnerModelTest, DPTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         EnerModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -211,6 +212,7 @@ class TestEnergyModelDP(unittest.TestCase, EnerModelTest, DPTestCase):
 class TestSpinEnergyModelDP(unittest.TestCase, SpinEnerModelTest, DPTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         SpinEnerModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]

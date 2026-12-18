@@ -98,6 +98,7 @@ from ..backend import (
 class TestEnergyAtomicModelPT(unittest.TestCase, EnerAtomicModelTest, PTTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         EnerAtomicModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -133,10 +134,6 @@ class TestEnergyAtomicModelPT(unittest.TestCase, EnerAtomicModelTest, PTTestCase
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -168,6 +165,7 @@ class TestEnergyAtomicModelPT(unittest.TestCase, EnerAtomicModelTest, PTTestCase
 class TestDosAtomicModelPT(unittest.TestCase, DosAtomicModelTest, PTTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         DosAtomicModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -203,10 +201,6 @@ class TestDosAtomicModelPT(unittest.TestCase, DosAtomicModelTest, PTTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -233,6 +227,7 @@ class TestDosAtomicModelPT(unittest.TestCase, DosAtomicModelTest, PTTestCase):
 class TestDipoleAtomicModelPT(unittest.TestCase, DipoleAtomicModelTest, PTTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         DipoleAtomicModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -269,10 +264,6 @@ class TestDipoleAtomicModelPT(unittest.TestCase, DipoleAtomicModelTest, PTTestCa
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -299,6 +290,7 @@ class TestDipoleAtomicModelPT(unittest.TestCase, DipoleAtomicModelTest, PTTestCa
 class TestPolarAtomicModelPT(unittest.TestCase, PolarAtomicModelTest, PTTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         PolarAtomicModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -335,10 +327,6 @@ class TestPolarAtomicModelPT(unittest.TestCase, PolarAtomicModelTest, PTTestCase
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -363,6 +351,7 @@ class TestPolarAtomicModelPT(unittest.TestCase, PolarAtomicModelTest, PTTestCase
 class TestZBLAtomicModelPT(unittest.TestCase, ZBLAtomicModelTest, PTTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         ZBLAtomicModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -411,10 +400,6 @@ class TestZBLAtomicModelPT(unittest.TestCase, ZBLAtomicModelTest, PTTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -444,6 +429,7 @@ class TestZBLAtomicModelPT(unittest.TestCase, ZBLAtomicModelTest, PTTestCase):
 class TestPropertyAtomicModelPT(unittest.TestCase, PropertyAtomicModelTest, PTTestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         PropertyAtomicModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -479,7 +465,3 @@ class TestPropertyAtomicModelPT(unittest.TestCase, PropertyAtomicModelTest, PTTe
         cls.expected_sel_type = ft.get_sel_type()
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
