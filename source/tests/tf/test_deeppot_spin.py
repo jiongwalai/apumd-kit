@@ -241,10 +241,10 @@ class TestDeepPotAPBC(unittest.TestCase):
         nframes = 1
         natoms = len(self.atype)
         self.assertEqual(ee.shape, (nframes, 1))
-        self.assertEqual(ff.shape, (nframes, 6, 3))
+        self.assertEqual(ff.shape, (nframes, natoms, 3))
         self.assertEqual(vv.shape, (nframes, 9))
         self.assertEqual(ae.shape, (nframes, 4, 1))
-        self.assertEqual(av.shape, (nframes, 6, 9))
+        self.assertEqual(av.shape, (nframes, natoms, 9))
         # check values
         force = ff.reshape([1, -1])
         force_r = np.split(force, indices_or_sections=[12, 18], axis=1)[0]
