@@ -47,6 +47,61 @@ class TestInferMixedType : public ::testing::Test {
 
 TYPED_TEST_SUITE(TestInferMixedType, ValueTypes);
 
+TYPED_TEST(TestInferMixedType, reuse_external_nlist_after_internal_calls) {
+  using VALUETYPE = TypeParam;
+  // The second frame has the same local atom count but a different sorting
+  // permutation from the first frame used by both internal calls.
+  const int nloc = this->natoms;
+  std::vector<VALUETYPE> coord(this->coord.begin() + 3 * nloc,
+                               this->coord.end());
+  std::vector<int> atype(this->atype.begin() + nloc, this->atype.end());
+  std::vector<VALUETYPE> box(this->box.begin() + 9, this->box.end());
+  // The virtual-type graph expects all atoms to be local.
+  std::vector<std::vector<int> > neighbors(nloc);
+  for (int i = 0; i < nloc; ++i) {
+    for (int j = 0; j < nloc; ++j) {
+      if (i != j) {
+        neighbors[i].push_back(j);
+      }
+    }
+  }
+  std::vector<int> ilist(nloc), numneigh(nloc);
+  std::vector<int*> firstneigh(nloc);
+  deepmd::InputNlist list(nloc, ilist.data(), numneigh.data(),
+                          firstneigh.data());
+  convert_nlist(list, neighbors);
+
+  double reference;
+  std::vector<VALUETYPE> ref_force, ref_virial;
+  this->dp.compute(reference, ref_force, ref_virial, coord, atype, box, 0, list,
+                   0);
+  const std::vector<int> first_types(this->atype.begin(),
+                                     this->atype.begin() + nloc);
+  for (bool mixed : {false, true}) {
+    SCOPED_TRACE(mixed);
+    std::vector<double> energies;
+    std::vector<VALUETYPE> force, virial;
+    if (mixed) {
+      this->dp.compute_mixed_type(energies, force, virial, this->nframes,
+                                  this->coord, this->atype, this->box);
+    } else {
+      this->dp.compute(energies, force, virial, this->coord, first_types,
+                       this->box);
+    }
+    double energy;
+    this->dp.compute(energy, force, virial, coord, atype, box, 0, list, 1);
+    EXPECT_NEAR(energy, reference, EPSILON);
+    ASSERT_EQ(force.size(), ref_force.size());
+    ASSERT_EQ(virial.size(), ref_virial.size());
+    for (size_t i = 0; i < force.size(); ++i) {
+      EXPECT_NEAR(force[i], ref_force[i], EPSILON);
+    }
+    for (size_t i = 0; i < virial.size(); ++i) {
+      EXPECT_NEAR(virial[i], ref_virial[i], EPSILON);
+    }
+  }
+}
+
 TYPED_TEST(TestInferMixedType, cpu_build_nlist) {
   using VALUETYPE = TypeParam;
   std::vector<VALUETYPE>& coord = this->coord;
