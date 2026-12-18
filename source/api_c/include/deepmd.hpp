@@ -1097,13 +1097,13 @@ class DeepPot : public DeepBaseModel {
     if (!box.empty()) {
       assert(box.size() == nframes * 9);
     }
-    const VALUETYPE *coord_ = &coord[0];
+    const VALUETYPE* coord_ = coord.data();
     const VALUETYPE *box_ = !box.empty() ? &box[0] : nullptr;
-    const int *atype_ = &atype[0];
+    const int* atype_ = atype.data();
     double *ener_ = _DP_Get_Energy_Pointer(ener, nframes);
     force.resize(static_cast<size_t>(nframes) * natoms * 3);
     virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE *force_ = &force[0];
+    VALUETYPE* force_ = force.data();
     VALUETYPE *virial_ = &virial[0];
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
@@ -1158,19 +1158,19 @@ class DeepPot : public DeepBaseModel {
     if (!box.empty()) {
       assert(box.size() == nframes * 9);
     }
-    const VALUETYPE *coord_ = &coord[0];
+    const VALUETYPE* coord_ = coord.data();
     const VALUETYPE *box_ = !box.empty() ? &box[0] : nullptr;
-    const int *atype_ = &atype[0];
+    const int* atype_ = atype.data();
 
     double *ener_ = _DP_Get_Energy_Pointer(ener, nframes);
     force.resize(static_cast<size_t>(nframes) * natoms * 3);
     virial.resize(static_cast<size_t>(nframes) * 9);
     atom_energy.resize(static_cast<size_t>(nframes) * natoms);
     atom_virial.resize(static_cast<size_t>(nframes) * natoms * 9);
-    VALUETYPE *force_ = &force[0];
+    VALUETYPE* force_ = force.data();
     VALUETYPE *virial_ = &virial[0];
-    VALUETYPE *atomic_ener_ = &atom_energy[0];
-    VALUETYPE *atomic_virial_ = &atom_virial[0];
+    VALUETYPE* atomic_ener_ = atom_energy.data();
+    VALUETYPE* atomic_virial_ = atom_virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
