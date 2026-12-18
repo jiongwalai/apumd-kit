@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <vector>
 
+#include "../src/jax_config.h"
 #include "../src/jax_frame_inputs.h"
 #include "DeepPot.h"
 #include "common.h"
@@ -10,6 +12,18 @@
 #include "neighbor_list.h"
 
 namespace {
+
+TEST(JAXConfig, EncodesThreadCountsWithoutOverwritingGpuOptions) {
+  // Bytes from TensorFlow ConfigProto with 128 intra-op and 256 inter-op
+  // threads. Check the wire format without allocating a large thread pool.
+  const std::vector<std::uint8_t> expected = {
+      0x10, 0x80, 0x01, 0x28, 0x80, 0x02, 0x32, 0x0b, 0x09, 0xcd, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0xec, 0x3f, 0x20, 0x01, 0x38, 0x01};
+  EXPECT_EQ(deepmd::jax_config::session_config(128, 256), expected);
+  std::vector<std::uint8_t> small = {0x10, 0x00, 0x28, 0x7f};
+  small.insert(small.end(), expected.begin() + 6, expected.end());
+  EXPECT_EQ(deepmd::jax_config::session_config(0, 127), small);
+}
 
 TEST(JAXFrameInputs, SharedParametersPrecedeAtomSelection) {
   const std::vector<double> fparam = {1.5, 2.5};
