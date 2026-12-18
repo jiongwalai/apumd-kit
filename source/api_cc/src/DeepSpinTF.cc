@@ -602,22 +602,32 @@ template void run_model<float, float>(
 // end single frame
 
 DeepSpinTF::DeepSpinTF()
-    : inited(false), init_nbor(false), graph_def(new GraphDef()) {}
+    : session(nullptr),
+      graph_def(new GraphDef()),
+      inited(false),
+      init_nbor(false) {}
 
 DeepSpinTF::DeepSpinTF(const std::string& model,
                        const int& gpu_rank,
                        const std::string& file_content)
-    : inited(false), init_nbor(false), graph_def(new GraphDef()) {
+    : session(nullptr),
+      graph_def(new GraphDef()),
+      inited(false),
+      init_nbor(false) {
   try {
     init(model, gpu_rank, file_content);
   } catch (...) {
     // Clean up and rethrow, as the destructor will not be called
+    deepmd::close_and_delete_session(session);
     delete graph_def;
     throw;
   }
 }
 
-DeepSpinTF::~DeepSpinTF() { delete graph_def; }
+DeepSpinTF::~DeepSpinTF() {
+  deepmd::close_and_delete_session(session);
+  delete graph_def;
+}
 
 void DeepSpinTF::init(const std::string& model,
                       const int& gpu_rank,
@@ -628,6 +638,7 @@ void DeepSpinTF::init(const std::string& model,
               << std::endl;
     return;
   }
+  deepmd::SessionCleanupGuard session_guard(session);
   SessionOptions options;
   get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
   options.config.set_inter_op_parallelism_threads(num_inter_nthreads);
@@ -724,6 +735,7 @@ void DeepSpinTF::init(const std::string& model,
   }
   model_type = get_scalar<STRINGTYPE>("model_attr/model_type");
   inited = true;
+  session_guard.release();
 
   init_nbor = false;
 }
@@ -952,6 +964,8 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
   int nall = datype_.size();
   const int nframes =
       spin_frame_count(datype_.size(), dcoord_.size(), dspin_.size());
+  // Keep each virtual spin site in the same local or ghost block as its
+  // real atom. Recompute the sites for every frame even when reusing a list.
   const SpinLayout layout(datype_, nghost, ntypes_spin, true);
   const int nloc = nall - nghost;
   extend_nghost = layout.nall - layout.nloc;
@@ -977,6 +991,8 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
                           aparam_, extend_nghost, ntypes, nframes, daparam,
                           layout.nall, aparam_nall);
 
+  // The neighbor indices refer to the filtered, type-sorted atoms. Rebuild
+  // the permutation and the expanded neighbor list together.
   if (ago == 0) {
     atommap = deepmd::AtomMap(datype.begin(), datype.begin() + nloc_real);
     assert(nloc_real == atommap.get_type().size());
