@@ -7,7 +7,6 @@
 #include <tensorflow/c/eager/c_api.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +22,7 @@
 #include "common.h"
 #include "device.h"
 #include "errors.h"
+#include "jax_config.h"
 #include "jax_frame_inputs.h"
 
 #define PADDING_FACTOR 1.05
@@ -634,27 +634,8 @@ void deepmd::DeepPotJAX::init(const std::string& model,
     sessionopts = TF_NewSessionOptions();
     int num_intra_nthreads, num_inter_nthreads;
     get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
-    // https://github.com/Neargye/hello_tf_c_api/blob/51516101cf59408a6bb456f7e5f3c6628e327b3a/src/tf_utils.cpp#L400-L401
-    // https://github.com/Neargye/hello_tf_c_api/blob/51516101cf59408a6bb456f7e5f3c6628e327b3a/src/tf_utils.cpp#L364-L379
-    // The following is an equivalent of setting this in Python:
-    // config = tf.ConfigProto( allow_soft_placement = True )
-    // config.gpu_options.allow_growth = True
-    // config.gpu_options.per_process_gpu_memory_fraction = percentage
-    // Create a byte-array for the serialized ProtoConfig, set the mandatory
-    // bytes (first three and last four)
-    std::array<std::uint8_t, 19> config = {
-        {0x10, static_cast<std::uint8_t>(num_intra_nthreads), 0x28,
-         static_cast<std::uint8_t>(num_inter_nthreads), 0x32, 0xb, 0x9, 0xFF,
-         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x20, 0x1, 0x38, 0x1}};
-
-    // Convert the desired percentage into a byte-array.
-    double gpu_memory_fraction = 0.9;
-    auto bytes = reinterpret_cast<std::uint8_t*>(&gpu_memory_fraction);
-
-    // Put it to the config byte-array, from 7 to 14:
-    for (std::size_t i = 0; i < sizeof(gpu_memory_fraction); ++i) {
-      config[i + 7] = bytes[i];
-    }
+    const auto config =
+        jax_config::session_config(num_intra_nthreads, num_inter_nthreads);
 
     TF_SetConfig(sessionopts, config.data(), config.size(), status);
     check_status(status);
