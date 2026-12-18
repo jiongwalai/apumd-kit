@@ -964,6 +964,8 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
   int nall = datype_.size();
   const int nframes =
       spin_frame_count(datype_.size(), dcoord_.size(), dspin_.size());
+  // Keep each virtual spin site in the same local or ghost block as its
+  // real atom. Recompute the sites for every frame even when reusing a list.
   const SpinLayout layout(datype_, nghost, ntypes_spin, true);
   const int nloc = nall - nghost;
   extend_nghost = layout.nall - layout.nloc;
@@ -989,6 +991,8 @@ void DeepSpinTF::compute(ENERGYVTYPE& dener,
                           aparam_, extend_nghost, ntypes, nframes, daparam,
                           layout.nall, aparam_nall);
 
+  // The neighbor indices refer to the filtered, type-sorted atoms. Rebuild
+  // the permutation and the expanded neighbor list together.
   if (ago == 0) {
     atommap = deepmd::AtomMap(datype.begin(), datype.begin() + nloc_real);
     assert(nloc_real == atommap.get_type().size());
