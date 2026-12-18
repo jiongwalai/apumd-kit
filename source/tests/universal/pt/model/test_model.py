@@ -227,6 +227,7 @@ class TestEnergyModelPT(unittest.TestCase, EnerModelTest, PTTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         EnerModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -279,10 +280,6 @@ class TestEnergyModelPT(unittest.TestCase, EnerModelTest, PTTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -312,6 +309,7 @@ class TestDosModelPT(unittest.TestCase, DosModelTest, PTTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         DosModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -365,10 +363,6 @@ class TestDosModelPT(unittest.TestCase, DosModelTest, PTTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -398,6 +392,7 @@ class TestDipoleModelPT(unittest.TestCase, DipoleModelTest, PTTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         DipoleModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -452,10 +447,6 @@ class TestDipoleModelPT(unittest.TestCase, DipoleModelTest, PTTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -485,6 +476,7 @@ class TestPolarModelPT(unittest.TestCase, PolarModelTest, PTTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         PolarModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -535,10 +527,6 @@ class TestPolarModelPT(unittest.TestCase, PolarModelTest, PTTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -568,6 +556,7 @@ class TestZBLModelPT(unittest.TestCase, ZBLModelTest, PTTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         ZBLModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -630,10 +619,6 @@ class TestZBLModelPT(unittest.TestCase, ZBLModelTest, PTTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -663,6 +648,7 @@ class TestSpinEnergyModelDP(unittest.TestCase, SpinEnerModelTest, PTTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         SpinEnerModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -740,10 +726,6 @@ class TestSpinEnergyModelDP(unittest.TestCase, SpinEnerModelTest, PTTestCase):
         # this option can be removed after other backends support spin virial
         cls.test_spin_virial = True
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -776,6 +758,7 @@ class TestPropertyModelPT(unittest.TestCase, PropertyModelTest, PTTestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         PropertyModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -826,10 +809,6 @@ class TestPropertyModelPT(unittest.TestCase, PropertyModelTest, PTTestCase):
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
-
 
 @parameterized(
     des_parameterized=(
@@ -859,6 +838,7 @@ class TestLinearEnergyModelPT(unittest.TestCase, LinearEnerModelTest, PTTestCase
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.addClassCleanup(cls._release_test_modules)
         LinearEnerModelTest.setUpClass()
         (DescriptorParam, Descrpt) = cls.param[0]
         (FittingParam, Fitting) = cls.param[1]
@@ -918,7 +898,3 @@ class TestLinearEnergyModelPT(unittest.TestCase, LinearEnerModelTest, PTTestCase
         cls.expected_dim_fparam = ft1.get_dim_fparam()
         cls.expected_dim_aparam = ft1.get_dim_aparam()
         cls.expected_sel_type = ft1.get_sel_type()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
