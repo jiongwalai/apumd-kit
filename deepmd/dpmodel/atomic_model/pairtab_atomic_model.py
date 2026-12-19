@@ -7,9 +7,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
-    xp_take_along_axis,
-)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
@@ -361,32 +358,25 @@ class PairTabAtomicModel(BaseAtomicModel):
         Returns
         -------
         np.ndarray
-            The spline coefficient. (nframes, nloc, nnei, 4), shape may be squeezed.
+            The spline coefficients with shape (nframes, nloc, nnei, 4).
         """
         xp = array_api_compat.array_namespace(i_type, j_type, idx, tab_data)
-        # (nframes, nloc, nnei)
-        expanded_i_type = xp.broadcast_to(
-            i_type[:, :, xp.newaxis],
-            (i_type.shape[0], i_type.shape[1], j_type.shape[-1]),
-        )
+        # Broadcast each center type across its neighbors.
+        expanded_i_type = i_type[:, :, xp.newaxis]
 
-        # (nframes, nloc, nnei, nspline, 4)
-        expanded_tab_data = tab_data[expanded_i_type, j_type]
-
-        # (nframes, nloc, nnei, 1, 4)
-        expanded_idx = xp.broadcast_to(
-            idx[..., xp.newaxis, xp.newaxis], (*idx.shape, 1, 4)
+        # Index all three axes together so each neighbor only needs four
+        # coefficients, independent of the number of spline segments.
+        clipped_indices = xp.astype(
+            xp.minimum(xp.maximum(idx, xp.zeros_like(idx)), nspline - 1),
+            xp.int64,
         )
-        clipped_indices = xp.clip(expanded_idx, 0, nspline - 1).astype(int)
 
         # (nframes, nloc, nnei, 4)
-        final_coef = xp.squeeze(
-            xp_take_along_axis(expanded_tab_data, clipped_indices, 3)
-        )
+        final_coef = tab_data[expanded_i_type, j_type, clipped_indices]
 
-        # when the spline idx is beyond the table, all spline coefficients are set to `0`, and the resulting ener corresponding to the idx is also `0`.
+        # Preserve the last segment at the upper bound, zero beyond it.
         final_coef = xp.where(
-            expanded_idx.squeeze() > nspline, xp.zeros_like(final_coef), final_coef
+            idx[..., xp.newaxis] > nspline, xp.zeros_like(final_coef), final_coef
         )
         return final_coef
 
