@@ -201,8 +201,9 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         The evaluator that
         :func:`~deepmd.pt_expt.model.graph_lower.canonical_lower_evaluator`
         names serves the model: the fused operators of a compressed DPA1 or
-        DPA4C model, or the graph forward of the model itself on a
-        ``NeighborGraph`` view of the compact graph.
+        DPA4C model, the fused DPA1 operator bracketed by the ZBL switch
+        operators of a DP+ZBL composition, or the graph forward of the model
+        itself on a ``NeighborGraph`` view of the compact graph.
 
         Parameters
         ----------
@@ -264,7 +265,7 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
         dict[str, torch.Tensor]
             Public energy-model outputs on the flat node axis.
         """
-        from deepmd.pt_expt.kernels.cuda.dpa1.canonical import (
+        from deepmd.kernels.cuda.dpa1.canonical import (
             dpa1_canonical_compress_energy_force,
         )
         from deepmd.pt_expt.kernels.dpa4c.canonical import (
@@ -334,6 +335,47 @@ class EnergyModel(DPModelCommon, DPEnergyModel_):
             return self._translate_eager_call(
                 model_ret, atype, do_atomic_virial=do_atomic_virial
             )
+        if evaluator == "dpa1_zbl":
+            # The ZBL switch operators bracket the fused DPA1 operator on the
+            # one compact edge stream: the seeds of every node ahead of it,
+            # the tabulated pair force and the gradient of the switch after.
+            from deepmd.kernels.cuda.dpa1.zbl_switch import (
+                dpzbl_canonical_energy_force,
+            )
+
+            atype, output_mask = self.atomic_model._prepare_graph_nodes(
+                n_node,
+                n_local,
+                atype,
+                edge_vec,
+            )
+            learned = self.atomic_model.models[0]
+            energy, atom_energy, force, virial, atom_virial = (
+                dpzbl_canonical_energy_force(
+                    self.atomic_model,
+                    learned,
+                    graph,
+                    atype,
+                    # Descriptor-owned hook: the single owner of the
+                    # graph-route type-embedding table.
+                    learned.descriptor.graph_type_embedding_table(),
+                    output_mask,
+                    # Behind the learned weight: the statistics of the learned
+                    # child alone. The composition adds its own unswitched.
+                    fused_atom_bias(learned, learned),
+                    do_atomic_virial,
+                )
+            )
+            result = {
+                "atom_energy": atom_energy,
+                "energy": energy,
+                "force": force,
+                "virial": virial,
+                "mask": output_mask.to(torch.int32),
+            }
+            if do_atomic_virial:
+                result["atom_virial"] = atom_virial
+            return result
         learned, pair_potential = self.atomic_model.fused_decomposition()
         descriptor = learned.descriptor
         fitting = learned.fitting_net

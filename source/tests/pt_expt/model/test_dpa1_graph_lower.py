@@ -101,6 +101,7 @@ class TestDpa1GraphLower:
         smooth: bool = False,
         pair_excl_types: list | None = None,
         descr_excl_types: list | None = None,
+        tebd_input_mode: str = "concat",
     ) -> EnergyModel:
         ds = DescrptDPA1(
             self.rcut,
@@ -120,6 +121,7 @@ class TestDpa1GraphLower:
             activation_function="tanh",
             set_davg_zero=False,
             type_one_side=True,
+            tebd_input_mode=tebd_input_mode,
             precision="float64",
             exclude_types=descr_excl_types or [],
             seed=GLOBAL_SEED,
@@ -272,6 +274,51 @@ class TestDpa1GraphLower:
             )
             graph_av = graph["energy_derv_c"].reshape(nf, nloc, 1, 9)
             torch.testing.assert_close(graph_av, legacy_av_local, **tol)
+
+    def test_compressed_dense_atom_virial_matches_uncompressed(self) -> None:
+        from deepmd.pt.cxx_op import (
+            ENABLE_CUSTOMIZED_OP,
+        )
+
+        if not ENABLE_CUSTOMIZED_OP or self.device.type != "cuda":
+            pytest.skip("requires the CUDA customized op library")
+        model = self._make_model(attn_layer=0, tebd_input_mode="strip").eval()
+        ext_coord, ext_atype, nlist, mapping = self._prepare_lower_inputs(
+            periodic=False
+        )
+        reference = model.forward_common_lower(
+            ext_coord.clone().requires_grad_(True),
+            ext_atype,
+            nlist,
+            mapping,
+            do_atomic_virial=True,
+        )
+        model.atomic_model.descriptor.enable_compression(
+            0.5,
+            table_stride_1=0.01,
+            table_stride_2=0.1,
+        )
+        compressed = model.forward_common_lower(
+            ext_coord.clone().requires_grad_(True),
+            ext_atype,
+            nlist,
+            mapping,
+            do_atomic_virial=True,
+        )
+        for key in (
+            "energy",
+            "energy_redu",
+            "energy_derv_r",
+            "energy_derv_c",
+            "energy_derv_c_redu",
+        ):
+            torch.testing.assert_close(
+                compressed[key],
+                reference[key],
+                atol=1e-7,
+                rtol=1e-6,
+                msg=lambda msg, key=key: f"{key}: {msg}",
+            )
 
     @pytest.mark.parametrize("attn_layer", [0, 2])  # factorizable AND attention
     def test_graph_lower_symbolic_trace(self, attn_layer) -> None:

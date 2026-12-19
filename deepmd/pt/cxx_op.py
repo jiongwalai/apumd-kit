@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import logging
 import platform
 from ctypes import (
     CDLL,
@@ -17,6 +18,8 @@ from deepmd.env import (
     GLOBAL_CONFIG,
     SHARED_LIB_DIR,
 )
+
+log = logging.getLogger(__name__)
 
 
 def load_library(module_name: str) -> bool:
@@ -50,7 +53,11 @@ def load_library(module_name: str) -> bool:
         # TORCH_LIBRARY(deepmd, m) in print_summary.cc registers "enable_mpi"
         # as the first op; if it's accessible, the library is already loaded.
         # Calling torch.ops.load_library again would abort() the process.
-        if hasattr(torch.ops, "deepmd") and hasattr(torch.ops.deepmd, "enable_mpi"):
+        if (
+            module_name == "deepmd_op_pt"
+            and hasattr(torch.ops, "deepmd")
+            and hasattr(torch.ops.deepmd, "enable_mpi")
+        ):
             return True
         try:
             torch.ops.load_library(module_file)
@@ -129,6 +136,50 @@ if GLOBAL_CONFIG.get("cibuildwheel", "0") == "1" and platform.system() in (
 
 ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
 
+
+# The APUMD network selects one backend for all of these operations.
+_APUMD_REQUIRED_OPS = (
+    "add",
+    "copy",
+    "dotmul",
+    "flt",
+    "map_flt",
+    "matmul_fitnet",
+    "matmul_flt",
+    "matmul_flt2fix",
+    "mul",
+    "quantize",
+    "tanh4",
+)
+
+
+def _apumd_op_registered() -> bool:
+    """Check every native operator before enabling APUMD dispatch.
+
+    Torch creates namespaces on demand. An older library can also register
+    a subset of the operations used by the network.
+    """
+    namespace = torch.ops.deepmd_apumd
+    return all(hasattr(namespace, name) for name in _APUMD_REQUIRED_OPS)
+
+
+ENABLE_KERNELS_CUDA_OP = False
+if ENABLE_CUSTOMIZED_OP:
+    ENABLE_KERNELS_CUDA_OP = load_library("deepmd_kernels_cuda")
+
+ENABLE_APUMD_CXX_OP = False
+try:
+    _apumd_lib = (SHARED_LIB_DIR / "libdeepmd_apumd_pt.so").resolve()
+    if _apumd_lib.is_file():
+        torch.ops.load_library(str(_apumd_lib))
+        ENABLE_APUMD_CXX_OP = _apumd_op_registered()
+except (OSError, RuntimeError) as exc:
+    log.warning("Failed to load optional APUMD library libdeepmd_apumd_pt.so: %s", exc)
+if not ENABLE_APUMD_CXX_OP and ENABLE_CUSTOMIZED_OP:
+    ENABLE_APUMD_CXX_OP = _apumd_op_registered()
+
 __all__ = [
+    "ENABLE_APUMD_CXX_OP",
     "ENABLE_CUSTOMIZED_OP",
+    "ENABLE_KERNELS_CUDA_OP",
 ]
