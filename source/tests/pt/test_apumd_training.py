@@ -13,17 +13,9 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.pt.apumd.entrypoints.freeze import (
-    save_weight_pt,
-)
-from deepmd.pt.apumd.entrypoints.mapt import (
-    MapTable,
-)
-from deepmd.pt.apumd.entrypoints.wrap import (
-    Wrap,
-)
-
 pytestmark = pytest.mark.usefixtures("apumd_runtime")
+
+REF_DIR = Path(__file__).resolve().parent / "apumd" / "ref"
 
 
 class _DummyModel:
@@ -35,10 +27,17 @@ class _DummyModel:
 
 
 def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
-    tf_dir = Path(__file__).resolve().parents[1] / "tf"
-    ref_weight = np.load(
-        tf_dir / "nvnmd" / "ref" / "weight_v1_cnn.npy", allow_pickle=True
-    )[0]
+    from deepmd.pt.apumd.entrypoints.freeze import (
+        save_weight_pt,
+    )
+    from deepmd.pt.apumd.entrypoints.mapt import (
+        MapTable,
+    )
+    from deepmd.pt.apumd.entrypoints.wrap import (
+        Wrap,
+    )
+
+    ref_weight = np.load(REF_DIR / "weight_v1_cnn.npy", allow_pickle=True)[0]
     state = OrderedDict()
     for key, val in ref_weight.items():
         if isinstance(val, np.ndarray):
@@ -49,7 +48,7 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     out_map = tmp_path / "map_pt.npy"
     out_model = tmp_path / "model.pb"
     # Wrapping writes hardware settings back to the input configuration.
-    ref_config = tf_dir / "apumd" / "ref" / "config_v1_cnn.npy"
+    ref_config = REF_DIR / "config_v1_cnn.npy"
     original_config = ref_config.read_bytes()
     config_path = tmp_path / ref_config.name
     config_path.write_bytes(original_config)

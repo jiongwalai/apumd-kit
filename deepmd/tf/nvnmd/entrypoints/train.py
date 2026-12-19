@@ -5,7 +5,7 @@ from copy import (
     deepcopy,
 )
 from typing import (
-    Optional,
+    Any,
 )
 
 from deepmd.tf.entrypoints.freeze import (
@@ -55,7 +55,7 @@ jdata_cmd_freeze = {
 }
 
 
-def normalized_input(fn, PATH_CNN, CONFIG_CNN):
+def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> dict:
     r"""Normalize a input script file for continuous neural network."""
     f = FioDic()
     jdata = deepcopy(f.load(fn, jdata_deepmd_input_v0))
@@ -91,15 +91,15 @@ def normalized_input(fn, PATH_CNN, CONFIG_CNN):
     jdata_train["save_ckpt"] = os.path.join(
         PATH_CNN, os.path.split(jdata_train["save_ckpt"])[1]
     )
-    #
     jdata["model"] = nvnmd_cfg.get_model_jdata()
     jdata["nvnmd"] = nvnmd_cfg.get_nvnmd_jdata()
     return jdata
 
 
-def normalized_input_qnn(jdata, PATH_QNN, CONFIG_CNN, WEIGHT_CNN, MAP_CNN):
+def normalized_input_qnn(
+    jdata: dict, PATH_QNN: str, CONFIG_CNN: str, WEIGHT_CNN: str, MAP_CNN: str
+) -> dict:
     r"""Normalize a input script file for quantize neural network."""
-    #
     jdata_nvnmd = jdata_deepmd_input_v0["nvnmd"].copy()
     jdata_nvnmd["enable"] = True
     jdata_nvnmd["version"] = nvnmd_cfg.version
@@ -122,11 +122,11 @@ def normalized_input_qnn(jdata, PATH_QNN, CONFIG_CNN, WEIGHT_CNN, MAP_CNN):
 def train_nvnmd(
     *,
     INPUT: str,
-    init_model: Optional[str],
-    restart: Optional[str],
+    init_model: str | None,
+    restart: str | None,
     step: str,
     skip_neighbor_stat: bool = False,
-    **kwargs,
+    **kwargs: Any,
 ) -> None:
     # test input
     if not os.path.exists(INPUT):

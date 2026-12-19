@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 from typing import (
-    Optional,
+    Any,
 )
 
 import numpy as np
@@ -129,7 +129,6 @@ class Wrap:
             w4 = w * 4  # nbit
             nhs.append(h)
             nws.append(w)
-            #
             w_full = np.ceil(w4 / nbit) * nbit
             d = e.extend_hex(d, w_full)
             # DEVELOP_DEBUG
@@ -150,7 +149,7 @@ class Wrap:
         FioBin().save(self.model_file, hs)
         log.info("NVNMD: finish wrapping model file")
 
-    def wrap_head(self, nhs, nws):
+    def wrap_head(self, nhs: Any, nws: Any) -> Any:
         r"""Wrap the head information.
 
         version
@@ -212,12 +211,12 @@ class Wrap:
         nlayer_fit = fitn["nlayer_fit"]
         if VERSION == 0:
             for tt in range(ntype):
-                _w, b, _idt = get_fitnet_weight(weight, tt, nlayer_fit - 1, nlayer_fit)
+                w, b, _idt = get_fitnet_weight(weight, tt, nlayer_fit - 1, nlayer_fit)
                 shift = atom_ener[tt] + b[0]
                 atom_ener_shift.append(shift)
         if VERSION == 1:
             for tt in range(ntype):
-                _w, b, _idt = get_fitnet_weight(weight, 0, nlayer_fit - 1, nlayer_fit)
+                w, b, _idt = get_fitnet_weight(weight, 0, nlayer_fit - 1, nlayer_fit)
                 shift = atom_ener[tt] + b[0]
                 atom_ener_shift.append(shift)
         atom_ener_shift = np.array(atom_ener_shift)
@@ -233,7 +232,7 @@ class Wrap:
         hs = e.extend_hex(hs, NBIT_MODEL_HEAD * nhead)
         return hs
 
-    def wrap_dscp(self):
+    def wrap_dscp(self) -> str:
         r"""Wrap the configuration of descriptor.
 
                 version 0:
@@ -263,7 +262,7 @@ class Wrap:
             ntype_max = dscp["ntype_max"]
 
             # shift_idx_s2g
-            x_st, _x_ed, x_dt, _N0, _N1 = mapt["cfg_s2g"][0]
+            x_st, x_ed, x_dt, N0, N1 = mapt["cfg_s2g"][0]
             shift_idx_s2g = int(np.round(-x_st / x_dt))
             bs = e.dec2bin(shift_idx_s2g, NBIT_IDX_S2G)[0] + bs
             # sel
@@ -317,7 +316,6 @@ class Wrap:
                         )
             sGSs = "".join(GSs[::-1])
             bs = sGSs + bs
-            #
             NIX = dscp["NIX"]
             ln2_NIX = -int(np.log2(NIX))
             bs = e.dec2bin(ln2_NIX, NBIT_FLTE, signed=True)[0] + bs
@@ -328,7 +326,7 @@ class Wrap:
             bs = e.dec2bin(ln2_NIX, NBIT_FLTE, signed=True)[0] + bs
         return bs
 
-    def wrap_fitn(self):
+    def wrap_fitn(self) -> tuple[list[str], list[str]]:
         r"""Wrap the weights of fitting net.
 
         w weight
@@ -350,8 +348,6 @@ class Wrap:
         nlayer_fit = fitn["nlayer_fit"]
         NNODE_FITS = fitn["NNODE_FITS"]
 
-        # Keep checking the required data width even though bias uses WXDB.
-        _ = nbit["NBIT_FIT_DATA"]
         NBIT_FIT_DATA_FL = nbit["NBIT_FIT_DATA_FL"]
         NBIT_FIT_WEIGHT = nbit["NBIT_FIT_WEIGHT"]
         NBIT_FIT_DISP = nbit["NBIT_FIT_DISP"]
@@ -388,7 +384,6 @@ class Wrap:
             bdc.append(bdct)
             bwr.append(bwrt)
             bwc.append(bwct)
-        #
         bfps, bbps = [], []
         for ss in range(NSEL):
             tt = ss // NSTDM
@@ -438,13 +433,17 @@ class Wrap:
             bbps.append("".join(bbp[::-1]))
         return bfps, bbps
 
-    def wrap_bias(self, bias, NBIT_DATA, NBIT_DATA_FL):
+    def wrap_bias(
+        self, bias: np.ndarray, NBIT_DATA: int, NBIT_DATA_FL: int
+    ) -> list[str]:
         e = Encode()
         bias = e.qr(bias, NBIT_DATA_FL)
         Bs = e.dec2bin(bias, NBIT_DATA, True)
         return Bs
 
-    def wrap_weight(self, weight, NBIT_DISP, NBIT_WEIGHT):
+    def wrap_weight(
+        self, weight: np.ndarray, NBIT_DISP: int, NBIT_WEIGHT: int
+    ) -> tuple[list[str], list[str], list[list[str]], list[list[str]]]:
         r"""weight: weights of fittingNet
         NBIT_DISP: nbits of exponent of weight max value
         NBIT_WEIGHT: nbits of mantissa of weights.
@@ -479,7 +478,7 @@ class Wrap:
         WCs = [[WCs[nc * rr + cc] for cc in range(nc)] for rr in range(nr)]
         return NRs, NCs, WRs, WCs
 
-    def wrap_map(self):
+    def wrap_map(self) -> tuple[list[str], list[str], list[str], list[str]]:
         r"""Wrap the mapping table of embedding network."""
         dscp = nvnmd_cfg.dscp
         maps = nvnmd_cfg.map
@@ -532,7 +531,6 @@ class Wrap:
                 d1 = d[:, :, 0:2]
                 d2 = d[:, :, 2:4]
                 d = np.concatenate([d1, d2])
-                #
                 bs = e.flt2bin(d, NBIT_FLTE, NBIT_FLTF)
                 bs = e.reverse_bin(bs, nmerges[ii])
                 bs = e.merge_bin(bs, nmerges[ii])
@@ -547,17 +545,14 @@ class Wrap:
                 d1 = np.reshape(d[:, :, 0:2], [-1, nd * 2])
                 d2 = np.reshape(d[:, :, 2:4], [-1, nd * 2])
                 d = np.concatenate([d1, d2], axis=1)
-                #
                 bs = e.flt2bin(d, NBIT_FLTE, NBIT_FLTF)
                 bss.append(bs)
         bswt, bdsw, bfea, bgra = bss
         return bswt, bdsw, bfea, bgra
 
-    def wrap_lut(self):
+    def wrap_lut(self) -> tuple[list[str], list[str], list[str]]:
         r"""Wrap the LUT."""
         dscp = nvnmd_cfg.dscp
-        # The lookup table requires an initialized fitting configuration.
-        _ = nvnmd_cfg.fitn
         maps = nvnmd_cfg.map
         nbit = nvnmd_cfg.nbit
         weight = nvnmd_cfg.weight
@@ -567,7 +562,6 @@ class Wrap:
         ntype_max = dscp["ntype_max"]
         NBIT_FLTE = nbit["NBIT_FLTE"]
         NBIT_FLTF = nbit["NBIT_FLTF"]
-        _ = nvnmd_cfg.nbit["NBIT_FIT_DATA"]
         NBIT_WXDB = nvnmd_cfg.nbit["NBIT_FIT_WXDB"]
         NBIT_DATA_FL = nvnmd_cfg.nbit["NBIT_FIT_DATA_FL"]
 
@@ -608,11 +602,11 @@ class Wrap:
 
 def wrap(
     *,
-    nvnmd_config: Optional[str] = "nvnmd/config.npy",
-    nvnmd_weight: Optional[str] = "nvnmd/weight.npy",
-    nvnmd_map: Optional[str] = "nvnmd/map.npy",
-    nvnmd_model: Optional[str] = "nvnmd/model.pb",
-    **kwargs,
+    nvnmd_config: str | None = "nvnmd/config.npy",
+    nvnmd_weight: str | None = "nvnmd/weight.npy",
+    nvnmd_map: str | None = "nvnmd/map.npy",
+    nvnmd_model: str | None = "nvnmd/model.pb",
+    **kwargs: Any,
 ) -> None:
     wrapObj = Wrap(nvnmd_config, nvnmd_weight, nvnmd_map, nvnmd_model)
     wrapObj.wrap()

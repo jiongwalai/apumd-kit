@@ -18,6 +18,10 @@ from deepmd.dpmodel.model import (
     EnergyModel,
     SpinModel,
 )
+from deepmd.dpmodel.model.base_model import (
+    BaseModel,
+    make_base_model,
+)
 from deepmd.utils.spin import (
     Spin,
 )
@@ -38,22 +42,22 @@ from ..backend import (
 )
 from ..descriptor.test_descriptor import (
     DescriptorParamDPA1,
-    DescriptorParamDPA1List,
+    DescriptorParamDPA1EnergyModelList,
     DescriptorParamDPA2,
-    DescriptorParamDPA2List,
+    DescriptorParamDPA2EnergyModelList,
     DescriptorParamDPA3,
-    DescriptorParamDPA3List,
+    DescriptorParamDPA3EnergyModelList,
     DescriptorParamHybrid,
     DescriptorParamHybridMixed,
     DescriptorParamHybridMixedTTebd,
     DescriptorParamSeA,
-    DescriptorParamSeAList,
+    DescriptorParamSeAEnergyModelList,
     DescriptorParamSeR,
-    DescriptorParamSeRList,
+    DescriptorParamSeREnergyModelList,
     DescriptorParamSeT,
-    DescriptorParamSeTList,
+    DescriptorParamSeTEnergyModelList,
     DescriptorParamSeTTebd,
-    DescriptorParamSeTTebdList,
+    DescriptorParamSeTTebdEnergyModelList,
 )
 from ..fitting.test_fitting import (
     FittingParamEnergy,
@@ -62,6 +66,11 @@ from ..fitting.test_fitting import (
 
 
 def skip_model_tests(test_obj):
+    if test_obj.input_dict_ds.get("add_chg_spin_ebd", False):
+        # The universal model driver does not feed `charge_spin` directly;
+        # rely on `default_chg_spin` fallback inside dp_atomic_model.
+        if test_obj.input_dict_ds.get("default_chg_spin") is None:
+            return True, "add_chg_spin_ebd requires default_chg_spin in universal tests"
     if not test_obj.input_dict_ds.get(
         "smooth_type_embedding", True
     ) or not test_obj.input_dict_ds.get("smooth", True):
@@ -84,35 +93,47 @@ def skip_model_tests(test_obj):
     return False, None
 
 
+ENERGY_DESCRIPTOR_PARAMS = (
+    *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAEnergyModelList],
+    *[(param_func, DescrptSeR) for param_func in DescriptorParamSeREnergyModelList],
+    *[(param_func, DescrptSeT) for param_func in DescriptorParamSeTEnergyModelList],
+    *[
+        (param_func, DescrptSeTTebd)
+        for param_func in DescriptorParamSeTTebdEnergyModelList
+    ],
+    *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1EnergyModelList],
+    *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2EnergyModelList],
+    *[(param_func, DescrptDPA3) for param_func in DescriptorParamDPA3EnergyModelList],
+    (DescriptorParamHybrid, DescrptHybrid),
+    (DescriptorParamHybridMixed, DescrptHybrid),
+    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
+)
+
+DEFAULT_DESCRIPTOR_PARAMS = (
+    (DescriptorParamSeA, DescrptSeA),
+    (DescriptorParamSeR, DescrptSeR),
+    (DescriptorParamSeT, DescrptSeT),
+    (DescriptorParamSeTTebd, DescrptSeTTebd),
+    (DescriptorParamDPA1, DescrptDPA1),
+    (DescriptorParamDPA2, DescrptDPA2),
+    (DescriptorParamDPA3, DescrptDPA3),
+)
+
+SPIN_DESCRIPTOR_PARAMS = (
+    *DEFAULT_DESCRIPTOR_PARAMS,
+    # unsupported for SpinModel to hybrid both mixed_types and no-mixed_types descriptor
+    (DescriptorParamHybridMixed, DescrptHybrid),
+    (DescriptorParamHybridMixedTTebd, DescrptHybrid),
+)
+
+
 @parameterized(
     des_parameterized=(
-        (
-            *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAList],
-            *[(param_func, DescrptSeR) for param_func in DescriptorParamSeRList],
-            *[(param_func, DescrptSeT) for param_func in DescriptorParamSeTList],
-            *[
-                (param_func, DescrptSeTTebd)
-                for param_func in DescriptorParamSeTTebdList
-            ],
-            *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1List],
-            *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2List],
-            *[(param_func, DescrptDPA3) for param_func in DescriptorParamDPA3List],
-            (DescriptorParamHybrid, DescrptHybrid),
-            (DescriptorParamHybridMixed, DescrptHybrid),
-            (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-        ),  # descrpt_class_param & class
+        ENERGY_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         ((FittingParamEnergy, EnergyFittingNet),),  # fitting_class_param & class
     ),
     fit_parameterized=(
-        (
-            (DescriptorParamSeA, DescrptSeA),
-            (DescriptorParamSeR, DescrptSeR),
-            (DescriptorParamSeT, DescrptSeT),
-            (DescriptorParamSeTTebd, DescrptSeTTebd),
-            (DescriptorParamDPA1, DescrptDPA1),
-            (DescriptorParamDPA2, DescrptDPA2),
-            (DescriptorParamDPA3, DescrptDPA3),
-        ),  # descrpt_class_param & class
+        DEFAULT_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         (
             *[(param_func, EnergyFittingNet) for param_func in FittingParamEnergyList],
         ),  # fitting_class_param & class
@@ -165,7 +186,7 @@ class TestEnergyModelDP(unittest.TestCase, EnerModelTest, DPTestCase):
             ft,
             type_map=cls.expected_type_map,
         )
-        cls.output_def = cls.module.model_output_def().get_data()
+        cls.output_def = cls.module.translated_output_def()
         cls.expected_has_message_passing = ds.has_message_passing()
         cls.expected_sel_type = ft.get_sel_type()
         cls.expected_dim_fparam = ft.get_dim_fparam()
@@ -175,34 +196,11 @@ class TestEnergyModelDP(unittest.TestCase, EnerModelTest, DPTestCase):
 
 @parameterized(
     des_parameterized=(
-        (
-            *[(param_func, DescrptSeA) for param_func in DescriptorParamSeAList],
-            *[(param_func, DescrptSeR) for param_func in DescriptorParamSeRList],
-            *[(param_func, DescrptSeT) for param_func in DescriptorParamSeTList],
-            *[
-                (param_func, DescrptSeTTebd)
-                for param_func in DescriptorParamSeTTebdList
-            ],
-            *[(param_func, DescrptDPA1) for param_func in DescriptorParamDPA1List],
-            *[(param_func, DescrptDPA2) for param_func in DescriptorParamDPA2List],
-            *[(param_func, DescrptDPA3) for param_func in DescriptorParamDPA3List],
-            # (DescriptorParamHybrid, DescrptHybrid),
-            # unsupported for SpinModel to hybrid both mixed_types and no-mixed_types descriptor
-            (DescriptorParamHybridMixed, DescrptHybrid),
-            (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-        ),  # descrpt_class_param & class
+        SPIN_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         ((FittingParamEnergy, EnergyFittingNet),),  # fitting_class_param & class
     ),
     fit_parameterized=(
-        (
-            (DescriptorParamSeA, DescrptSeA),
-            (DescriptorParamSeR, DescrptSeR),
-            (DescriptorParamSeT, DescrptSeT),
-            (DescriptorParamSeTTebd, DescrptSeTTebd),
-            (DescriptorParamDPA1, DescrptDPA1),
-            (DescriptorParamDPA2, DescrptDPA2),
-            (DescriptorParamDPA3, DescrptDPA3),
-        ),  # descrpt_class_param & class
+        DEFAULT_DESCRIPTOR_PARAMS,  # descrpt_class_param & class
         (
             *[(param_func, EnergyFittingNet) for param_func in FittingParamEnergyList],
         ),  # fitting_class_param & class
@@ -273,9 +271,30 @@ class TestSpinEnergyModelDP(unittest.TestCase, SpinEnerModelTest, DPTestCase):
             pair_exclude_types=pair_exclude_types,
         )
         cls.module = SpinModel(backbone_model=backbone_model, spin=spin)
-        cls.output_def = cls.module.model_output_def().get_data()
+        cls.output_def = cls.module.translated_output_def()
         cls.expected_has_message_passing = ds.has_message_passing()
         cls.expected_sel_type = ft.get_sel_type()
         cls.expected_dim_fparam = ft.get_dim_fparam()
         cls.expected_dim_aparam = ft.get_dim_aparam()
         cls.skip_test_autodiff = True
+
+
+class TestHasDefaultChgSpinAbsentDP(unittest.TestCase):
+    """Pin the dpmodel-side half of the ``has_default_chg_spin`` merge.
+
+    ``has_default_chg_spin`` was merged into ``get_default_chg_spin``
+    (issue #5897): the predicate is ``get_default_chg_spin() is not None``.
+    The shared universal model case only asserts the concrete replacement
+    (``get_default_chg_spin``), since the frozen pt backend still declares
+    the (now-redundant) ``has_default_chg_spin`` method on ``make_model``.
+    This test pins that the method is gone from the dpmodel base-model
+    family, where the merge is authoritative.
+    """
+
+    def test_absent_from_base_model(self) -> None:
+        assert not hasattr(BaseModel, "has_default_chg_spin")
+        assert not hasattr(make_base_model(), "has_default_chg_spin")
+
+    def test_absent_from_concrete_models(self) -> None:
+        for cls in (EnergyModel, SpinModel):
+            assert not hasattr(cls, "has_default_chg_spin")

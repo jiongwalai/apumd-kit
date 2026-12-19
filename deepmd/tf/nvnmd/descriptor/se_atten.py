@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+from collections.abc import (
+    Callable,
+)
+from typing import (
+    Any,
+)
 
 import numpy as np
 
@@ -8,8 +14,6 @@ from deepmd.tf.env import (
     op_module,
     tf,
 )
-
-#
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
 )
@@ -23,7 +27,7 @@ from deepmd.tf.utils.graph import (
 log = logging.getLogger(__name__)
 
 
-def build_davg_dstd():
+def build_davg_dstd() -> tuple[Any, Any]:
     r"""Get the davg and dstd from the dictionary nvnmd_cfg.
     The davg and dstd have been obtained by training CNN.
     """
@@ -31,13 +35,12 @@ def build_davg_dstd():
     return davg, dstd
 
 
-def check_switch_range(davg, dstd) -> None:
+def check_switch_range(davg: np.ndarray, dstd: np.ndarray) -> None:
     r"""Check the range of switch, let it in range [-2, 14]."""
     rmin = nvnmd_cfg.dscp["rcut_smth"]
     ntype = nvnmd_cfg.dscp["ntype"]
     NIDP = nvnmd_cfg.dscp["NIDP"]
     ndescrpt = NIDP * 4
-    #
     namelist = [n.name for n in tf.get_default_graph().as_graph_def().node]
     if "train_attr/min_nbor_dist" in namelist:
         min_dist = get_tensor_by_name_from_graph(
@@ -67,7 +70,7 @@ def check_switch_range(davg, dstd) -> None:
         nvnmd_cfg.get_s_range(davg, dstd)
 
 
-def build_op_descriptor():
+def build_op_descriptor() -> Callable:
     r"""Replace se_a.py/DescrptSeA/build."""
     if nvnmd_cfg.quantize_descriptor:
         return op_module.prod_env_mat_a_mix_nvnmd_quantize
@@ -75,7 +78,7 @@ def build_op_descriptor():
         return op_module.prod_env_mat_a_mix
 
 
-def descrpt2r4(inputs, atype):
+def descrpt2r4(inputs: tf.Tensor, atype: tf.Tensor) -> tf.Tensor:
     r"""Replace :math:`r_{ji} \rightarrow r'_{ji}`
     where :math:`r_{ji} = (x_{ji}, y_{ji}, z_{ji})` and
     :math:`r'_{ji} = (s_{ji}, \frac{s_{ji} x_{ji}}{r_{ji}}, \frac{s_{ji} y_{ji}}{r_{ji}}, \frac{s_{ji} z_{ji}}{r_{ji}})`.
@@ -169,7 +172,9 @@ def descrpt2r4(inputs, atype):
     return inputs_reshape
 
 
-def filter_lower_R42GR(inputs_i, atype, nei_type_vec):
+def filter_lower_R42GR(
+    inputs_i: tf.Tensor, atype: tf.Tensor, nei_type_vec: tf.Tensor
+) -> tf.Tensor:
     r"""Replace se_a.py/DescrptSeA/_filter_lower."""
     shape_i = inputs_i.get_shape().as_list()
     inputs_reshape = tf.reshape(inputs_i, [-1, 4])
@@ -231,7 +236,7 @@ def filter_lower_R42GR(inputs_i, atype, nei_type_vec):
     return GR
 
 
-def filter_GR2D(xyz_scatter_1):
+def filter_GR2D(xyz_scatter_1: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
     r"""Replace se_a.py/_filter."""
     NIX = nvnmd_cfg.dscp["NIX"]
     M1 = nvnmd_cfg.dscp["M1"]
@@ -263,7 +268,6 @@ def filter_GR2D(xyz_scatter_1):
         result = tf.ensure_shape(result, [None, M1, M1])
         # D': natom x (outputs_size x outputs_size_2)
         result = tf.reshape(result, [-1, M1 * M1])
-        #
         index_subset = []
         for ii in range(M1):
             for jj in range(ii, ii + M2):
@@ -293,7 +297,6 @@ def filter_GR2D(xyz_scatter_1):
         # natom x (outputs_size x outputs_size_2)
         # result = tf.reshape(result, [-1, outputs_size_2 * outputs_size[-1]])
         result = tf.reshape(result, [-1, M1 * M1])
-        #
         index_subset = []
         for ii in range(M1):
             for jj in range(ii, ii + M2):

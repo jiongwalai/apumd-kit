@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import functools
+import json
 import logging
 import time
 from collections.abc import (
+    Callable,
     Generator,
     Iterable,
+    Mapping,
+)
+from contextlib import (
+    nullcontext,
 )
 from copy import (
     deepcopy,
@@ -14,36 +20,69 @@ from pathlib import (
 )
 from typing import (
     Any,
-    Callable,
-    Optional,
 )
 
 import numpy as np
 import torch
 
-from deepmd.common import (
-    symlink_prefix_files,
+from deepmd.dpmodel.train import (
+    DEFAULT_TASK_KEY,
+    CheckpointStore,
+    ShardingPolicy,
+    TrainingMetricAccumulator,
+    TrainingTimer,
+    build_checkpoint_stores,
+    change_model_out_bias,
+    resolve_step_schedule,
+)
+from deepmd.dpmodel.train.data import (
+    add_training_data_requirements,
+)
+from deepmd.dpmodel.train.validation import (
+    resolve_best_checkpoint_dir,
+)
+from deepmd.dpmodel.utils.multi_task import (
+    get_case_embd_config,
+)
+from deepmd.loggers import (
+    is_node_main_process,
 )
 from deepmd.loggers.training import (
     format_training_message,
     format_training_message_per_task,
+    log_parameter_counts,
 )
 from deepmd.pt.loss import (
-    DenoiseLoss,
+    DeNSLoss,
     DOSLoss,
-    EnergyHessianStdLoss,
     EnergySpinLoss,
     EnergyStdLoss,
+    GridDensityLoss,
+    PopulationLoss,
     PropertyLoss,
     TaskLoss,
     TensorLoss,
 )
+from deepmd.pt.model.descriptor.sezm_nn import (
+    apply_lora_to_sezm,
+    build_merged_state_dict,
+    strip_lora_from_extra_state,
+)
 from deepmd.pt.model.model import (
     get_model,
+    get_zbl_model,
+)
+from deepmd.pt.model.model.sezm_model import (
+    SeZMModel,
 )
 from deepmd.pt.optimizer import (
+    AdaMuonOptimizer,
+    HybridMuonOptimizer,
     KFOptimizerWrapper,
     LKFOptimizer,
+)
+from deepmd.pt.optimizer.hybrid_muon import (
+    adam_route_patterns,
 )
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
@@ -53,45 +92,91 @@ from deepmd.pt.utils import (
 )
 from deepmd.pt.utils.dataloader import (
     DpLoaderSet,
-    get_sampler_from_params,
+    create_dataloader,
 )
 from deepmd.pt.utils.env import (
     DEVICE,
     JIT,
     LOCAL_RANK,
-    NUM_WORKERS,
     SAMPLER_RECORD,
 )
 from deepmd.pt.utils.learning_rate import (
-    LearningRateExp,
+    BaseLR,
+)
+from deepmd.pt.utils.spin_finetune import (
+    compute_native_spin_input_stats,
+    get_native_spin_finetune_state,
 )
 from deepmd.pt.utils.stat import (
     make_stat_input,
+    pair_margin_frame_mask,
+    scan_redu_stats,
+    select_batch_frames,
 )
-from deepmd.pt.utils.utils import (
-    to_numpy_array,
+from deepmd.pt_expt.train.ema import (
+    EMA_CHECKPOINT_KEY,
+    ModelEMA,
+    get_ema_checkpoint_prefix,
 )
-from deepmd.pt.apumd.fit.ener import (
-    apply_qnn_restore_policy,
+from deepmd.pt_expt.train.gradient import (
+    NonFiniteGradGuard,
+    clip_grad_norm_,
 )
-from deepmd.pt.apumd.utils.config import (
-    apumd_cfg,
+from deepmd.pt_expt.train.utils import (
+    count_parameters,
+    infer_env_defaults,
+    scoped_env_defaults,
+)
+from deepmd.pt_expt.train.validation import (
+    FullValidator,
+    build_full_validators,
+)
+from deepmd.pt_expt.utils.contact_clamp import (
+    synchronize_contact_edges,
 )
 from deepmd.utils.data import (
     DataRequirementItem,
+    has_data_requirement,
+)
+from deepmd.utils.data_group import (
+    GroupedTrainingDataLoader,
+    TrainingDataLoader,
+    iter_data_sources,
+)
+from deepmd.utils.finetune import (
+    warn_configuration_mismatch_during_finetune,
+)
+from deepmd.utils.out_stat import (
+    ReduStatScanner,
 )
 
 if torch.__version__.startswith("2"):
     import torch._dynamo
 
 import torch.distributed as dist
-from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import (
-    DataLoader,
+from torch.distributed.checkpoint.state_dict import (
+    StateDictOptions,
+    get_model_state_dict,
+    get_optimizer_state_dict,
+    set_optimizer_state_dict,
 )
 
-from deepmd.utils.path import (
-    DPH5Path,
+try:
+    from torch.distributed.fsdp import (
+        fully_shard,
+    )
+except ImportError:
+    fully_shard = None  # type: ignore[assignment]
+from torch.distributed.optim import (
+    ZeroRedundancyOptimizer,
+)
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+from deepmd.utils.stat_file import (
+    StatFileSpec,
+    open_stat_file,
+    run_stat_on_chief,
+    stat_file_specs_by_task,
 )
 
 log = logging.getLogger(__name__)
@@ -102,15 +187,15 @@ class Trainer:
         self,
         config: dict[str, Any],
         training_data: DpLoaderSet,
-        stat_file_path: Optional[str] = None,
-        validation_data: Optional[DpLoaderSet] = None,
-        init_model: Optional[str] = None,
-        restart_model: Optional[str] = None,
-        finetune_model: Optional[str] = None,
+        stat_file_spec: StatFileSpec | Mapping[str, StatFileSpec] | None = None,
+        validation_data: DpLoaderSet | None = None,
+        init_model: str | None = None,
+        restart_model: str | None = None,
+        finetune_model: str | None = None,
         force_load: bool = False,
-        shared_links: Optional[dict[str, str]] = None,
-        finetune_links: Optional[dict[str, str]] = None,
-        init_frz_model: Optional[str] = None,
+        shared_links: dict[str, str] | None = None,
+        finetune_links: dict[str, str] | None = None,
+        init_frz_model: str | None = None,
     ) -> None:
         """Construct a DeePMD trainer.
 
@@ -126,66 +211,71 @@ class Trainer:
         else:
             resume_model = None
         resuming = resume_model is not None
+        has_initial_state = resuming or init_frz_model is not None
         self.restart_training = restart_model is not None
         model_params = config["model"]
         training_params = config["training"]
+        optimizer_params = config.get("optimizer", {})
 
-        apumd_param = config.get("apumd", {})
-        apumd_cfg.init_from_jdata(apumd_param)
-        if apumd_cfg.enable:
-            _model_for_apumd = (
-                model_params["model_dict"][
-                    next(iter(model_params["model_dict"].keys()))
-                ]
-                if "model_dict" in model_params
-                else model_params
-            )
-            apumd_cfg.init_from_deepmd_input(_model_for_apumd)
-            apumd_cfg.disp_message()
-            if not resuming:
-                apumd_cfg.save()
-
+        validating_params = config.get("validating") or {}
+        eval_env_defaults = infer_env_defaults(validating_params)
         self.multi_task = "model_dict" in model_params
         self.finetune_links = finetune_links
-        self.finetune_update_stat = False
+        finetune_updates_statistics = finetune_links is not None and any(
+            rule.get_has_new_type() for rule in finetune_links.values()
+        )
         self.model_keys = (
             list(model_params["model_dict"]) if self.multi_task else ["Default"]
         )
-        self.rank = (
-            dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
-        )
-        self.world_size = (
-            dist.get_world_size()
-            if dist.is_available() and dist.is_initialized()
-            else 1
-        )
+        self.is_distributed = dist.is_available() and dist.is_initialized()
+        self.rank = dist.get_rank() if self.is_distributed else 0
+        self.world_size = dist.get_world_size() if self.is_distributed else 1
         self.num_model = len(self.model_keys)
+        self.stat_file_specs = stat_file_specs_by_task(
+            stat_file_spec,
+            self.model_keys,
+        )
 
         # Iteration config
-        self.num_steps = training_params["numb_steps"]
         self.disp_file = training_params.get("disp_file", "lcurve.out")
         self.disp_freq = training_params.get("disp_freq", 1000)
         self.disp_avg = training_params.get("disp_avg", False)
+        self.metric_accumulator: TrainingMetricAccumulator | None = None
         self.save_ckpt = training_params.get("save_ckpt", "model.ckpt")
         self.save_freq = training_params.get("save_freq", 1000)
-        self.max_ckpt_keep = training_params.get("max_ckpt_keep", 5)
+        self.enable_ema = bool(training_params.get("enable_ema", False))
+        self.ema_decay = float(training_params.get("ema_decay", 0.999))
+        self.ema_save_ckpt = get_ema_checkpoint_prefix(self.save_ckpt)
         self.display_in_training = training_params.get("disp_training", True)
         self.timing_in_training = training_params.get("time_training", True)
         self.change_bias_after_training = training_params.get(
             "change_bias_after_training", False
         )
+        self.sharding = ShardingPolicy.from_training_params(
+            training_params, is_distributed=self.is_distributed
+        )
+        if self.enable_ema and self.sharding.shards_parameters:
+            raise ValueError(
+                "training.enable_ema currently only supports training.zero_stage < 2."
+            )
+        if self.sharding.enabled and self.change_bias_after_training:
+            raise ValueError(
+                "training.zero_stage does not support change_bias_after_training."
+            )
         self.lcurve_should_print_header = True
 
         def get_opt_param(params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-            opt_type = params.get("opt_type", "Adam")
-            opt_param = {
-                "kf_blocksize": params.get("kf_blocksize", 5120),
-                "kf_start_pref_e": params.get("kf_start_pref_e", 1),
-                "kf_limit_pref_e": params.get("kf_limit_pref_e", 1),
-                "kf_start_pref_f": params.get("kf_start_pref_f", 1),
-                "kf_limit_pref_f": params.get("kf_limit_pref_f", 1),
-                "weight_decay": params.get("weight_decay", 0.001),
-            }
+            """
+            Extract optimizer parameters.
+
+            Note: Default values are already filled by argcheck.normalize()
+            before this function is called.
+            """
+            opt_type = params.get("type", "Adam")
+            if opt_type not in ("Adam", "AdamW", "LKF", "AdaMuon", "HybridMuon"):
+                raise ValueError(f"Not supported optimizer type '{opt_type}'")
+            opt_param = dict(params)
+            opt_param.pop("type", None)
             return opt_type, opt_param
 
         def cycle_iterator(iterable: Iterable) -> Generator[Any, None, None]:
@@ -205,47 +295,34 @@ class Trainer:
                 yield from it
 
         def get_data_loader(
-            _training_data: DpLoaderSet,
-            _validation_data: Optional[DpLoaderSet],
+            _training_data: Any,
+            _validation_data: Any | None,
             _training_params: dict[str, Any],
         ) -> tuple[
-            DataLoader,
+            TrainingDataLoader | GroupedTrainingDataLoader,
             Generator[Any, None, None],
-            Optional[DataLoader],
-            Optional[Generator[Any, None, None]],
+            TrainingDataLoader | GroupedTrainingDataLoader | None,
+            Generator[Any, None, None] | None,
             int,
         ]:
             def get_dataloader_and_iter(
-                _data: DpLoaderSet, _params: dict[str, Any]
-            ) -> tuple[DataLoader, Generator[Any, None, None]]:
-                _sampler = get_sampler_from_params(_data, _params)
-                if _sampler is None:
-                    log.warning(
-                        "Sampler not specified!"
-                    )  # None sampler will lead to a premature stop iteration. Replacement should be True in attribute of the sampler to produce expected number of items in one iteration.
-                _dataloader = DataLoader(
+                _data: Any, _params: Any
+            ) -> tuple[Any, Generator[Any, None, None]]:
+                _dataloader = create_dataloader(
                     _data,
-                    sampler=_sampler,
-                    batch_size=None,
-                    num_workers=NUM_WORKERS
-                    if dist.is_available()
-                    else 0,  # setting to 0 diverges the behavior of its iterator; should be >=1
-                    drop_last=False,
-                    collate_fn=lambda batch: batch,  # prevent extra conversion
-                    pin_memory=(DEVICE != "cpu"),  # pin memory only if not on CPU
+                    _params,
+                    seed=_training_params.get("seed"),
+                    rank=self.rank,
+                    world_size=self.world_size,
                 )
-                _data_iter = cycle_iterator(_dataloader)
-                return _dataloader, _data_iter
+                return _dataloader, cycle_iterator(_dataloader)
 
             training_dataloader, training_data_iter = get_dataloader_and_iter(
                 _training_data, _training_params["training_data"]
             )
 
             if _validation_data is not None:
-                (
-                    validation_dataloader,
-                    validation_data_iter,
-                ) = get_dataloader_and_iter(
+                validation_dataloader, validation_data_iter = get_dataloader_and_iter(
                     _validation_data, _training_params["validation_data"]
                 )
                 valid_numb_batch = _training_params["validation_data"].get(
@@ -266,89 +343,93 @@ class Trainer:
         def single_model_stat(
             _model: Any,
             _data_stat_nbatch: int,
-            _training_data: DpLoaderSet,
-            _validation_data: Optional[DpLoaderSet],
-            _stat_file_path: Optional[str],
-            _data_requirement: list[DataRequirementItem],
+            _training_data: Any,
+            _stat_file_spec: StatFileSpec,
+            _filter_enabled: bool = False,
+            _data_stat_full: bool = False,
             finetune_has_new_type: bool = False,
+            preset_observed_type: list[str] | None = None,
         ) -> Callable[[], Any]:
-            _data_requirement += get_additional_data_requirement(_model)
-            _training_data.add_data_requirement(_data_requirement)
-            if _validation_data is not None:
-                _validation_data.add_data_requirement(_data_requirement)
-
             @functools.lru_cache
             def get_sample() -> Any:
                 sampled = make_stat_input(
                     _training_data.systems,
                     _training_data.dataloaders,
                     _data_stat_nbatch,
+                    min_pair_dist=_filter_enabled,
+                    filter_enabled_by_system=getattr(
+                        _training_data, "stat_filter_enabled", None
+                    ),
                 )
                 return sampled
 
-            if (not resuming or finetune_has_new_type) and self.rank == 0:
-                _model.compute_or_load_stat(
-                    sampled_func=get_sample,
-                    stat_file_path=_stat_file_path,
+            if _data_stat_full:
+                # sampling a few batches per system can miss rare elements
+                # entirely; scan every frame for the output statistics instead
+                get_sample.redu_stat_scanner = ReduStatScanner(
+                    lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
+                        _training_data.dataloaders,
+                        ntypes,
+                        keys,
+                        intensive=intensive,
+                        **kwargs,
+                        min_pair_dist=_filter_enabled,
+                        filter_enabled_by_system=getattr(
+                            _training_data, "stat_filter_enabled", None
+                        ),
+                    )
                 )
-                if isinstance(_stat_file_path, DPH5Path):
-                    _stat_file_path.root.close()
+
+            if not has_initial_state or finetune_has_new_type:
+
+                def initialize_statistics() -> None:
+                    with open_stat_file(_stat_file_spec) as stat_file_path:
+                        _model.compute_or_load_stat(
+                            sampled_func=get_sample,
+                            stat_file_path=stat_file_path,
+                            preset_observed_type=preset_observed_type,
+                        )
+
+                self._run_stat_on_chief(
+                    initialize_statistics,
+                    operation="statistics initialization",
+                )
             return get_sample
 
-        def get_lr(lr_params: dict[str, Any]) -> LearningRateExp:
-            assert lr_params.get("type", "exp") == "exp", (
-                "Only learning rate `exp` is supported!"
-            )
-            lr_params["stop_steps"] = self.num_steps - self.warmup_steps
-            lr_exp = LearningRateExp(**lr_params)
-            return lr_exp
+        def get_lr(lr_params: dict[str, Any]) -> BaseLR:
+            lr_params["num_steps"] = self.num_steps
+            lr_schedule = BaseLR(**lr_params)
+            return lr_schedule
 
         # Optimizer
-        if self.multi_task and training_params.get("optim_dict", None) is not None:
-            self.optim_dict = training_params.get("optim_dict")
-            missing_keys = [
-                key for key in self.model_keys if key not in self.optim_dict
-            ]
-            assert not missing_keys, (
-                f"These keys are not in optim_dict: {missing_keys}!"
+        self.opt_type, self.opt_param = get_opt_param(optimizer_params)
+        if self.sharding.enabled and self.multi_task:
+            raise ValueError(
+                "training.zero_stage is currently only supported in single-task training."
             )
-            self.opt_type = {}
-            self.opt_param = {}
-            for model_key in self.model_keys:
-                self.opt_type[model_key], self.opt_param[model_key] = get_opt_param(
-                    self.optim_dict[model_key]
-                )
-        else:
-            self.opt_type, self.opt_param = get_opt_param(training_params)
+        if self.sharding.enabled and self.opt_type == "LKF":
+            raise ValueError("training.zero_stage does not support LKF optimizer.")
 
-        # loss_param_tmp for Hessian activation
-        loss_param_tmp = None
+        # Loss parameters are also used to select SeZM/DeNS execution modes.
+        loss_params_for_model = None
         if not self.multi_task:
-            loss_param_tmp = config["loss"]
+            loss_params_for_model = config["loss"]
         else:
-            loss_param_tmp = {
+            loss_params_for_model = {
                 model_key: config["loss_dict"][model_key]
                 for model_key in self.model_keys
             }
 
         # Model
-        self.model = get_model_for_wrapper(
-            model_params,
-            resuming=resuming,
-            _loss_params=loss_param_tmp,
-        )
-
-        if apumd_cfg.enable and (
-            apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
-        ):
-            if self.multi_task:
-                for _mk in self.model_keys:
-                    _m = self.model[_mk]
-                    apply_qnn_restore_policy(_m.get_descriptor(), _m.get_fitting_net())
-            else:
-                apply_qnn_restore_policy(
-                    self.model.get_descriptor(), self.model.get_fitting_net()
-                )
+        # SeZMModel samples these eval/inference env vars exactly once inside
+        # __init__; keep config-derived defaults scoped to construction.
+        with scoped_env_defaults(eval_env_defaults):
+            self.model = get_model_for_wrapper(
+                model_params,
+                resuming=resuming,
+            )
+        # SeZM specific process for DeNS training
+        prepare_model_for_loss(self.model, loss_params_for_model)
 
         # Loss
         if not self.multi_task:
@@ -362,28 +443,71 @@ class Trainer:
             self.loss = {}
             for model_key in self.model_keys:
                 loss_param = config["loss_dict"][model_key]
-                if config.get("learning_rate_dict", None) is not None:
-                    lr_param = config["learning_rate_dict"][model_key]["start_lr"]
-                else:
-                    lr_param = config["learning_rate"]["start_lr"]
+                lr_param = config["learning_rate"]["start_lr"]
                 ntypes = len(model_params["model_dict"][model_key]["type_map"])
                 self.loss[model_key] = get_loss(
                     loss_param, lr_param, ntypes, self.model[model_key]
                 )
 
+        # Losses own the interpretation of their prefactors. The trainer only
+        # consumes their data contract when selecting expensive model outputs.
+        loss_data_requirements = (
+            {
+                model_key: self.loss[model_key].label_requirement
+                for model_key in self.model_keys
+            }
+            if self.multi_task
+            else self.loss.label_requirement
+        )
+        prepare_model_for_data_requirements(
+            self.model,
+            loss_data_requirements,
+            model_params,
+        )
+
         # Data
+        # Per-group requirements own the filter radii; tasks only enable filtering.
+        self.pair_filter_enabled_by_task: dict[str, bool] = {}
         if not self.multi_task:
+            # add data requirement for labels
+            data_requirement = self.loss.label_requirement
+            data_requirement += get_additional_data_requirement(self.model)
+            filter_enabled = add_training_data_requirements(
+                training_data,
+                training_params["training_data"],
+                data_requirement,
+                lambda data, requirements: data.add_data_requirement(requirements),
+            )
+            self.pair_filter_enabled_by_task["Default"] = filter_enabled
+            if validation_data is not None:
+                validation_data.add_data_requirement(
+                    self.loss.label_requirement
+                    + get_additional_data_requirement(self.model)
+                )
+            # Preload and apply modifiers to all data before computing statistics
+            for source in iter_data_sources(training_data):
+                source.preload_and_modify_all_data_torch()
+            if validation_data is not None:
+                for source in iter_data_sources(validation_data):
+                    source.preload_and_modify_all_data_torch()
             self.get_sample_func = single_model_stat(
                 self.model,
                 model_params.get("data_stat_nbatch", 10),
                 training_data,
-                validation_data,
-                stat_file_path,
-                self.loss.label_requirement,
+                self.stat_file_specs["Default"],
+                _filter_enabled=filter_enabled,
+                _data_stat_full=model_params.get("data_stat_full", False),
                 finetune_has_new_type=self.finetune_links["Default"].get_has_new_type()
                 if self.finetune_links is not None
                 else False,
+                preset_observed_type=model_params.get("info", {}).get("observed_type"),
             )
+            # Persist observed_type from stat into model_params and model_def_script
+            if not resuming and self.rank == 0:
+                observed = self.model.atomic_model.observed_type
+                if observed is not None:
+                    model_params.setdefault("info", {})["observed_type"] = observed
+                    self.model.model_def_script = json.dumps(model_params)
             (
                 self.training_dataloader,
                 self.training_data,
@@ -391,14 +515,9 @@ class Trainer:
                 self.validation_data,
                 self.valid_numb_batch,
             ) = get_data_loader(training_data, validation_data, training_params)
-            training_data.print_summary(
-                "training", to_numpy_array(self.training_dataloader.sampler.weights)
-            )
+            self.training_dataloader.print_summary("training")
             if validation_data is not None:
-                validation_data.print_summary(
-                    "validation",
-                    to_numpy_array(self.validation_dataloader.sampler.weights),
-                )
+                self.validation_dataloader.print_summary("validation")
         else:
             (
                 self.training_dataloader,
@@ -409,19 +528,61 @@ class Trainer:
                 self.get_sample_func,
             ) = {}, {}, {}, {}, {}, {}
             for model_key in self.model_keys:
+                # add data requirement for labels
+                data_requirement = self.loss[model_key].label_requirement
+                data_requirement += get_additional_data_requirement(
+                    self.model[model_key]
+                )
+                filter_enabled = add_training_data_requirements(
+                    training_data[model_key],
+                    training_params["data_dict"][model_key]["training_data"],
+                    data_requirement,
+                    lambda data, requirements: data.add_data_requirement(requirements),
+                )
+                self.pair_filter_enabled_by_task[model_key] = filter_enabled
+                if validation_data[model_key] is not None:
+                    validation_data[model_key].add_data_requirement(
+                        self.loss[model_key].label_requirement
+                        + get_additional_data_requirement(self.model[model_key])
+                    )
+                # Preload and apply modifiers to all data before computing statistics
+                for source in iter_data_sources(training_data[model_key]):
+                    source.preload_and_modify_all_data_torch()
+                if validation_data[model_key] is not None:
+                    for source in iter_data_sources(validation_data[model_key]):
+                        source.preload_and_modify_all_data_torch()
+                _mt_user_observed = (
+                    model_params["model_dict"][model_key]
+                    .get("info", {})
+                    .get("observed_type")
+                )
                 self.get_sample_func[model_key] = single_model_stat(
                     self.model[model_key],
                     model_params["model_dict"][model_key].get("data_stat_nbatch", 10),
                     training_data[model_key],
-                    validation_data[model_key],
-                    stat_file_path[model_key],
-                    self.loss[model_key].label_requirement,
+                    self.stat_file_specs[model_key],
+                    _filter_enabled=filter_enabled,
+                    _data_stat_full=model_params["model_dict"][model_key].get(
+                        "data_stat_full", False
+                    ),
                     finetune_has_new_type=self.finetune_links[
                         model_key
                     ].get_has_new_type()
                     if self.finetune_links is not None
                     else False,
+                    preset_observed_type=_mt_user_observed,
                 )
+                # Persist observed_type into model_params and model_def_script
+                if not resuming and self.rank == 0:
+                    observed = self.model[model_key].atomic_model.observed_type
+                    if observed is not None:
+                        model_params["model_dict"][model_key].setdefault("info", {})[
+                            "observed_type"
+                        ] = observed
+                        self.model[model_key].model_def_script = json.dumps(
+                            model_params["model_dict"][model_key]
+                        )
+
                 (
                     self.training_dataloader[model_key],
                     self.training_data[model_key],
@@ -434,33 +595,75 @@ class Trainer:
                     training_params["data_dict"][model_key],
                 )
 
-                training_data[model_key].print_summary(
-                    f"training in {model_key}",
-                    to_numpy_array(self.training_dataloader[model_key].sampler.weights),
+                self.training_dataloader[model_key].print_summary(
+                    f"training in {model_key}"
                 )
                 if (
                     validation_data is not None
                     and validation_data[model_key] is not None
                 ):
-                    validation_data[model_key].print_summary(
-                        f"validation in {model_key}",
-                        to_numpy_array(
-                            self.validation_dataloader[model_key].sampler.weights
-                        ),
+                    self.validation_dataloader[model_key].print_summary(
+                        f"validation in {model_key}"
                     )
 
-        # Learning rate
-        self.warmup_steps = training_params.get("warmup_steps", 0)
-        self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
-        assert self.num_steps - self.warmup_steps > 0 or self.warmup_steps == 0, (
-            "Warm up steps must be less than total training steps!"
+        # Resolve training steps
+        def epoch_length(model_key: str) -> int:
+            """Return the batches this rank consumes in one epoch of a task."""
+            _dataloader = (
+                self.training_dataloader[model_key]
+                if self.multi_task
+                else self.training_dataloader
+            )
+            return _dataloader.epoch_length
+
+        schedule = resolve_step_schedule(
+            training_params,
+            multi_task=self.multi_task,
+            model_keys=self.model_keys,
+            training_data=(
+                training_data
+                if self.multi_task
+                else {self.model_keys[0]: training_data}
+            ),
+            epoch_length=epoch_length,
+            broadcast=self._broadcast_value_from_rank0,
+            rank=self.rank,
         )
-        if self.multi_task and config.get("learning_rate_dict", None) is not None:
-            self.lr_exp = {}
-            for model_key in self.model_keys:
-                self.lr_exp[model_key] = get_lr(config["learning_rate_dict"][model_key])
+        self.num_steps = schedule.num_steps
+        self.model_prob = schedule.model_prob
+
+        # === Checkpoint layout ===
+        # num_steps is final here (including when derived from num_epoch), so a
+        # retention ratio can be converted into an absolute keep count once.
+        self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
+            training_params,
+            num_steps=self.num_steps,
+            ema_prefix=self.ema_save_ckpt,
+            rank=self.rank,
+        )
+
+        # Learning rate
+        self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
+        self.nonfinite_grad_guard = NonFiniteGradGuard()
+        self.lr_schedule = get_lr(config["learning_rate"])
+
+        self.has_min_pair_filter = any(self.pair_filter_enabled_by_task.values())
+        if self.has_min_pair_filter:
+            if self.multi_task:
+                local_training_batch_attempts = max(
+                    max(1, len(self.training_dataloader[model_key]))
+                    for model_key in self.model_keys
+                )
+            else:
+                local_training_batch_attempts = max(1, len(self.training_dataloader))
+            # Rank-specific task sampling may select loaders of different
+            # lengths, but validity collectives must use one shared retry count.
+            self._training_batch_attempts = int(
+                self._broadcast_value_from_rank0(local_training_batch_attempts)
+            )
         else:
-            self.lr_exp = get_lr(config["learning_rate"])
+            self._training_batch_attempts = 1
+        self._discarded_training_batches = 0
 
         # JIT
         if JIT:
@@ -472,14 +675,20 @@ class Trainer:
 
         # resuming and finetune
         optimizer_state_dict = None
+        ema_state_dict = None
         if resuming:
             log.info(f"Resuming from {resume_model}.")
             state_dict = torch.load(
                 resume_model, map_location=DEVICE, weights_only=True
             )
             if "model" in state_dict:
+                ema_state_dict = (
+                    state_dict.get(EMA_CHECKPOINT_KEY)
+                    if finetune_model is None and self.restart_training
+                    else None
+                )
                 optimizer_state_dict = (
-                    state_dict["optimizer"] if finetune_model is None else None
+                    state_dict.get("optimizer") if finetune_model is None else None
                 )
                 state_dict = state_dict["model"]
             self.start_step = (
@@ -516,10 +725,12 @@ class Trainer:
                     new_state_dict = {}
                     target_state_dict = self.wrapper.state_dict()
                     # pretrained_model
-                    pretrained_model = get_model_for_wrapper(
-                        state_dict["_extra_state"]["model_params"]
-                    )
-                    pretrained_model_wrapper = ModelWrapper(pretrained_model)
+                    pretrained_model_params = state_dict["_extra_state"]["model_params"]
+                    with scoped_env_defaults(eval_env_defaults):
+                        pretrained_model = get_model_for_wrapper(
+                            pretrained_model_params
+                        )
+                        pretrained_model_wrapper = ModelWrapper(pretrained_model)
                     pretrained_model_wrapper.load_state_dict(state_dict)
                     # update type related params
                     for model_key in self.model_keys:
@@ -534,7 +745,6 @@ class Trainer:
                         ):
                             model_with_new_type_stat = None
                             if finetune_rule_single.get_has_new_type():
-                                self.finetune_update_stat = True
                                 model_with_new_type_stat = self.wrapper.model[model_key]
                             pretrained_model_wrapper.model[
                                 _model_key_from
@@ -553,6 +763,43 @@ class Trainer:
                     ) -> None:
                         _new_fitting = _finetune_rule_single.get_random_fitting()
                         _model_key_from = _finetune_rule_single.get_model_branch()
+                        _input_model_params = (
+                            model_params["model_dict"][_model_key]
+                            if self.multi_task
+                            else model_params
+                        )
+                        _pretrained_model_params = (
+                            pretrained_model_params["model_dict"][_model_key_from]
+                            if "model_dict" in pretrained_model_params
+                            else pretrained_model_params
+                        )
+                        if (
+                            "descriptor" in _input_model_params
+                            and "descriptor" in _pretrained_model_params
+                        ):
+                            warn_configuration_mismatch_during_finetune(
+                                _input_model_params["descriptor"],
+                                _pretrained_model_params["descriptor"],
+                                _model_key_from,
+                            )
+                        if _finetune_rule_single.convert_to_native_spin:
+                            log.info(
+                                "Initialize native-spin branch '%s' from spin-free branch '%s'.",
+                                _model_key,
+                                _model_key_from,
+                            )
+                            converted = get_native_spin_finetune_state(
+                                self.wrapper.model[_model_key],
+                                pretrained_model_wrapper.model[_model_key_from],
+                                random_fitting=_new_fitting,
+                            )
+                            _new_state_dict.update(
+                                {
+                                    f"model.{_model_key}.{key}": value
+                                    for key, value in converted.items()
+                                }
+                            )
+                            return
                         target_keys = [
                             i
                             for i in _random_state_dict.keys()
@@ -573,6 +820,13 @@ class Trainer:
                                 if ".models.0." in new_key:
                                     new_key = new_key.replace(".models.0.", ".")
                                 elif ".models.1." in new_key:
+                                    use_random_initialization = True
+                                elif new_key.endswith(
+                                    (".contact_clamp.edges", ".contact_clamp.contacts")
+                                ):
+                                    # A bridged target fine-tuned from an
+                                    # unbridged source records its contacts
+                                    # and data edges from the covalent start.
                                     use_random_initialization = True
                                 else:
                                     raise KeyError(
@@ -604,145 +858,259 @@ class Trainer:
                         "_extra_state"
                     ]
 
+                # Always use current model_params so newly added fields
+                # (e.g. bridging_method) are persisted in checkpoints.
+                state_dict["_extra_state"] = self.wrapper.state_dict()["_extra_state"]
                 self.wrapper.load_state_dict(state_dict)
 
-                # change bias for fine-tuning
-                if finetune_model is not None:
+            if finetune_model is not None:
+                for model_key in self.model_keys:
+                    finetune_rule = self.finetune_links[model_key]
+                    if self.multi_task and finetune_rule.get_resuming():
+                        log.info("Model branch %s will resume training.", model_key)
+                        continue
+                    if self.multi_task:
+                        log.info(
+                            "Model branch %s will be fine-tuned. "
+                            "This may take a long time...",
+                            model_key,
+                        )
 
-                    def single_model_finetune(
-                        _model: Any,
-                        _finetune_rule_single: Any,
-                        _sample_func: Callable,
-                    ) -> Any:
-                        _model = model_change_out_bias(
-                            _model,
-                            _sample_func,
+                    def update_finetune_bias(
+                        _model_key: str = model_key,
+                        _finetune_rule: Any = finetune_rule,
+                    ) -> None:
+                        model = (
+                            self.model[_model_key] if self.multi_task else self.model
+                        )
+                        sample_func = (
+                            self.get_sample_func[_model_key]
+                            if self.multi_task
+                            else self.get_sample_func
+                        )
+                        if _finetune_rule.convert_to_native_spin:
+                            compute_native_spin_input_stats(model, sample_func)
+                        model = model_change_out_bias(
+                            model,
+                            sample_func,
                             _bias_adjust_mode="change-by-statistic"
-                            if not _finetune_rule_single.get_random_fitting()
+                            if not _finetune_rule.get_random_fitting()
                             else "set-by-statistic",
                         )
-                        return _model
+                        if self.multi_task:
+                            self.model[_model_key] = model
+                        else:
+                            self.model = model
 
-                    if not self.multi_task:
-                        finetune_rule_single = self.finetune_links["Default"]
-                        self.model = single_model_finetune(
-                            self.model, finetune_rule_single, self.get_sample_func
-                        )
-                    else:
-                        for model_key in self.model_keys:
-                            finetune_rule_single = self.finetune_links[model_key]
-                            if not finetune_rule_single.get_resuming():
-                                log.info(
-                                    f"Model branch {model_key} will be fine-tuned. This may take a long time..."
-                                )
-                                self.model[model_key] = single_model_finetune(
-                                    self.model[model_key],
-                                    finetune_rule_single,
-                                    self.get_sample_func[model_key],
-                                )
-                            else:
-                                log.info(
-                                    f"Model branch {model_key} will resume training."
-                                )
+                    self._run_stat_on_chief(
+                        update_finetune_bias,
+                        operation=f"fine-tuning statistics for task {model_key!r}",
+                    )
 
         if init_frz_model is not None:
             frz_model = torch.jit.load(init_frz_model, map_location=DEVICE)
-            self.model.load_state_dict(frz_model.state_dict())
-
-        if apumd_cfg.enable and (
-            apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
-        ):
-            if self.multi_task:
-                for _mk in self.model_keys:
-                    _m = self.model[_mk]
-                    apply_qnn_restore_policy(_m.get_descriptor(), _m.get_fitting_net())
-            else:
-                apply_qnn_restore_policy(
-                    self.model.get_descriptor(), self.model.get_fitting_net()
+            state = frz_model.state_dict()
+            missing, unexpected = self.model.load_state_dict(state, strict=False)
+            if missing or unexpected:
+                log.warning(
+                    f"Checkpoint loaded non-strictly. Missing keys: {missing}, Unexpected keys: {unexpected}"
                 )
-        if apumd_cfg.enable and apumd_cfg.weight is not None:
-            t_bias = apumd_cfg.weight.get("t_bias_atom_e", None)
-            if t_bias is not None:
-                _target = (
-                    self.model
-                    if not self.multi_task
-                    else self.model[self.model_keys[0]]
-                )
-                fitting = _target.get_fitting_net()
-                if hasattr(fitting, "bias_atom_e"):
-                    t_bias_t = torch.tensor(t_bias, dtype=fitting.bias_atom_e.dtype)
-                    if t_bias_t.shape != fitting.bias_atom_e.shape:
-                        t_bias_t = t_bias_t.reshape(fitting.bias_atom_e.shape)
-                    fitting.bias_atom_e.data.copy_(t_bias_t)
 
         # Multi-task share params
         if shared_links is not None:
+            _data_stat_protect = np.array(
+                [
+                    model_params["model_dict"][ii].get("data_stat_protect", 1e-2)
+                    for ii in model_params["model_dict"]
+                ]
+            )
+            assert np.allclose(_data_stat_protect, _data_stat_protect[0]), (
+                "Model key 'data_stat_protect' must be the same in each branch when multitask!"
+            )
+            share_kwargs = {
+                "model_key_prob_map": dict(
+                    zip(self.model_keys, self.model_prob, strict=True)
+                ),
+                "data_stat_protect": _data_stat_protect[0],
+            }
+            if not has_initial_state or finetune_updates_statistics:
+                self._run_stat_on_chief(
+                    lambda: self.wrapper.share_params(
+                        shared_links,
+                        resume=False,
+                        **share_kwargs,
+                    ),
+                    operation="shared statistics merge",
+                )
             self.wrapper.share_params(
                 shared_links,
-                resume=(resuming and not self.finetune_update_stat) or self.rank != 0,
+                resume=True,
+                **share_kwargs,
             )
 
-        if dist.is_available() and dist.is_initialized():
-            torch.cuda.set_device(LOCAL_RANK)
-            # DDP will guarantee the model parameters are identical across all processes
-            self.wrapper = DDP(
-                self.wrapper,
-                device_ids=[LOCAL_RANK],
-                find_unused_parameters=True,
-                output_device=LOCAL_RANK,
+        # LoRA injection (single-task only; argcheck rejects multi-task).
+        self._lora_enabled = False
+        if not self.multi_task:
+            _lora_cfg = model_params.get("lora")
+            if _lora_cfg is not None:
+                # "Default" is the fixed key ModelWrapper assigns to the sole
+                # single-task model (see wrapper.py); finetune `--model-branch`
+                # has already selected pretrained weights for this slot.
+                _branch_model = self.wrapper.model["Default"]
+                if not isinstance(_branch_model, SeZMModel):
+                    log.warning(
+                        "[LoRA] skipping: model is not SeZMModel; "
+                        "LoRA fine-tuning is only supported for SeZM."
+                    )
+                else:
+                    apply_lora_to_sezm(
+                        _branch_model,
+                        rank=int(_lora_cfg["rank"]),
+                        alpha=_lora_cfg.get("alpha"),
+                    )
+                    self._lora_enabled = True
+                    log.info(
+                        f"[LoRA] injected: rank={_lora_cfg['rank']}, "
+                        f"alpha={_lora_cfg.get('alpha', _lora_cfg['rank'])}"
+                    )
+
+        self.bias_tasks = []
+        if self.change_bias_after_training and self.num_steps > self.start_step:
+            from deepmd.pt.model.model.spin_model import (
+                SpinModel,
             )
+
+            for key, model in self.wrapper.model.items():
+                sampler = (
+                    self.get_sample_func[key]
+                    if self.multi_task
+                    else self.get_sample_func
+                )
+                if isinstance(model, SpinModel):
+                    model.validate_stat_sampler(sampler)
+                self.bias_tasks.append((model, sampler))
+
+        if self.is_distributed:
+            torch.cuda.set_device(LOCAL_RANK)
+            if self.sharding.shards_parameters:
+                if fully_shard is None:
+                    raise RuntimeError(
+                        "training.zero_stage>=2 requires FSDP2, which is only "
+                        "available in PyTorch >= 2.6 "
+                        "(``torch.distributed.fsdp.fully_shard``). "
+                        f"Current PyTorch is {torch.__version__}. "
+                        "Please upgrade PyTorch, or set training.zero_stage "
+                        "to 0 or 1 to stay on the DDP / ZeRO-1 path."
+                    )
+                # FSDP2 does NOT broadcast params (unlike DDP constructor).
+                # Ensure all ranks share identical weights before sharding.
+                for p in self.wrapper.parameters():
+                    dist.broadcast(p.data, src=0)
+                for b in self.wrapper.buffers():
+                    dist.broadcast(b.data, src=0)
+                reshard = self.sharding.reshards_after_forward
+                self.wrapper = fully_shard(self.wrapper, reshard_after_forward=reshard)
+            else:
+                # zero_stage=0 or 1: standard DDP (ZeRO-1 will wrap the optimizer)
+                #
+                # ``find_unused_parameters`` makes the reducer traverse the
+                # autograd graph on every iteration to find parameters that
+                # produced no gradient bucket, which it would otherwise wait
+                # for forever. Multi-task needs it, because a step uses one
+                # fitting net and leaves the others out of the graph. A
+                # single-task step reaches every parameter (an all-zero
+                # gradient still produces a bucket), so the traversal is pure
+                # overhead there. A configuration that did leave a parameter
+                # out of the graph would hang the reducer rather than fail, so
+                # an optional branch added later has to be checked against
+                # this assumption before it ships.
+                self.wrapper = DDP(
+                    self.wrapper,
+                    device_ids=[LOCAL_RANK],
+                    find_unused_parameters=self.multi_task,
+                    output_device=LOCAL_RANK,
+                )
 
         # TODO add lr warmups for multitask
         # author: iProzd
-        def warm_up_linear(step: int, warmup_steps: int) -> float:
-            if step < warmup_steps:
-                return step / warmup_steps
-            else:
-                return self.lr_exp.value(step - warmup_steps) / self.lr_exp.start_lr
-
         # TODO add optimizers for multitask
         # author: iProzd
-        if self.opt_type in ["Adam", "AdamW"]:
-            if self.opt_type == "Adam":
-                self.optimizer = torch.optim.Adam(
-                    self.wrapper.parameters(),
-                    lr=self.lr_exp.start_lr,
-                    fused=False if DEVICE.type == "cpu" else True,
-                )
-            else:
-                self.optimizer = torch.optim.AdamW(
-                    self.wrapper.parameters(),
-                    lr=self.lr_exp.start_lr,
-                    weight_decay=float(self.opt_param["weight_decay"]),
-                    fused=False if DEVICE.type == "cpu" else True,
-                )
-            if optimizer_state_dict is not None and self.restart_training:
-                self.optimizer.load_state_dict(optimizer_state_dict)
-            self.scheduler = torch.optim.lr_scheduler.LambdaLR(
-                self.optimizer,
-                lambda step: warm_up_linear(step + self.start_step, self.warmup_steps),
-            )
-        elif self.opt_type == "LKF":
+        initial_lr = self.lr_schedule.value(self.start_step)
+        if self.opt_type == "LKF":
             self.optimizer = LKFOptimizer(
                 self.wrapper.parameters(), 0.98, 0.99870, self.opt_param["kf_blocksize"]
             )
         else:
-            raise ValueError(f"Not supported optimizer type '{self.opt_type}'")
+            # === Common path for gradient-based optimizers ===
+            adam_betas = (
+                float(self.opt_param["adam_beta1"]),
+                float(self.opt_param["adam_beta2"]),
+            )
+            weight_decay = float(self.opt_param["weight_decay"])
+            runtime_named_parameters = tuple(self.wrapper.named_parameters())
 
-        # Get model prob for multi-task
-        if self.multi_task:
-            self.model_prob = np.array([0.0 for key in self.model_keys])
-            if training_params.get("model_prob", None) is not None:
-                model_prob = training_params["model_prob"]
-                for ii, model_key in enumerate(self.model_keys):
-                    if model_key in model_prob:
-                        self.model_prob[ii] += float(model_prob[model_key])
+            if self.opt_type in ("Adam", "AdamW"):
+                cls = torch.optim.Adam if self.opt_type == "Adam" else torch.optim.AdamW
+                extra = {"betas": adam_betas, "fused": DEVICE.type != "cpu"}
+            elif self.opt_type == "AdaMuon":
+                cls = AdaMuonOptimizer
+                extra = {
+                    "adam_betas": adam_betas,
+                    "momentum": float(self.opt_param["momentum"]),
+                    "lr_adjust": float(self.opt_param["lr_adjust"]),
+                    "lr_adjust_coeff": float(self.opt_param["lr_adjust_coeff"]),
+                }
+            elif self.opt_type == "HybridMuon":
+                cls = HybridMuonOptimizer
+                extra = {
+                    "adam_betas": adam_betas,
+                    "momentum": float(self.opt_param["momentum"]),
+                    "lr_adjust": float(self.opt_param["lr_adjust"]),
+                    "lr_adjust_coeff": float(self.opt_param["lr_adjust_coeff"]),
+                    "muon_mode": str(self.opt_param.get("muon_mode", "slice")),
+                    "enable_gram": bool(self.opt_param.get("enable_gram")),
+                    "flash_muon": bool(self.opt_param.get("flash_muon")),
+                    "magma_muon": bool(self.opt_param.get("magma_muon")),
+                    "adam_patterns": adam_route_patterns(
+                        self._get_inner_module().model.values()
+                    ),
+                    # FSDP2 shards parameters as DTensor; several torch._foreach_*
+                    # ops lack DTensor sharding propagation on older PyTorch, so
+                    # fall back to the per-tensor path under zero_stage >= 2.
+                    # DDP / ZeRO-1 keep plain tensors and use the default.
+                    "use_foreach": False if self.sharding.shards_parameters else None,
+                }
             else:
-                for ii, model_key in enumerate(self.model_keys):
-                    self.model_prob[ii] += float(len(self.training_data[model_key]))
-            sum_prob = np.sum(self.model_prob)
-            assert sum_prob > 0.0, "Sum of model prob must be larger than 0!"
-            self.model_prob = self.model_prob / sum_prob
+                raise ValueError(f"Not supported optimizer type '{self.opt_type}'")
+
+            self.optimizer = self._create_optimizer(
+                cls,
+                lr=initial_lr,
+                weight_decay=weight_decay,
+                **extra,
+            )
+            if self.opt_type == "HybridMuon":
+                target_optimizer = (
+                    self.optimizer.optim if self.sharding.stage == 1 else self.optimizer
+                )
+                target_optimizer.set_param_names(runtime_named_parameters)
+            self._load_optimizer_state(optimizer_state_dict)
+            self.scheduler = self._create_lr_scheduler(
+                self.optimizer,
+                self.lr_schedule,
+                self.start_step,
+            )
+
+        self.model_ema = None
+        if self.enable_ema:
+            self.model_ema = ModelEMA(
+                self.model,
+                decay=self.ema_decay,
+                state=ema_state_dict,
+            )
+
+        if self.sharding.enabled:
+            log.info(self.sharding.describe())
 
         # Tensorboard
         self.enable_tensorboard = training_params.get("tensorboard", False)
@@ -751,8 +1119,272 @@ class Trainer:
         self.enable_profiler = training_params.get("enable_profiler", False)
         self.profiling = training_params.get("profiling", False)
         self.profiling_file = training_params.get("profiling_file", "timeline.json")
+        self.full_validator, self.ema_full_validator = self._create_full_validators(
+            validating_params=validating_params,
+            validation_data=validation_data,
+        )
+
+        # Log model parameter count
+        if is_node_main_process(self.rank):
+            self._log_parameter_count()
+
+    def _run_stat_on_chief(
+        self,
+        action: Callable[[], None],
+        *,
+        operation: str,
+    ) -> None:
+        """Run a statistics action on rank 0 and synchronize its outcome."""
+        synchronize_failure: Callable[[bool], bool] | None = None
+        if self.is_distributed:
+
+            def broadcast_failure(failed: bool) -> bool:
+                holder = [failed if self.rank == 0 else False]
+                dist.broadcast_object_list(holder, src=0, device=DEVICE)
+                return bool(holder[0])
+
+            synchronize_failure = broadcast_failure
+
+        run_stat_on_chief(
+            action,
+            is_chief=self.rank == 0,
+            synchronize_failure=synchronize_failure,
+            operation=operation,
+        )
+
+    def _broadcast_value_from_rank0(self, value: Any) -> Any:
+        """Return rank 0's copy of ``value`` on every rank.
+
+        ``num_steps`` derived from ``num_epoch`` ultimately depends on the
+        per-rank sampler weights, whose tiny floating-point differences can
+        shift the rounded batch count -- and therefore ``num_steps`` -- by a
+        single unit across ranks. A drifting ``num_steps`` makes ranks
+        disagree on the full-validation start step, so some ranks enter the
+        validation barrier while the others keep training, deadlocking the
+        mismatched collective calls. Pinning every rank to rank 0's value
+        keeps the whole training schedule in lockstep.
+        """
+        if not self.is_distributed:
+            return value
+        holder = [value]
+        dist.broadcast_object_list(holder, src=0, device=DEVICE)
+        return holder[0]
+
+    @staticmethod
+    def _create_lr_scheduler(
+        optimizer: torch.optim.Optimizer,
+        lr_schedule: BaseLR,
+        start_step: int,
+    ) -> torch.optim.lr_scheduler.LambdaLR:
+        base_lr = float(lr_schedule.start_lr)
+        for group in optimizer.param_groups:
+            group["initial_lr"] = base_lr
+        return torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lambda step: lr_schedule.value(step) / base_lr,
+            last_epoch=start_step - 1,
+        )
+
+    def _create_full_validators(
+        self,
+        *,
+        validating_params: dict[str, Any],
+        validation_data: DpLoaderSet | None,
+    ) -> tuple[FullValidator | None, FullValidator | None]:
+        """Create the live-weight and EMA-weight full validators."""
+        return build_full_validators(
+            validating_params=validating_params,
+            validation_data=validation_data,
+            model=self.model,
+            state_store=self._get_inner_module().train_infos,
+            num_steps=self.num_steps,
+            rank=self.rank,
+            restart_training=self.restart_training,
+            checkpoint_dir=resolve_best_checkpoint_dir(
+                validating_params, self.save_ckpt
+            ),
+            ensure_supported=lambda: self._raise_if_full_validation_unsupported(
+                validation_data
+            ),
+            model_ema=self.model_ema,
+            sharding=self.sharding,
+        )
+
+    def _raise_if_full_validation_unsupported(
+        self,
+        validation_data: DpLoaderSet | None,
+    ) -> None:
+        """Validate runtime full validation constraints."""
+        if self.multi_task:
+            raise ValueError(
+                "validating.full_validation only supports single-task energy "
+                "training; multi-task training is not supported."
+            )
+
+        if not isinstance(self.loss, (EnergyStdLoss, EnergySpinLoss)):
+            raise ValueError(
+                "validating.full_validation only supports single-task energy "
+                "or spin-energy training."
+            )
+
+        if validation_data is None:
+            raise ValueError(
+                "validating.full_validation requires `training.validation_data` "
+                "to be configured."
+            )
+
+        if self.sharding.shards_parameters:
+            raise ValueError(
+                "validating.full_validation only supports single-task energy "
+                "training with training.zero_stage < 2."
+            )
+
+    def _log_parameter_count(self) -> None:
+        """Log model parameter count."""
+        models = self.model if self.multi_task else {DEFAULT_TASK_KEY: self.model}
+        log_parameter_counts(
+            {key: count_parameters(models[key]) for key in self.model_keys},
+            multi_task=self.multi_task,
+        )
+
+    def _create_optimizer(
+        self,
+        optimizer_class: type[torch.optim.Optimizer],
+        **kwargs: Any,
+    ) -> torch.optim.Optimizer:
+        """
+        Construct optimizer, wrapping with ZeroRedundancyOptimizer when zero_stage=1.
+
+        Parameters
+        ----------
+        optimizer_class : type[torch.optim.Optimizer]
+            The optimizer class to instantiate.
+        **kwargs : Any
+            Keyword arguments forwarded to the optimizer constructor.
+
+        Returns
+        -------
+        torch.optim.Optimizer
+            Constructed optimizer instance.
+        """
+        if self.sharding.stage == 1:
+            return ZeroRedundancyOptimizer(
+                self.wrapper.parameters(),
+                optimizer_class=optimizer_class,
+                **kwargs,
+            )
+        return optimizer_class(self.wrapper.parameters(), **kwargs)
+
+    def _get_inner_module(self) -> ModelWrapper:
+        """Unwrap DDP if needed. FSDP2 is in-place so no unwrapping required."""
+        if self.is_distributed and not self.sharding.shards_parameters:
+            return self.wrapper.module
+        return self.wrapper
+
+    def _load_optimizer_state(
+        self, optimizer_state_dict: dict[str, Any] | None
+    ) -> None:
+        """Load optimizer state for restart training when available."""
+        if not self.restart_training:
+            return
+        if optimizer_state_dict is None:
+            log.warning(
+                "The restart checkpoint has no optimizer state; optimizer "
+                "moments start at zero."
+            )
+            return
+        if self.sharding.shards_parameters:
+            set_optimizer_state_dict(
+                self.wrapper,
+                self.optimizer,
+                optim_state_dict=optimizer_state_dict,
+                options=StateDictOptions(
+                    full_state_dict=True, broadcast_from_rank0=True
+                ),
+            )
+        else:
+            self.optimizer.load_state_dict(optimizer_state_dict)
+
+    def _precompile_outside_collectives(self) -> None:
+        """Trigger every training-graph compilation before the first collective.
+
+        The first optimization step both compiles the model and joins the
+        first gradient all-reduce. Compilation of the larger configurations
+        runs for tens of minutes with unbounded variance across ranks (GEMM
+        autotuning benchmarks on each rank's own device), so a rank still
+        compiling while its peers sit in that all-reduce trips the NCCL
+        watchdog and aborts the job. One forward and backward per task on the
+        *inner* module therefore runs first: the compiled artifacts are keyed
+        by the module and its input shapes, so warming them there is what the
+        optimization step reuses. ``torch.autograd.grad`` compiles the same
+        backward without accumulating parameter gradients; the reducer hooks
+        attached to ``AccumulateGrad`` therefore remain dormant. A rendezvous
+        store barrier (which has no watchdog) then aligns the ranks before the
+        first real step.
+        """
+        if not (dist.is_available() and dist.is_initialized()):
+            return
+        if not isinstance(self.wrapper, DDP):
+            return
+        if self.opt_type not in ("Adam", "AdamW", "AdaMuon", "HybridMuon"):
+            return
+        inner = self._get_inner_module()
+        if not any(getattr(module, "use_compile", False) for module in inner.modules()):
+            return
+        log.info(
+            "Compiling training graphs before the first collective.",
+            extra={"rank_scope": "all"},
+        )
+        start = time.time()
+        trainable_parameters = tuple(
+            parameter for parameter in inner.parameters() if parameter.requires_grad
+        )
+        for task_key in self.model_keys if self.multi_task else ["Default"]:
+            input_dict, label_dict, _ = self._next_training_batch(task_key)
+            _, loss, _ = inner(
+                **input_dict,
+                cur_lr=self.lr_schedule.value(0),
+                label=label_dict,
+                task_key=task_key,
+            )
+            torch.autograd.grad(loss, trainable_parameters, allow_unused=True)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        log.info(
+            "Training graphs ready in %.1f s; waiting for the other ranks.",
+            time.time() - start,
+            extra={"rank_scope": "all"},
+        )
+        store = dist.distributed_c10d._get_default_store()
+        key = "deepmd/precompile_ready"
+        world_size = dist.get_world_size()
+        ready = int(store.add(key, 1))
+        while ready < world_size:
+            time.sleep(2)
+            ready = int(store.add(key, 0))
+        log.info("All %d ranks compiled; entering the optimization loop.", world_size)
 
     def run(self) -> None:
+        """Run training and release asynchronous data pipelines."""
+        try:
+            self._run()
+        finally:
+            self._close_data_loaders()
+
+    def _training_results(
+        self, more_loss: dict[str, Any], task_key: str = "Default"
+    ) -> dict[str, Any]:
+        """Return interval averages or the current step's display metrics."""
+        if self.metric_accumulator is not None:
+            return self.metric_accumulator.average(task_key)
+        return {
+            name: value
+            for name, value in sorted(more_loss.items())
+            if "l2_" not in name
+        }
+
+    def _run(self) -> None:
+        """Execute the PyTorch optimization loop."""
         fout = (
             open(
                 self.disp_file,
@@ -766,8 +1398,7 @@ class Trainer:
             record_file = f"Sample_rank_{self.rank}.txt"
             fout1 = open(record_file, mode="w", buffering=1)
         log.info("Start to train %d steps.", self.num_steps)
-        if dist.is_available() and dist.is_initialized():
-            log.info(f"Rank: {dist.get_rank()}/{dist.get_world_size()}")
+        self._precompile_outside_collectives()
         if self.enable_tensorboard:
             from torch.utils.tensorboard import (
                 SummaryWriter,
@@ -788,6 +1419,7 @@ class Trainer:
             prof.start()
 
         def step(_step_id: int, task_key: str = "Default") -> None:
+            display_step_id = _step_id + 1
             if self.multi_task:
                 model_index = dp_random.choice(
                     np.arange(self.num_model, dtype=np.int_),
@@ -797,37 +1429,49 @@ class Trainer:
             # PyTorch Profiler
             if self.enable_profiler or self.profiling:
                 prof.step()
-            if isinstance(self.lr_exp, dict):
-                _lr = self.lr_exp[task_key]
-            else:
-                _lr = self.lr_exp
-            cur_lr = _lr.value(_step_id)
+            cur_lr = self.lr_schedule.value(_step_id)
             pref_lr = cur_lr
             self.optimizer.zero_grad(set_to_none=True)
-            input_dict, label_dict, log_dict = self.get_data(
-                is_train=True, task_key=task_key
-            )
+            input_dict, label_dict, log_dict = self._next_training_batch(task_key)
             if SAMPLER_RECORD:
                 print_str = f"Step {_step_id}: sample system{log_dict['sid']}  frame{log_dict['fid']}\n"
                 fout1.write(print_str)
                 fout1.flush()
-            if self.opt_type in ["Adam", "AdamW"]:
+            if self.opt_type in ["Adam", "AdamW", "AdaMuon", "HybridMuon"]:
                 cur_lr = self.scheduler.get_last_lr()[0]
-                if _step_id < self.warmup_steps:
-                    pref_lr = _lr.start_lr
-                else:
-                    pref_lr = cur_lr
+                pref_lr = cur_lr
                 model_pred, loss, more_loss = self.wrapper(
                     **input_dict, cur_lr=pref_lr, label=label_dict, task_key=task_key
                 )
                 loss.backward()
+                # === Initialize gradient diagnostics variables ===
+                total_norm: torch.Tensor | None = None
+                pre_clip_named_norms: list[tuple[str, float]] = []
                 if self.gradient_max_norm > 0.0:
-                    torch.nn.utils.clip_grad_norm_(
+                    # Collect per-parameter gradient norms before clipping.
+                    # NOTE: Under FSDP2 with ZeRO stage >= 2, p.grad is a sharded DTensor,
+                    # so p.grad.norm() computes the shard-local L2 norm, not the full-parameter
+                    # norm. Skip per-param collection in this case to avoid misleading values.
+                    if (
+                        self.enable_tensorboard
+                        and not self.sharding.shards_parameters
+                        and (
+                            display_step_id % self.tensorboard_freq == 0
+                            or display_step_id == 1
+                        )
+                    ):
+                        pre_clip_named_norms = [
+                            (name, p.grad.detach().norm().item())
+                            for name, p in self.wrapper.named_parameters()
+                            if p.grad is not None
+                        ]
+                    total_norm = clip_grad_norm_(
                         self.wrapper.parameters(),
                         self.gradient_max_norm,
-                        error_if_nonfinite=True,
+                        stable=not self.sharding.shards_parameters,
                     )
-                with torch.device("cpu"):
+                    self.nonfinite_grad_guard.update(total_norm)
+                with torch.device(DEVICE):
                     self.optimizer.step()
                 self.scheduler.step()
             elif self.opt_type == "LKF":
@@ -874,79 +1518,25 @@ class Trainer:
             else:
                 raise ValueError(f"Not supported optimizer type '{self.opt_type}'")
 
-            if self.disp_avg:
-                # Accumulate loss for averaging over display interval
-                self.step_count_in_interval += 1
-                if not self.multi_task:
-                    # Accumulate loss for single task
-                    if not self.train_loss_accu:
-                        # Initialize accumulator with current loss structure
-                        for item in more_loss:
-                            if "l2_" not in item:
-                                self.train_loss_accu[item] = 0.0
-                    for item in more_loss:
-                        if "l2_" not in item:
-                            self.train_loss_accu[item] += more_loss[item]
-                else:
-                    # Accumulate loss for multi-task
-                    if task_key not in self.train_loss_accu:
-                        self.train_loss_accu[task_key] = {}
-                    if task_key not in self.step_count_per_task:
-                        self.step_count_per_task[task_key] = 0
-                    self.step_count_per_task[task_key] += 1
+            synchronize_contact_edges(self.wrapper)
+            if self.model_ema is not None:
+                self.model_ema.update()
 
-                    for item in more_loss:
-                        if "l2_" not in item:
-                            if item not in self.train_loss_accu[task_key]:
-                                self.train_loss_accu[task_key][item] = 0.0
-                            self.train_loss_accu[task_key][item] += more_loss[item]
+            if self.metric_accumulator is not None:
+                self.metric_accumulator.add(
+                    task_key,
+                    {
+                        name: value.detach() if torch.is_tensor(value) else value
+                        for name, value in more_loss.items()
+                        if "l2_" not in name
+                    },
+                )
 
             # Log and persist
-            display_step_id = _step_id + 1
             if self.display_in_training and (
                 display_step_id % self.disp_freq == 0 or display_step_id == 1
             ):
                 self.wrapper.eval()  # Will set to train mode before fininshing validation
-
-                if self.disp_avg:
-
-                    def log_loss_train(
-                        _loss: Any, _more_loss: Any, _task_key: str = "Default"
-                    ) -> dict:
-                        results = {}
-                        if not self.multi_task:
-                            # Use accumulated average loss for single task
-                            for item in self.train_loss_accu:
-                                results[item] = (
-                                    self.train_loss_accu[item]
-                                    / self.step_count_in_interval
-                                )
-                        else:
-                            # Use accumulated average loss for multi-task
-                            if (
-                                _task_key in self.train_loss_accu
-                                and _task_key in self.step_count_per_task
-                            ):
-                                for item in self.train_loss_accu[_task_key]:
-                                    results[item] = (
-                                        self.train_loss_accu[_task_key][item]
-                                        / self.step_count_per_task[_task_key]
-                                    )
-                        return results
-                else:
-
-                    def log_loss_train(
-                        _loss: Any, _more_loss: Any, _task_key: str = "Default"
-                    ) -> dict:
-                        results = {}
-                        rmse_val = {
-                            item: _more_loss[item]
-                            for item in _more_loss
-                            if "l2_" not in item
-                        }
-                        for item in sorted(rmse_val.keys()):
-                            results[item] = rmse_val[item]
-                        return results
 
                 def log_loss_valid(_task_key: str = "Default") -> dict:
                     single_results = {}
@@ -963,14 +1553,27 @@ class Trainer:
                         if input_dict == {}:
                             # no validation data
                             return {}
-                        _, loss, more_loss = self.wrapper(
+                        # Validation runs the inner module, not the DDP
+                        # wrapper. A DDP forward under grad mode arms the
+                        # reducer for an all-reduce that this loop never
+                        # triggers, because it computes metrics and never
+                        # calls backward; the next real forward then aborts
+                        # with "expected to have finished reduction in the
+                        # prior iteration". Grad mode itself cannot be
+                        # dropped -- the force metrics differentiate the
+                        # energy with respect to the coordinates.
+                        _, loss, more_loss = self._get_inner_module()(
                             **input_dict,
                             cur_lr=pref_lr,
                             label=label_dict,
                             task_key=_task_key,
                         )
                         # more_loss.update({"rmse": math.sqrt(loss)})
-                        natoms = int(input_dict["atype"].shape[-1])
+                        # The metrics are per-atom quantities, so each batch
+                        # weighs by the real atoms it holds summed over its
+                        # frames. Phantom atoms (atype < 0), which pad a
+                        # mixed-nloc batch, contribute to none of them.
+                        natoms = int((input_dict["atype"] >= 0).sum())
                         sum_natoms += natoms
                         for k, v in more_loss.items():
                             if "l2_" not in k:
@@ -981,7 +1584,7 @@ class Trainer:
                     return results
 
                 if not self.multi_task:
-                    train_results = log_loss_train(loss, more_loss)
+                    train_results = self._training_results(more_loss)
                     valid_results = log_loss_valid()
                     if self.rank == 0:
                         log.info(
@@ -1004,15 +1607,14 @@ class Trainer:
                 else:
                     train_results = {_key: {} for _key in self.model_keys}
                     valid_results = {_key: {} for _key in self.model_keys}
-                    if self.disp_avg:
-                        # For multi-task, use accumulated average loss for all tasks
+                    if self.metric_accumulator is not None:
                         for _key in self.model_keys:
-                            train_results[_key] = log_loss_train(
-                                loss, more_loss, _task_key=_key
+                            train_results[_key] = self._training_results(
+                                more_loss, task_key=_key
                             )
                     else:
-                        train_results[task_key] = log_loss_train(
-                            loss, more_loss, _task_key=task_key
+                        train_results[task_key] = self._training_results(
+                            more_loss, task_key=task_key
                         )
                         for _key in self.model_keys:
                             if _key != task_key:
@@ -1020,16 +1622,26 @@ class Trainer:
                                 input_dict, label_dict, _ = self.get_data(
                                     is_train=True, task_key=_key
                                 )
-                                _, loss, more_loss = self.wrapper(
-                                    **input_dict,
-                                    cur_lr=pref_lr,
-                                    label=label_dict,
-                                    task_key=_key,
-                                )
-                                train_results[_key] = log_loss_train(
-                                    loss, more_loss, _task_key=_key
-                                )
+                                if input_dict and not (
+                                    self.is_distributed
+                                    and self.sharding.shards_parameters
+                                ):
+                                    _, loss, more_loss = self._get_inner_module()(
+                                        **input_dict,
+                                        cur_lr=pref_lr,
+                                        label=label_dict,
+                                        task_key=_key,
+                                    )
+                                    train_results[_key] = self._training_results(
+                                        more_loss, task_key=_key
+                                    )
+                    for _key in self.model_keys:
                         valid_results[_key] = log_loss_valid(_task_key=_key)
+                        if not train_results[_key] and valid_results[_key]:
+                            train_results[_key] = dict.fromkeys(
+                                valid_results[_key],
+                                float("nan"),
+                            )
                         if self.rank == 0:
                             log.info(
                                 format_training_message_per_task(
@@ -1037,6 +1649,10 @@ class Trainer:
                                     task_name=_key + "_trn",
                                     rmse=train_results[_key],
                                     learning_rate=cur_lr,
+                                    check_total_rmse_nan=not (
+                                        self.metric_accumulator is not None
+                                        and self.metric_accumulator.count(_key) == 0
+                                    ),
                                 )
                             )
                             if valid_results[_key]:
@@ -1050,53 +1666,19 @@ class Trainer:
                                 )
                 self.wrapper.train()
 
-                if self.disp_avg:
-                    # Reset loss accumulators after display
-                    if not self.multi_task:
-                        for item in self.train_loss_accu:
-                            self.train_loss_accu[item] = 0.0
-                    else:
-                        for task_key in self.model_keys:
-                            if task_key in self.train_loss_accu:
-                                for item in self.train_loss_accu[task_key]:
-                                    self.train_loss_accu[task_key][item] = 0.0
-                            if task_key in self.step_count_per_task:
-                                self.step_count_per_task[task_key] = 0
-                    self.step_count_in_interval = 0
-                    self.last_display_step = display_step_id
+                if self.metric_accumulator is not None:
+                    self.metric_accumulator.reset()
 
-                current_time = time.time()
-                train_time = current_time - self.t0
-                self.t0 = current_time
+                interval = self.step_timer.record(display_step_id)
                 if self.rank == 0 and self.timing_in_training:
-                    eta = int(
-                        (self.num_steps - display_step_id)
-                        / min(self.disp_freq, display_step_id - self.start_step)
-                        * train_time
-                    )
                     log.info(
                         format_training_message(
                             batch=display_step_id,
-                            wall_time=train_time,
-                            eta=eta,
+                            wall_time=interval.wall_time,
+                            eta=interval.eta,
+                            current_time=interval.timestamp,
                         )
                     )
-                warmup_steps = self.disp_freq
-                if hasattr(self, '_compile_warmup_steps'):
-                    warmup_steps = self._compile_warmup_steps
-                if (
-                    (self.num_steps - self.start_step)
-                    <= 2 * warmup_steps  # not enough steps
-                    or (_step_id - self.start_step)
-                    >= warmup_steps  # skip warmup steps
-                ):
-                    self.total_train_time += train_time
-                    if display_step_id == 1:
-                        self.timed_steps += 1
-                    else:
-                        self.timed_steps += min(
-                            self.disp_freq, _step_id - self.start_step
-                        )
 
                 if fout:
                     if self.lcurve_should_print_header:
@@ -1106,26 +1688,40 @@ class Trainer:
                         fout, display_step_id, cur_lr, train_results, valid_results
                     )
 
-            if (
-                (
-                    (display_step_id) % self.save_freq == 0
-                    and _step_id != self.start_step
+            if self.full_validator is not None:
+                self.full_validator.run(
+                    step_id=_step_id,
+                    display_step=display_step_id,
+                    lr=cur_lr,
+                    prepare_checkpoint=self.ensure_finite_gradients_for_checkpoint,
+                    save_checkpoint=(
+                        self.save_model_merged
+                        if self._lora_enabled
+                        else self.save_model
+                    ),
                 )
-                or (display_step_id) == self.num_steps
-            ) and (self.rank == 0 or dist.get_rank() == 0):
-                # Handle the case if rank 0 aborted and re-assigned
-                self.latest_model = Path(self.save_ckpt + f"-{display_step_id}.pt")
+            if self.ema_full_validator is not None:
+                self.ema_full_validator.run(
+                    step_id=_step_id,
+                    display_step=display_step_id,
+                    lr=cur_lr,
+                    prepare_checkpoint=self.ensure_finite_gradients_for_checkpoint,
+                    save_checkpoint=(
+                        self.save_ema_model_merged
+                        if self._lora_enabled
+                        else self.save_ema_model
+                    ),
+                )
 
-                module = (
-                    self.wrapper.module
-                    if dist.is_available() and dist.is_initialized()
-                    else self.wrapper
+            should_save_checkpoint = display_step_id == self.num_steps or (
+                self.save_freq > 0
+                and display_step_id % self.save_freq == 0
+                and _step_id != self.start_step
+            )
+            if should_save_checkpoint:
+                self._save_training_checkpoint(
+                    step=_step_id, display_step=display_step_id, lr=cur_lr
                 )
-                self.save_model(self.latest_model, lr=cur_lr, step=_step_id)
-                log.info(f"Saved model to {self.latest_model}")
-                symlink_prefix_files(self.latest_model.stem, self.save_ckpt)
-                with open("checkpoint", "w") as f:
-                    f.write(str(self.latest_model))
 
             # tensorboard
             if self.enable_tensorboard and (
@@ -1137,67 +1733,83 @@ class Trainer:
                     writer.add_scalar(
                         f"{task_key}/{item}", more_loss[item], display_step_id
                     )
+                # === Gradient diagnostics (pre-clip) ===
+                # Only log if total_norm was computed (i.e., not LKF optimizer).
+                if self.gradient_max_norm > 0.0 and total_norm is not None:
+                    writer.add_scalar(
+                        f"{task_key}/grad/total_norm",
+                        total_norm.item(),
+                        display_step_id,
+                    )
+                    # Only log per-parameter norms if list is non-empty.
+                    if pre_clip_named_norms:
+                        # Use float32 for histogram to ensure numerical stability
+                        # when gradients are in lower precision (FP16/BF16).
+                        norms = torch.tensor(
+                            [gn for _, gn in pre_clip_named_norms],
+                            dtype=torch.float32,
+                            device="cpu",
+                        )
+                        writer.add_histogram(
+                            f"{task_key}/grad/param_norms", norms, display_step_id
+                        )
+                        # Log top-10 largest per-parameter gradient norms.
+                        pre_clip_named_norms.sort(key=lambda x: x[1], reverse=True)
+                        for name, gn in pre_clip_named_norms[:10]:
+                            writer.add_scalar(
+                                f"{task_key}/grad_top10/{name}", gn, display_step_id
+                            )
 
         self.wrapper.train()
-        self.t0 = time.time()
-        self.total_train_time = 0.0
-        self.timed_steps = 0
+        self.step_timer = TrainingTimer(
+            start_step=self.start_step,
+            num_steps=self.num_steps,
+            disp_freq=self.disp_freq,
+        )
+        self._discarded_training_batches = 0
 
-        if self.disp_avg:
-            # Initialize loss accumulators
-            if not self.multi_task:
-                self.train_loss_accu = {}
-            else:
-                self.train_loss_accu = {key: {} for key in self.model_keys}
-                self.step_count_per_task = dict.fromkeys(self.model_keys, 0)
-            self.step_count_in_interval = 0
-            self.last_display_step = 0
+        losses = self.loss if self.multi_task else {"Default": self.loss}
+        self.metric_accumulator = (
+            TrainingMetricAccumulator(
+                {key: loss.training_metric_names for key, loss in losses.items()}
+            )
+            if self.disp_avg
+            else None
+        )
 
         for step_id in range(self.start_step, self.num_steps):
             step(step_id)
             if JIT:
                 break
 
-        if self.change_bias_after_training and (self.rank == 0 or dist.get_rank() == 0):
-            if not self.multi_task:
-                self.model = model_change_out_bias(
-                    self.model,
-                    self.get_sample_func,
-                    _bias_adjust_mode="change-by-statistic",
-                )
-            else:
-                for model_key in self.model_keys:
-                    self.model[model_key] = model_change_out_bias(
-                        self.model[model_key],
-                        self.get_sample_func[model_key],
-                        _bias_adjust_mode="change-by-statistic",
+        if self.rank == 0 and self._discarded_training_batches:
+            log.info(
+                "Discarded %d globally invalid batches while collecting "
+                "synchronized training inputs.",
+                self._discarded_training_batches,
+            )
+
+        if self.bias_tasks:
+            if self.rank == 0 or dist.get_rank() == 0:
+                for model, sampler in self.bias_tasks:
+                    model_change_out_bias(
+                        model, sampler, _bias_adjust_mode="change-by-statistic"
                     )
-            self.latest_model = Path(self.save_ckpt + f"-{self.num_steps}.pt")
-            cur_lr = self.lr_exp.value(self.num_steps - 1)
-            self.save_model(self.latest_model, lr=cur_lr, step=self.num_steps - 1)
-            log.info(f"Saved model to {self.latest_model}")
-            symlink_prefix_files(self.latest_model.stem, self.save_ckpt)
-            with open("checkpoint", "w") as f:
-                f.write(str(self.latest_model))
+            self._save_training_checkpoint(
+                step=self.num_steps - 1,
+                display_step=self.num_steps,
+                lr=self.lr_schedule.value(self.num_steps - 1),
+            )
 
-        if (
-            self.rank == 0 or dist.get_rank() == 0
-        ):  # Handle the case if rank 0 aborted and re-assigned
-            if self.num_steps == 0:
-                # when num_steps is 0, the checkpoint is never not saved
-                self.latest_model = Path(self.save_ckpt + "-0.pt")
-                self.save_model(self.latest_model, lr=0, step=0)
-                log.info(f"Saved model to {self.latest_model}")
-                symlink_prefix_files(self.latest_model.stem, self.save_ckpt)
-                with open("checkpoint", "w") as f:
-                    f.write(str(self.latest_model))
+        if self.num_steps == 0:
+            self._save_training_checkpoint(step=0, display_step=0, lr=0.0)
 
-            if self.timing_in_training and self.timed_steps:
-                msg = f"average training time: {self.total_train_time / self.timed_steps:.4f} s/batch"
-                excluded_steps = self.num_steps - self.start_step - self.timed_steps
-                if excluded_steps > 0:
-                    msg += f" ({excluded_steps} batches excluded)"
-                log.info(msg)
+        if self.rank == 0 or dist.get_rank() == 0:
+            # Handle the case if rank 0 aborted and was reassigned.
+            if self.timing_in_training:
+                average_message = self.step_timer.format_average()
+                if average_message is not None:
+                    log.info(average_message)
 
             if JIT:
                 pth_model_path = (
@@ -1227,30 +1839,282 @@ class Trainer:
                     f"The profiling trace has been saved to: {self.profiling_file}"
                 )
 
-    def save_model(self, save_path: str, lr: float = 0.0, step: int = 0) -> None:
-        module = (
-            self.wrapper.module
-            if dist.is_available() and dist.is_initialized()
-            else self.wrapper
+    def _close_data_loaders(self) -> None:
+        """Release native pipelines and readers owned by both dataset splits."""
+        closed: set[int] = set()
+        for loaders in (self.training_dataloader, self.validation_dataloader):
+            values = loaders.values() if isinstance(loaders, dict) else (loaders,)
+            for loader in values:
+                if loader is None or id(loader) in closed:
+                    continue
+                closed.add(id(loader))
+                close = getattr(loader, "close", None)
+                if close is not None:
+                    close()
+
+    def _save_training_checkpoint(
+        self, *, step: int, display_step: int, lr: float
+    ) -> None:
+        """Publish live and optional EMA checkpoints after one all-rank check."""
+        self.ensure_finite_gradients_for_checkpoint()
+        # Preserve chief ownership if rank 0 was reassigned.
+        is_chief = self.rank == 0 or dist.get_rank() == 0
+        if not is_chief and not self.sharding.enabled:
+            return
+        self.latest_model = self.ckpt_store.path_for(display_step)
+        self.save_model(self.latest_model, lr=lr, step=step)
+        if is_chief:
+            log.info(f"Saved model to {self.latest_model}")
+            self.ckpt_store.publish(self.latest_model)
+        if self.model_ema is not None:
+            self.latest_ema_model = self.ema_ckpt_store.path_for(display_step)
+            self.save_ema_model(self.latest_ema_model, lr=lr, step=step)
+            if is_chief:
+                self.ema_ckpt_store.publish(self.latest_ema_model)
+
+    def ensure_finite_gradients_for_checkpoint(self) -> None:
+        """Check the accumulated gradient norm on all ranks before publication."""
+        self.nonfinite_grad_guard.raise_if_nonfinite(
+            self.wrapper.named_parameters, synchronize=self.is_distributed
         )
+
+    def _collect_checkpoint_states(
+        self,
+        *,
+        use_ema_weights: bool = False,
+        include_optimizer: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Collect model and optimizer states for checkpointing.
+
+        Parameters
+        ----------
+        use_ema_weights : bool
+            If True, temporarily swap in EMA shadow weights before collecting
+            the model state dict.
+        include_optimizer : bool
+            If False, skip collecting the optimizer state. Used for EMA ckpts
+            where the optimizer state is meaningless: EMA has no optimizer of
+            its own, and the main model's optimizer state corresponds to a
+            different parameter trajectory.
+
+        Returns
+        -------
+        tuple[dict[str, Any], dict[str, Any] | None]
+            (model_state, optim_state). optim_state is None when
+            include_optimizer is False.
+        """
+        module = self._get_inner_module()
+        ema_context = (
+            self.model_ema.apply_shadow(self.model)
+            if use_ema_weights and self.model_ema is not None
+            else nullcontext()
+        )
+        with ema_context:
+            if self.sharding.shards_parameters:
+                # FSDP2: collective op, all ranks participate; rank 0 gets full state
+                options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+                model_state = get_model_state_dict(self.wrapper, options=options)
+                optim_state = (
+                    get_optimizer_state_dict(
+                        self.wrapper, self.optimizer, options=options
+                    )
+                    if include_optimizer
+                    else None
+                )
+            elif self.sharding.stage == 1:
+                # ZeRO-1: consolidate sharded optimizer state to rank 0.
+                model_state = module.state_dict()
+                if use_ema_weights:
+                    # state_dict() tensors share storage with live parameters; clone
+                    # them before the EMA context restores the original weights.
+                    model_state = deepcopy(model_state)
+                if include_optimizer:
+                    self.optimizer.consolidate_state_dict(to=0)
+                    optim_state = self.optimizer.state_dict() if self.rank == 0 else {}
+                else:
+                    optim_state = None
+            else:
+                model_state = module.state_dict()
+                if use_ema_weights:
+                    # Same storage-sharing issue as zero_stage == 1.
+                    model_state = deepcopy(model_state)
+                optim_state = self.optimizer.state_dict() if include_optimizer else None
+        return model_state, optim_state
+
+    def _write_checkpoint(
+        self,
+        save_path: Path,
+        checkpoint_data: dict[str, Any],
+        *,
+        store: CheckpointStore,
+    ) -> None:
+        """Write a checkpoint file and apply the store's retention policy."""
+        # === Only rank 0 writes to disk ===
+        if self.rank != 0:
+            return
+        optim_state = checkpoint_data.get("optimizer")
+        if optim_state is not None:
+            for item in optim_state["param_groups"]:
+                item["lr"] = float(item["lr"])
+        torch.save(checkpoint_data, save_path)
+        store.prune(save_path)
+
+    def save_model(
+        self,
+        save_path: str | Path,
+        lr: float = 0.0,
+        step: int = 0,
+        *,
+        store: CheckpointStore | None = None,
+        use_ema_weights: bool = False,
+        include_ema_state: bool = True,
+        include_optimizer: bool = True,
+    ) -> None:
+        module = self._get_inner_module()
         module.train_infos["lr"] = float(lr)
         module.train_infos["step"] = step
-        optim_state_dict = deepcopy(self.optimizer.state_dict())
-        for item in optim_state_dict["param_groups"]:
-            item["lr"] = float(item["lr"])
-        torch.save(
-            {"model": module.state_dict(), "optimizer": optim_state_dict},
-            save_path,
+        model_state, optim_state = self._collect_checkpoint_states(
+            use_ema_weights=use_ema_weights,
+            include_optimizer=include_optimizer,
         )
-        checkpoint_dir = save_path.parent
-        checkpoint_files = [
-            f
-            for f in checkpoint_dir.glob("*.pt")
-            if not f.is_symlink() and f.name.startswith(self.save_ckpt)
-        ]
-        if len(checkpoint_files) > self.max_ckpt_keep:
-            checkpoint_files.sort(key=lambda x: x.stat().st_mtime)
-            checkpoint_files[0].unlink()
+        checkpoint_data: dict[str, Any] = {"model": model_state}
+        if optim_state is not None:
+            checkpoint_data["optimizer"] = optim_state
+        if include_ema_state and self.model_ema is not None and self.rank == 0:
+            checkpoint_data[EMA_CHECKPOINT_KEY] = self.model_ema.state_dict()
+        self._write_checkpoint(
+            Path(save_path),
+            checkpoint_data,
+            store=self.ckpt_store if store is None else store,
+        )
+
+    def save_ema_model(
+        self, save_path: str | Path, lr: float = 0.0, step: int = 0
+    ) -> None:
+        """Save an EMA-weight checkpoint using the regular checkpoint format."""
+        if self.model_ema is None:
+            raise ValueError(
+                "EMA checkpoint saving requires `training.enable_ema=true`."
+            )
+        self.save_model(
+            save_path,
+            lr=lr,
+            step=step,
+            store=self.ema_ckpt_store,
+            use_ema_weights=True,
+            include_ema_state=False,
+            include_optimizer=False,
+        )
+
+    def save_model_merged(
+        self,
+        save_path: str | Path,
+        lr: float = 0.0,
+        step: int = 0,
+        *,
+        store: CheckpointStore | None = None,
+        use_ema_weights: bool = False,
+    ) -> None:
+        """Save a plain SeZM checkpoint with LoRA adapters folded into base weights.
+
+        Behaviour relative to :meth:`save_model`:
+
+        - state_dict: every ``A_by_l`` / ``B_by_l`` / ``A_m0`` / ``B_m0`` /
+          ``A_m.*`` / ``B_m.*`` key is removed; the corresponding ``weight`` /
+          ``weight_m0`` / ``weight_m.*`` tensors absorb ``ΔW = BA·scaling``.
+        - ``_extra_state.model_params``: the ``lora`` entry is stripped (both
+          single-task and multi-task layouts) so the resulting checkpoint
+          loads as plain SeZM without re-triggering LoRA injection.
+        - optimizer state is **not** saved.  Optimizer moments are keyed on
+          LoRA parameters that no longer exist in the merged layout, so
+          resuming training from a merged checkpoint is not supported.
+        - EMA state is **not** saved (this is a deployment snapshot).
+        - The live ``self.wrapper`` / ``optimizer`` / ``model_ema`` are
+          untouched; the fold happens on a detached copy of the state dict.
+
+        Intended use: validator-driven best-topk checkpoint saves for LoRA
+        fine-tune runs.  For plain (non-LoRA) runs the result is bit-level
+        identical to a regular :meth:`save_model` output minus optimizer
+        and EMA state.
+        """
+        module = self._get_inner_module()
+        module.train_infos["lr"] = float(lr)
+        module.train_infos["step"] = step
+        model_state, _ = self._collect_checkpoint_states(
+            use_ema_weights=use_ema_weights,
+            include_optimizer=False,
+        )
+        merged_state = build_merged_state_dict(module, state_dict=model_state)
+        if "_extra_state" in merged_state:
+            merged_state["_extra_state"] = strip_lora_from_extra_state(
+                merged_state["_extra_state"]
+            )
+        self._write_checkpoint(
+            Path(save_path),
+            {"model": merged_state},
+            store=self.ckpt_store if store is None else store,
+        )
+
+    def save_ema_model_merged(
+        self, save_path: str | Path, lr: float = 0.0, step: int = 0
+    ) -> None:
+        """EMA-weight variant of :meth:`save_model_merged`."""
+        if self.model_ema is None:
+            raise ValueError(
+                "EMA checkpoint saving requires `training.enable_ema=true`."
+            )
+        self.save_model_merged(
+            save_path,
+            lr=lr,
+            step=step,
+            store=self.ema_ckpt_store,
+            use_ema_weights=True,
+        )
+
+    def _next_training_batch(
+        self,
+        task_key: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Return the next batch that can produce a synchronized optimizer step.
+
+        Parameters
+        ----------
+        task_key
+            Selected training task.
+
+        Returns
+        -------
+        tuple[dict[str, Any], dict[str, Any], dict[str, Any]]
+            Model inputs, labels, and sampler metadata for a globally valid
+            batch.
+
+        Raises
+        ------
+        RuntimeError
+            If no globally valid batch is found within the synchronized retry
+            budget.
+        """
+        max_attempts = self._training_batch_attempts
+        distributed_filter = (
+            self.has_min_pair_filter and dist.is_available() and dist.is_initialized()
+        )
+
+        for _ in range(max_attempts):
+            batch = self.get_data(is_train=True, task_key=task_key)
+            input_dict = batch[0]
+            globally_valid = bool(input_dict)
+            if distributed_filter:
+                globally_valid = all_ranks_have_valid_frames(globally_valid)
+            if globally_valid:
+                return batch
+            self._discarded_training_batches += 1
+
+        raise RuntimeError(
+            "Unable to collect a globally valid training batch for task "
+            f"{task_key!r} after {max_attempts} attempts: no frame keeps every "
+            "atom pair beyond `training_data.min_pair_dist`; lower it or clean "
+            "the dataset."
+        )
 
     def get_data(
         self, is_train: bool = True, task_key: str = "Default"
@@ -1264,6 +2128,21 @@ class Trainer:
         if iterator is None:
             return {}, {}, {}
         batch_data = next(iterator)
+        # === Filter frames with atoms too close (training only) ===
+        filter_enabled = is_train and getattr(
+            batch_data,
+            "pair_filter_enabled",
+            self.pair_filter_enabled_by_task[task_key],
+        )
+        valid_mask = pair_margin_frame_mask(batch_data, filter_enabled)
+        local_has_valid = valid_mask is None or bool(torch.any(valid_mask))
+        if not local_has_valid:
+            return {}, {}, {}
+
+        if valid_mask is not None:
+            n_valid = int(valid_mask.sum().item())
+            if n_valid < valid_mask.shape[0]:
+                batch_data = select_batch_frames(batch_data, valid_mask)
         for key in batch_data.keys():
             if key == "sid" or key == "fid" or key == "box" or "find_" in key:
                 continue
@@ -1280,16 +2159,24 @@ class Trainer:
             "coord",
             "atype",
             "spin",
+            "grid",
             "box",
             "fparam",
             "aparam",
+            "charge_spin",
         ]
         input_dict = dict.fromkeys(input_keys)
         label_dict = {}
         for item_key in batch_data:
             if item_key in input_keys:
-                if item_key != "fparam" or batch_data["find_fparam"] != 0.0:
-                    input_dict[item_key] = batch_data[item_key]
+                if item_key == "fparam" and batch_data.get("find_fparam", 1.0) == 0.0:
+                    continue
+                if (
+                    item_key == "charge_spin"
+                    and batch_data.get("find_charge_spin", 1.0) == 0.0
+                ):
+                    continue
+                input_dict[item_key] = batch_data[item_key]
             else:
                 if item_key not in ["sid", "fid"]:
                     label_dict[item_key] = batch_data[item_key]
@@ -1297,6 +2184,10 @@ class Trainer:
         if "fid" in batch_data:
             log_dict["fid"] = batch_data["fid"]
         log_dict["sid"] = batch_data["sid"]
+        # models without grid support do not accept a grid keyword in forward;
+        # drop it when the data does not provide grid
+        if input_dict.get("grid") is None:
+            input_dict.pop("grid", None)
         return input_dict, label_dict, log_dict
 
     def print_header(
@@ -1370,15 +2261,69 @@ class Trainer:
         fout.flush()
 
 
+#: The world a validity group was drawn from, paired with that group. The flag
+#: is a host value and its answer gates host control flow, so reducing it over a
+#: CPU backend keeps it off the accelerator and out of its execution stream,
+#: where reading it back would drain the pipeline once per step.
+_VALIDITY_GROUP: tuple[Any, Any] | None = None
+
+
+def _validity_group() -> Any:
+    """Return the CPU process group used for the frame-validity agreement.
+
+    The group belongs to the world it was drawn from, so it is retained under
+    that world and rebuilt when a process enters a new one.
+    """
+    global _VALIDITY_GROUP
+    world = dist.group.WORLD
+    if _VALIDITY_GROUP is None or _VALIDITY_GROUP[0] is not world:
+        group = (
+            world if dist.get_backend() == "gloo" else dist.new_group(backend="gloo")
+        )
+        _VALIDITY_GROUP = (world, group)
+    return _VALIDITY_GROUP[1]
+
+
+def all_ranks_have_valid_frames(local_has_valid: bool) -> bool:
+    """
+    Return whether every distributed rank has a valid training frame.
+
+    The agreement travels over the CPU process group of :func:`_validity_group`,
+    so the flag it reduces lives on the host whatever device the model trains on.
+
+    Parameters
+    ----------
+    local_has_valid
+        Whether the current rank has at least one valid frame.
+
+    Returns
+    -------
+    bool
+        ``True`` only when every rank reports a valid frame.
+    """
+    all_ranks_have_valid = torch.tensor(
+        int(local_has_valid), dtype=torch.int32, device="cpu"
+    )
+    dist.all_reduce(all_ranks_have_valid, op=dist.ReduceOp.MIN, group=_validity_group())
+    return bool(all_ranks_have_valid.item())
+
+
 def get_additional_data_requirement(_model: Any) -> list[DataRequirementItem]:
     additional_data_requirement = []
     if _model.get_dim_fparam() > 0:
+        _fparam_default = (
+            _model.get_default_fparam().cpu().numpy()
+            if _model.has_default_fparam()
+            else 0.0
+        )
         fparam_requirement_items = [
             DataRequirementItem(
                 "fparam",
                 _model.get_dim_fparam(),
                 atomic=False,
                 must=not _model.has_default_fparam(),
+                default=_fparam_default,
+                source_policy=("default" if _model.has_default_fparam() else "tracked"),
             )
         ]
         additional_data_requirement += fparam_requirement_items
@@ -1393,28 +2338,125 @@ def get_additional_data_requirement(_model: Any) -> list[DataRequirementItem]:
     if callable(has_spin):
         has_spin = has_spin()
     if has_spin:
+        # ``model.spin.allow_missing_label`` relaxes the spin label from mandatory to
+        # optional with a zero default, so a system without a ``spin`` file is filled
+        # with zeros rather than rejected. The flag is read from the model's spin
+        # configuration.
+        allow_missing_spin = getattr(
+            getattr(_model, "spin", None), "allow_missing_label", False
+        )
         spin_requirement_items = [
-            DataRequirementItem("spin", ndof=3, atomic=True, must=True)
+            DataRequirementItem(
+                "spin",
+                ndof=3,
+                atomic=True,
+                must=not allow_missing_spin,
+                default=0.0,
+                source_policy="default" if allow_missing_spin else "tracked",
+            )
         ]
         additional_data_requirement += spin_requirement_items
+    has_grid = getattr(_model, "has_grid", False)
+    if callable(has_grid):
+        has_grid = has_grid()
+    if has_grid:
+        # the grid is a model input (like fparam/aparam), not a label; it is
+        # frame-major (nframes, ngrid, 3) and not per-atom
+        additional_data_requirement.append(
+            DataRequirementItem(
+                "grid",
+                ndof=3,
+                atomic=False,
+                must=True,
+                high_prec=True,
+                special_shape="frame_major",
+            )
+        )
+    if _model.has_chg_spin_ebd():
+        has_default_cs = _model.has_default_chg_spin()
+        cs_default = (
+            _model.get_default_chg_spin().cpu().numpy() if has_default_cs else 0.0
+        )
+        additional_data_requirement.append(
+            DataRequirementItem(
+                "charge_spin",
+                ndof=2,
+                atomic=False,
+                must=not has_default_cs,
+                default=cs_default,
+                source_policy="default" if has_default_cs else "tracked",
+            )
+        )
     return additional_data_requirement
 
 
-def whether_hessian(loss_params: dict[str, Any]) -> bool:
-    loss_type = loss_params.get("type", "ener")
-    return loss_type == "ener" and loss_params.get("start_pref_h", 0.0) > 0.0
+def prepare_model_for_loss(
+    model: Any,
+    loss_params: dict[str, Any] | None,
+) -> None:
+    """Align model execution mode with the configured training loss."""
+    if loss_params is None:
+        return
+    if isinstance(model, dict):
+        for model_key, sub_model in model.items():
+            sub_loss = loss_params.get(model_key)
+            if sub_loss is not None:
+                prepare_model_for_loss(sub_model, sub_loss)
+        return
+    if hasattr(model, "set_active_mode_from_loss"):
+        loss_type = loss_params.get("type", "ener")
+        model.set_active_mode_from_loss(
+            "ener" if loss_type == "ener_hess" else loss_type
+        )
+
+
+def prepare_model_for_data_requirements(
+    model: Any,
+    data_requirements: list[DataRequirementItem] | dict[str, list[DataRequirementItem]],
+    model_params: dict[str, Any],
+) -> None:
+    """Enable model outputs requested by a loss's data requirements.
+
+    Hessian prefactors are deliberately not inspected here. The presence of a
+    ``hessian`` requirement is the loss-to-trainer contract for enabling that
+    expensive output. The mode is persisted in the model definition so reload
+    and freeze paths reconstruct the same model interface.
+    """
+    if isinstance(model, dict):
+        if not isinstance(data_requirements, dict):
+            raise TypeError("Multi-task models require per-task data requirements.")
+        for model_key, sub_model in model.items():
+            prepare_model_for_data_requirements(
+                sub_model,
+                data_requirements[model_key],
+                model_params["model_dict"][model_key],
+            )
+        return
+    if isinstance(data_requirements, dict):
+        raise TypeError("Single-task models require a list of data requirements.")
+    if not has_data_requirement(data_requirements, "hessian"):
+        return
+    enable_hessian = getattr(model, "enable_hessian", None)
+    if not callable(enable_hessian):
+        raise RuntimeError(
+            f"Model {type(model).__name__} does not support Hessian supervision."
+        )
+    enable_hessian()
+    model_params["hessian_mode"] = True
+    if hasattr(model, "model_def_script"):
+        model.model_def_script = json.dumps(model_params)
 
 
 def get_loss(
     loss_params: dict[str, Any], start_lr: float, _ntypes: int, _model: Any
 ) -> TaskLoss:
     loss_type = loss_params.get("type", "ener")
-    if whether_hessian(loss_params):
-        loss_params["starter_learning_rate"] = start_lr
-        return EnergyHessianStdLoss(**loss_params)
-    elif loss_type == "ener":
+    if loss_type in {"ener", "ener_hess"}:
         loss_params["starter_learning_rate"] = start_lr
         return EnergyStdLoss(**loss_params)
+    elif loss_type == "dens":
+        loss_params["starter_learning_rate"] = start_lr
+        return DeNSLoss(**loss_params)
     elif loss_type == "dos":
         loss_params["starter_learning_rate"] = start_lr
         loss_params["numb_dos"] = _model.model_output_def()["dos"].output_size
@@ -1422,9 +2464,6 @@ def get_loss(
     elif loss_type == "ener_spin":
         loss_params["starter_learning_rate"] = start_lr
         return EnergySpinLoss(**loss_params)
-    elif loss_type == "denoise":
-        loss_params["ntypes"] = _ntypes
-        return DenoiseLoss(**loss_params)
     elif loss_type == "tensor":
         model_output_type = _model.model_output_type()
         if "mask" in model_output_type:
@@ -1436,6 +2475,9 @@ def get_loss(
             tensor_name = "polar"
         loss_params["tensor_name"] = tensor_name
         return TensorLoss(**loss_params)
+    elif loss_type == "grid_density":
+        loss_params["starter_learning_rate"] = start_lr
+        return GridDensityLoss(**loss_params)
     elif loss_type == "property":
         task_dim = _model.get_task_dim()
         var_name = _model.get_var_name()
@@ -1444,6 +2486,10 @@ def get_loss(
         loss_params["var_name"] = var_name
         loss_params["intensive"] = intensive
         return PropertyLoss(**loss_params)
+    elif loss_type == "population":
+        loss_params["starter_learning_rate"] = start_lr
+        return PopulationLoss(**loss_params)
+
     else:
         loss_params["starter_learning_rate"] = start_lr
         return TaskLoss.get_class_by_type(loss_type).get_loss(loss_params)
@@ -1452,18 +2498,18 @@ def get_loss(
 def get_single_model(
     _model_params: dict[str, Any],
 ) -> Any:
-    model = get_model(deepcopy(_model_params)).to(DEVICE)
+    if "use_srtab" in _model_params:
+        model = get_zbl_model(deepcopy(_model_params)).to(DEVICE)
+    else:
+        model = get_model(deepcopy(_model_params)).to(DEVICE)
     return model
 
 
 def get_model_for_wrapper(
     _model_params: dict[str, Any],
     resuming: bool = False,
-    _loss_params: Optional[dict[str, Any]] = None,
 ) -> Any:
     if "model_dict" not in _model_params:
-        if _loss_params is not None and whether_hessian(_loss_params):
-            _model_params["hessian_mode"] = True
         _model = get_single_model(
             _model_params,
         )
@@ -1472,8 +2518,6 @@ def get_model_for_wrapper(
         model_keys = list(_model_params["model_dict"])
         do_case_embd, case_embd_index = get_case_embd_config(_model_params)
         for _model_key in model_keys:
-            if _loss_params is not None and whether_hessian(_loss_params[_model_key]):
-                _model_params["model_dict"][_model_key]["hessian_mode"] = True
             _model[_model_key] = get_single_model(
                 _model_params["model_dict"][_model_key],
             )
@@ -1483,46 +2527,20 @@ def get_model_for_wrapper(
     return _model
 
 
-def get_case_embd_config(_model_params: dict[str, Any]) -> tuple[bool, dict[str, int]]:
-    assert "model_dict" in _model_params, (
-        "Only support setting case embedding for multi-task model!"
-    )
-    model_keys = list(_model_params["model_dict"])
-    sorted_model_keys = sorted(model_keys)
-    numb_case_embd_list = [
-        _model_params["model_dict"][model_key]
-        .get("fitting_net", {})
-        .get("dim_case_embd", 0)
-        for model_key in sorted_model_keys
-    ]
-    if not all(item == numb_case_embd_list[0] for item in numb_case_embd_list):
-        raise ValueError(
-            f"All models must have the same dimension of case embedding, while the settings are: {numb_case_embd_list}"
-        )
-    if numb_case_embd_list[0] == 0:
-        return False, {}
-    case_embd_index = {
-        model_key: idx for idx, model_key in enumerate(sorted_model_keys)
-    }
-    return True, case_embd_index
-
-
 def model_change_out_bias(
     _model: Any,
     _sample_func: Callable[[], Any],
     _bias_adjust_mode: str = "change-by-statistic",
+    preset_out_bias: dict | None = None,
 ) -> Any:
-    old_bias = deepcopy(_model.get_out_bias())
-    _model.change_out_bias(
+    from deepmd.pt.model.model.dp_model import (
+        DPModelCommon,
+    )
+
+    return change_model_out_bias(
+        _model,
         _sample_func,
         bias_adjust_mode=_bias_adjust_mode,
+        recompute_input_stats=isinstance(_model, DPModelCommon),
+        preset_out_bias=preset_out_bias,
     )
-    new_bias = deepcopy(_model.get_out_bias())
-
-    model_type_map = _model.get_type_map()
-    log.info(
-        f"Change output bias of {model_type_map!s} "
-        f"from {to_numpy_array(old_bias).reshape(-1)!s} "
-        f"to {to_numpy_array(new_bias).reshape(-1)!s}."
-    )
-    return _model

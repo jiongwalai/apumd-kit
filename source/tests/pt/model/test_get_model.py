@@ -55,11 +55,17 @@ class TestGetModel(unittest.TestCase):
             {
                 "energy": [
                     None,
-                    np.array([1.0]),
-                    np.array([3.0]),
+                    [1.0],
+                    [3.0],
                 ]
             },
         )
+        full_type_list = np.arange(len(atomic_model.type_map), dtype=int)
+        atom_exclude_types = np.setdiff1d(
+            full_type_list,
+            self.model.get_sel_type(),
+        ).tolist()
+        self.assertEqual(atom_exclude_types, [1])
         self.assertEqual(atomic_model.atom_exclude_types, [1])
         self.assertEqual(atomic_model.pair_exclude_types, [[1, 2]])
 
@@ -73,14 +79,39 @@ class TestGetModel(unittest.TestCase):
             atomic_model.preset_out_bias,
             {
                 "energy": [
-                    np.array([1.0]),
-                    np.array([3.0]),
+                    [1.0],
+                    [3.0],
                     None,
                 ]
             },
         )
         self.assertEqual(atomic_model.atom_exclude_types, [1])
         self.assertEqual(atomic_model.pair_exclude_types, [[1, 2]])
+
+    def test_model_attr_energy_element_dict(self) -> None:
+        model_params = copy.deepcopy(model_se_e2_a)
+        model_params["preset_out_bias"] = {"energy": {"B": 3.0, "H": [1.0]}}
+        self.model = get_model(model_params).to(env.DEVICE)
+        atomic_model = self.model.atomic_model
+        self.assertEqual(atomic_model.type_map, ["O", "H", "B"])
+        self.assertEqual(
+            atomic_model.preset_out_bias,
+            {
+                "energy": [
+                    None,
+                    [1.0],
+                    [3.0],
+                ]
+            },
+        )
+
+    def test_model_attr_energy_unknown_element_ignored(self) -> None:
+        model_params = copy.deepcopy(model_se_e2_a)
+        model_params["preset_out_bias"] = {"energy": {"C": 3.0, "H": 1.0}}
+        self.model = get_model(model_params).to(env.DEVICE)
+        self.assertEqual(
+            self.model.atomic_model.preset_out_bias, {"energy": [None, [1.0], None]}
+        )
 
     def test_model_attr_energy_unsupported_type(self) -> None:
         model_params = copy.deepcopy(model_se_e2_a)
@@ -111,3 +142,24 @@ class TestGetModel(unittest.TestCase):
         model_params["preset_out_bias"] = {"energy": [None]}
         with self.assertRaises(ValueError):
             self.model = get_model(model_params).to(env.DEVICE)
+
+    def test_sezm_long_range_rejected(self) -> None:
+        """The pt backend refuses the long-range module it cannot serve."""
+        model_params = {
+            "type": "dpa4",
+            "type_map": ["O", "H"],
+            "long_range": {"type": "latent_charge"},
+        }
+        with self.assertRaisesRegex(NotImplementedError, "pt_expt"):
+            get_model(model_params)
+
+    def test_sezm_spin_long_range_rejected(self) -> None:
+        """The spin route of the pt backend refuses the long-range module too."""
+        model_params = {
+            "type": "dpa4",
+            "type_map": ["O", "H"],
+            "spin": {"scheme": "native"},
+            "long_range": {"type": "latent_charge"},
+        }
+        with self.assertRaisesRegex(NotImplementedError, "pt_expt"):
+            get_model(model_params)

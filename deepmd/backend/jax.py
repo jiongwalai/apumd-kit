@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Callable,
+)
 from importlib.util import (
     find_spec,
 )
 from typing import (
     TYPE_CHECKING,
-    Callable,
     ClassVar,
 )
 
@@ -60,7 +62,11 @@ class JAXBackend(Backend):
         Callable[[Namespace], None]
             The entry point hook of the backend.
         """
-        raise NotImplementedError
+        from deepmd.jax.entrypoints.main import (
+            main,
+        )
+
+        return main
 
     @property
     def deep_eval(self) -> type["DeepEvalBackend"]:

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 from typing import (
-    Optional,
-    Union,
+    Any,
 )
 
 import numpy as np
@@ -46,7 +45,7 @@ class EnergyFittingNet(InvarFitting):
         ntypes: int,
         dim_descrpt: int,
         neuron: list[int] = [128, 128, 128],
-        bias_atom_e: Optional[torch.Tensor] = None,
+        bias_atom_e: torch.Tensor | None = None,
         resnet_dt: bool = True,
         numb_fparam: int = 0,
         numb_aparam: int = 0,
@@ -54,10 +53,10 @@ class EnergyFittingNet(InvarFitting):
         activation_function: str = "tanh",
         precision: str = DEFAULT_PRECISION,
         mixed_types: bool = True,
-        seed: Optional[Union[int, list[int]]] = None,
-        type_map: Optional[list[str]] = None,
-        default_fparam: Optional[list] = None,
-        **kwargs,
+        seed: int | list[int] | None = None,
+        type_map: list[str] | None = None,
+        default_fparam: list | None = None,
+        **kwargs: Any,
     ) -> None:
         super().__init__(
             "energy",
@@ -82,7 +81,7 @@ class EnergyFittingNet(InvarFitting):
     @classmethod
     def deserialize(cls, data: dict) -> "GeneralFitting":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 4, 1)
+        check_version_compatibility(data.pop("@version", 1), 5, 1)
         data.pop("var_name")
         data.pop("dim_out")
         return super().deserialize(data)
@@ -104,15 +103,15 @@ class EnergyFittingNet(InvarFitting):
 class EnergyFittingNetDirect(Fitting):
     def __init__(
         self,
-        ntypes,
-        dim_descrpt,
-        neuron,
-        bias_atom_e=None,
-        out_dim=1,
-        resnet_dt=True,
-        use_tebd=True,
-        return_energy=False,
-        **kwargs,
+        ntypes: int,
+        dim_descrpt: int,
+        neuron: list[int],
+        bias_atom_e: torch.Tensor | None = None,
+        out_dim: int = 1,
+        resnet_dt: bool = True,
+        use_tebd: bool = True,
+        return_energy: bool = False,
+        **kwargs: Any,
     ) -> None:
         """Construct a fitting net for energy.
 
@@ -162,7 +161,7 @@ class EnergyFittingNetDirect(Fitting):
                 filter_layers.append(one)
         self.filter_layers = torch.nn.ModuleList(filter_layers)
 
-    def output_def(self):
+    def output_def(self) -> FittingOutputDef:
         return FittingOutputDef(
             [
                 OutputVariableDef(
@@ -189,7 +188,7 @@ class EnergyFittingNetDirect(Fitting):
         raise NotImplementedError
 
     def change_type_map(
-        self, type_map: list[str], model_with_new_type_stat=None
+        self, type_map: list[str], model_with_new_type_stat: Any | None = None
     ) -> None:
         raise NotImplementedError
 
@@ -200,11 +199,12 @@ class EnergyFittingNetDirect(Fitting):
         self,
         inputs: torch.Tensor,
         atype: torch.Tensor,
-        gr: Optional[torch.Tensor] = None,
-        g2: Optional[torch.Tensor] = None,
-        h2: Optional[torch.Tensor] = None,
-        fparam: Optional[torch.Tensor] = None,
-        aparam: Optional[torch.Tensor] = None,
+        gr: torch.Tensor | None = None,
+        g2: torch.Tensor | None = None,
+        h2: torch.Tensor | None = None,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        return_atomic_feature: bool = False,
     ) -> tuple[torch.Tensor, None]:
         """Based on embedding net output, alculate total energy.
 
@@ -216,6 +216,10 @@ class EnergyFittingNetDirect(Fitting):
         -------
         - `torch.Tensor`: Total energy with shape [nframes, natoms[0]].
         """
+        if return_atomic_feature:
+            raise NotImplementedError(
+                "EnergyFittingNetDirect does not expose an atomic feature."
+            )
         nframes, nloc, _ = inputs.size()
         if self.use_tebd:
             # if atype_tebd is not None:

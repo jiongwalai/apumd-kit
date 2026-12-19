@@ -73,6 +73,7 @@ class DeepPotPT : public DeepPotBackend {
                const std::vector<VALUETYPE>& box,
                const std::vector<VALUETYPE>& fparam,
                const std::vector<VALUETYPE>& aparam,
+               const std::vector<double>& charge_spin,
                const bool atomic);
   /**
    * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
@@ -114,6 +115,7 @@ class DeepPotPT : public DeepPotBackend {
                const int& ago,
                const std::vector<VALUETYPE>& fparam,
                const std::vector<VALUETYPE>& aparam,
+               const std::vector<double>& charge_spin,
                const bool atomic);
   /**
    * @brief Evaluate the energy, force, and virial with the mixed type
@@ -230,6 +232,41 @@ class DeepPotPT : public DeepPotBackend {
     return daparam;
   };
   /**
+   * @brief Get the dimension of the charge/spin input.
+   * @return The dimension of the charge/spin input (0 if the model has no
+   *charge/spin embedding).
+   **/
+  int dim_chg_spin() const override {
+    assert(inited);
+    return dchgspin;
+  };
+  /**
+   * @brief Fix the charge/spin condition served when a call names none.
+   *
+   * This backend reads the condition as an ordinary per-call input and falls
+   * back to the state loaded from the model whenever a call omits it, so
+   * installing a new state means replacing that fallback. Without this the
+   * inherited no-op would report success while every later evaluation kept
+   * using the model's own default.
+   *
+   * @param[in] charge_spin The condition, of length ``dim_chg_spin()``.
+   **/
+  void set_charge_spin(const std::vector<double>& charge_spin) override {
+    assert(inited);
+    if (dchgspin == 0) {
+      throw deepmd::deepmd_exception(
+          "this model does not support a charge/spin condition");
+    }
+    if (static_cast<int>(charge_spin.size()) != dchgspin) {
+      throw deepmd::deepmd_exception("the charge/spin condition carries " +
+                                     std::to_string(charge_spin.size()) +
+                                     " values but the model expects " +
+                                     std::to_string(dchgspin));
+    }
+    require_addressable_charge_spin(charge_spin);
+    default_chg_spin_ = charge_spin;
+  };
+  /**
    * @brief Get the type map (element name of the atom types) of this model.
    * @param[out] type_map The type map of this model.
    **/
@@ -243,6 +280,14 @@ class DeepPotPT : public DeepPotBackend {
   bool is_aparam_nall() const {
     assert(inited);
     return aparam_nall;
+  };
+  /**
+   * @brief Check if the model has default frame parameters.
+   * @return true if the model has default frame parameters.
+   **/
+  bool has_default_fparam() const {
+    assert(inited);
+    return has_default_fparam_;
   };
 
   // forward to template class
@@ -296,6 +341,11 @@ class DeepPotPT : public DeepPotBackend {
                 const std::vector<float>& fparam,
                 const std::vector<float>& aparam,
                 const bool atomic);
+  // Keep the base charge_spin-aware computew / computew_mixed_type overloads
+  // visible: the non-charge_spin declarations below would otherwise hide them
+  // for callers using the static type DeepPotPT.
+  using DeepPotBackend::computew;
+  using DeepPotBackend::computew_mixed_type;
   void computew_mixed_type(std::vector<double>& ener,
                            std::vector<double>& force,
                            std::vector<double>& virial,
@@ -321,6 +371,62 @@ class DeepPotPT : public DeepPotBackend {
                            const std::vector<float>& aparam,
                            const bool atomic);
 
+  // charge_spin overloads — pass runtime charge/spin per call
+  void computew(std::vector<double>& ener,
+                std::vector<double>& force,
+                std::vector<double>& virial,
+                std::vector<double>& atom_energy,
+                std::vector<double>& atom_virial,
+                const std::vector<double>& coord,
+                const std::vector<int>& atype,
+                const std::vector<double>& box,
+                const std::vector<double>& fparam,
+                const std::vector<double>& aparam,
+                const std::vector<double>& charge_spin,
+                const bool atomic) override;
+  void computew(std::vector<double>& ener,
+                std::vector<float>& force,
+                std::vector<float>& virial,
+                std::vector<float>& atom_energy,
+                std::vector<float>& atom_virial,
+                const std::vector<float>& coord,
+                const std::vector<int>& atype,
+                const std::vector<float>& box,
+                const std::vector<float>& fparam,
+                const std::vector<float>& aparam,
+                const std::vector<double>& charge_spin,
+                const bool atomic) override;
+  void computew(std::vector<double>& ener,
+                std::vector<double>& force,
+                std::vector<double>& virial,
+                std::vector<double>& atom_energy,
+                std::vector<double>& atom_virial,
+                const std::vector<double>& coord,
+                const std::vector<int>& atype,
+                const std::vector<double>& box,
+                const int nghost,
+                const InputNlist& inlist,
+                const int& ago,
+                const std::vector<double>& fparam,
+                const std::vector<double>& aparam,
+                const std::vector<double>& charge_spin,
+                const bool atomic) override;
+  void computew(std::vector<double>& ener,
+                std::vector<float>& force,
+                std::vector<float>& virial,
+                std::vector<float>& atom_energy,
+                std::vector<float>& atom_virial,
+                const std::vector<float>& coord,
+                const std::vector<int>& atype,
+                const std::vector<float>& box,
+                const int nghost,
+                const InputNlist& inlist,
+                const int& ago,
+                const std::vector<float>& fparam,
+                const std::vector<float>& aparam,
+                const std::vector<double>& charge_spin,
+                const bool atomic) override;
+
  private:
   int num_intra_nthreads, num_inter_nthreads;
   bool inited;
@@ -328,7 +434,10 @@ class DeepPotPT : public DeepPotBackend {
   int ntypes_spin;
   int dfparam;
   int daparam;
+  int dchgspin;
   bool aparam_nall;
+  bool has_default_fparam_;
+  std::vector<double> default_chg_spin_;
   // copy neighbor list info from host
   torch::jit::script::Module module;
   double rcut;
@@ -344,6 +453,8 @@ class DeepPotPT : public DeepPotBackend {
   std::vector<int*> remapped_sendlist_ptrs;
   std::vector<int> remapped_sendnum;
   std::vector<int> remapped_recvnum;
+  bool profiler_enabled{false};
+  std::string profiler_file;
   /**
    * @brief Translate PyTorch exceptions to the DeePMD-kit exception.
    * @param[in] f The function to run.

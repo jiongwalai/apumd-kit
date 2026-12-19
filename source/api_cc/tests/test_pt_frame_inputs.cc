@@ -6,9 +6,8 @@
 #include "DeepPot.h"
 #include "DeepSpin.h"
 #ifdef BUILD_PYTORCH
-#include "../src/pt_comm.h"
 #include "../src/pt_frame_inputs.h"
-#endif
+#include "commonPT.h"
 
 namespace {
 using Values = std::vector<double>;
@@ -29,7 +28,6 @@ void check_frame(const Values& batch, const Values& frame, size_t index) {
   }
 }
 
-#ifdef BUILD_PYTORCH
 TEST(PTFrameInputs, RefreshCommunicationOnRebuild) {
   torch::Dict<std::string, torch::Tensor> comm;
   auto rebuild = [&](const deepmd::InputNlist& list) {
@@ -132,7 +130,6 @@ TEST(PTFrameInputs, OwnsCompactMappingOnCpu) {
   EXPECT_FALSE(
       deepmd::pt_input::compact_mapping(nullptr, fwd, bkw, torch::kCPU));
 }
-#endif
 
 TEST(PTFrameInputs, EnergyBatchMatchesSingleFrames) {
   deepmd::DeepPot model("../../tests/infer/deeppot_sea.pth");
@@ -159,7 +156,7 @@ TEST(PTFrameInputs, EnergyBatchMatchesSingleFrames) {
 }
 
 TEST(PTFrameInputs, ParametersCanBeBroadcastOrFrameSpecific) {
-  deepmd::DeepPot model("../../tests/infer/fparam_aparam.pth");
+  deepmd::DeepPot model("../../tests/infer/fparam_aparam_default.pth");
   const Values fp = {0.15, 0.35};
   const Values ap(types.size(), 0.23);
   const std::vector<int> all_zero(types.size(), 0);
@@ -236,3 +233,4 @@ TEST(PTFrameInputs, SpinBatchMatchesSingleFrames) {
       deepmd::deepmd_exception);
 }
 }  // namespace
+#endif  // BUILD_PYTORCH

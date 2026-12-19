@@ -75,6 +75,10 @@ FPTYPE grad(const FPTYPE xbar,
     case 6: {
       return y * (1 - y);
     }
+    case 7: {
+      const FPTYPE sig = 1.0 / (1.0 + exp(-xbar));
+      return sig + xbar * sig * (1 - sig);
+    }
     default:
       return -1;
   }
@@ -104,6 +108,11 @@ FPTYPE grad_grad(const FPTYPE xbar, const FPTYPE y, const int functype) {
     }
     case 6: {
       return y * (1 - y) * (1 - 2 * y);
+    }
+    case 7: {
+      const FPTYPE sig = 1.0 / (1.0 + exp(-xbar));
+      const FPTYPE d_sig = sig * (1 - sig);
+      return 2 * d_sig + xbar * d_sig * (1 - 2 * sig);
     }
     default:
       return -1;
@@ -305,11 +314,11 @@ class UnaggregatedDyDxSOp : public OpKernel {
 
     // set size of the sample
     OP_REQUIRES(context, (y.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (w.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (xbar.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     // check functype
 
     int context_output_index = 0;
@@ -351,13 +360,13 @@ class UnaggregatedDy2DxSOp : public OpKernel {
 
     // set size of the sample
     OP_REQUIRES(context, (y.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (dy.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (w.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (xbar.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
 
     int context_output_index = 0;
     Tensor* dy2_dx = NULL;
@@ -398,13 +407,13 @@ class UnaggregatedDyDxOp : public OpKernel {
 
     // set size of the sample
     OP_REQUIRES(context, (z.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (w.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (dy_dx.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (ybar.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
 
     int context_output_index = 0;
     Tensor* dz_dx = NULL;
@@ -448,15 +457,15 @@ class UnaggregatedDy2DxOp : public OpKernel {
 
     // set size of the sample
     OP_REQUIRES(context, (z.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (w.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (dy_dx.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (dy2_dx.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
     OP_REQUIRES(context, (ybar.shape().dims() == 2),
-                errors::InvalidArgument("Dim of input should be 2"));
+                deepmd::tf_compat::InvalidArgument("Dim of input should be 2"));
 
     int context_output_index = 0;
     Tensor* dz2_dx = NULL;

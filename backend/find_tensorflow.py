@@ -16,22 +16,22 @@ from pathlib import (
 from sysconfig import (
     get_path,
 )
-from typing import (
-    Optional,
-)
 
 from packaging.specifiers import (
     SpecifierSet,
 )
 
 from . import tf_version as _tf_version
+from .utils import (
+    read_dependencies_from_dependency_group,
+)
 
 # Keep the build backend's existing import path and share the reader's cache.
 get_tf_version = _tf_version.get_tf_version
 
 
 @lru_cache
-def find_tensorflow() -> tuple[Optional[str], list[str]]:
+def find_tensorflow() -> tuple[str | None, list[str]]:
     """Find TensorFlow library.
 
     Tries to find TensorFlow in the order of:
@@ -94,19 +94,10 @@ def find_tensorflow() -> tuple[Optional[str], list[str]]:
             cuda_version = os.environ.get("CUDA_VERSION", "12.2")
             if cuda_version == "" or cuda_version in SpecifierSet(">=12,<13"):
                 # CUDA 12.2, cudnn 9
+                # or CPU builds
                 requires.extend(
-                    [
-                        "tensorflow-cpu>=2.18.0rc0; platform_machine=='x86_64' and platform_system == 'Linux'",
-                    ]
+                    read_dependencies_from_dependency_group("pin_tensorflow_cpu")
                 )
-            elif cuda_version in SpecifierSet(">=11,<12"):
-                # CUDA 11.8, cudnn 8
-                requires.extend(
-                    [
-                        "tensorflow-cpu>=2.5.0rc0,<2.15; platform_machine=='x86_64' and platform_system == 'Linux'",
-                    ]
-                )
-                tf_version = "2.14.1"
             else:
                 raise RuntimeError("Unsupported CUDA version") from None
         requires.extend(get_tf_requirement(tf_version)["cpu"])

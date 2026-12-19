@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+from collections.abc import (
+    Callable,
+)
 from functools import (
     cached_property,
-)
-from typing import (
-    Callable,
 )
 
 import numpy as np
@@ -78,7 +78,6 @@ class DPTabulate(BaseTabulate):
             neuron,
             type_one_side,
             exclude_types,
-            False,
         )
 
         self.descrpt_type = self._get_descrpt_type()
@@ -163,7 +162,7 @@ class DPTabulate(BaseTabulate):
         self.upper = {}
         self.lower = {}
 
-    def _load_sub_graph(self):
+    def _load_sub_graph(self) -> tuple[tf.Graph, tf.GraphDef]:
         sub_graph_def = tf.GraphDef()
         with tf.Graph().as_default() as sub_graph:
             tf.import_graph_def(sub_graph_def, name="")
@@ -182,7 +181,7 @@ class DPTabulate(BaseTabulate):
             return "R"
         raise RuntimeError(f"Unsupported descriptor {self.descrpt}")
 
-    def _get_bias(self):
+    def _get_bias(self) -> dict[str, list[np.ndarray]]:
         bias = {}
         for layer in range(1, self.layer_size + 1):
             bias["layer_" + str(layer)] = []
@@ -195,7 +194,7 @@ class DPTabulate(BaseTabulate):
                 bias["layer_" + str(layer)].append(tf.make_ndarray(node))
             elif isinstance(self.descrpt, deepmd.tf.descriptor.DescrptSeA):
                 if self.type_one_side:
-                    for ii in range(0, self.ntypes):
+                    for ii in range(self.ntypes):
                         if not self._all_excluded(ii):
                             node = self.embedding_net_nodes[
                                 f"filter_type_all{self.suffix}/bias_{layer}_{ii}"
@@ -204,7 +203,7 @@ class DPTabulate(BaseTabulate):
                         else:
                             bias["layer_" + str(layer)].append(np.array([]))
                 else:
-                    for ii in range(0, self.ntypes * self.ntypes):
+                    for ii in range(self.ntypes * self.ntypes):
                         if (
                             ii // self.ntypes,
                             ii % self.ntypes,
@@ -224,7 +223,7 @@ class DPTabulate(BaseTabulate):
                         bias["layer_" + str(layer)].append(tf.make_ndarray(node))
             elif isinstance(self.descrpt, deepmd.tf.descriptor.DescrptSeR):
                 if self.type_one_side:
-                    for ii in range(0, self.ntypes):
+                    for ii in range(self.ntypes):
                         if not self._all_excluded(ii):
                             node = self.embedding_net_nodes[
                                 f"filter_type_all{self.suffix}/bias_{layer}_{ii}"
@@ -233,7 +232,7 @@ class DPTabulate(BaseTabulate):
                         else:
                             bias["layer_" + str(layer)].append(np.array([]))
                 else:
-                    for ii in range(0, self.ntypes * self.ntypes):
+                    for ii in range(self.ntypes * self.ntypes):
                         if (
                             ii // self.ntypes,
                             ii % self.ntypes,
@@ -248,7 +247,7 @@ class DPTabulate(BaseTabulate):
                 raise RuntimeError("Unsupported descriptor")
         return bias
 
-    def _get_matrix(self):
+    def _get_matrix(self) -> dict[str, list[np.ndarray]]:
         matrix = {}
         for layer in range(1, self.layer_size + 1):
             matrix["layer_" + str(layer)] = []
@@ -261,7 +260,7 @@ class DPTabulate(BaseTabulate):
                 matrix["layer_" + str(layer)].append(tf.make_ndarray(node))
             elif isinstance(self.descrpt, deepmd.tf.descriptor.DescrptSeA):
                 if self.type_one_side:
-                    for ii in range(0, self.ntypes):
+                    for ii in range(self.ntypes):
                         if not self._all_excluded(ii):
                             node = self.embedding_net_nodes[
                                 f"filter_type_all{self.suffix}/matrix_{layer}_{ii}"
@@ -270,7 +269,7 @@ class DPTabulate(BaseTabulate):
                         else:
                             matrix["layer_" + str(layer)].append(np.array([]))
                 else:
-                    for ii in range(0, self.ntypes * self.ntypes):
+                    for ii in range(self.ntypes * self.ntypes):
                         if (
                             ii // self.ntypes,
                             ii % self.ntypes,
@@ -290,7 +289,7 @@ class DPTabulate(BaseTabulate):
                         matrix["layer_" + str(layer)].append(tf.make_ndarray(node))
             elif isinstance(self.descrpt, deepmd.tf.descriptor.DescrptSeR):
                 if self.type_one_side:
-                    for ii in range(0, self.ntypes):
+                    for ii in range(self.ntypes):
                         if not self._all_excluded(ii):
                             node = self.embedding_net_nodes[
                                 f"filter_type_all{self.suffix}/matrix_{layer}_{ii}"
@@ -299,7 +298,7 @@ class DPTabulate(BaseTabulate):
                         else:
                             matrix["layer_" + str(layer)].append(np.array([]))
                 else:
-                    for ii in range(0, self.ntypes * self.ntypes):
+                    for ii in range(self.ntypes * self.ntypes):
                         if (
                             ii // self.ntypes,
                             ii % self.ntypes,
@@ -316,7 +315,9 @@ class DPTabulate(BaseTabulate):
         return matrix
 
     # one-by-one executions
-    def _make_data(self, xx, idx):
+    def _make_data(
+        self, xx: np.ndarray, idx: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         with self.sub_graph.as_default():
             with self.sub_sess.as_default():
                 xx = tf.reshape(xx, [xx.size, -1])
@@ -465,14 +466,16 @@ class DPTabulate(BaseTabulate):
                 d2 = dy2.eval()
         return vv, dd, d2
 
-    def _layer_0(self, x, w, b):
+    def _layer_0(self, x: tf.Tensor, w: np.ndarray, b: np.ndarray) -> tf.Tensor:
         return self.activation_fn(tf.matmul(x, w) + b)
 
-    def _layer_1(self, x, w, b):
+    def _layer_1(
+        self, x: tf.Tensor, w: np.ndarray, b: np.ndarray
+    ) -> tuple[tf.Tensor, tf.Tensor]:
         t = tf.concat([x, x], axis=1)
         return t, self.activation_fn(tf.matmul(x, w) + b) + t
 
-    def _get_layer_size(self):
+    def _get_layer_size(self) -> int:
         layer_size = 0
         if isinstance(self.descrpt, deepmd.tf.descriptor.DescrptSeAtten) or isinstance(
             self.descrpt, deepmd.tf.descriptor.DescrptSeAEbdV2
@@ -505,7 +508,7 @@ class DPTabulate(BaseTabulate):
     @cached_property
     def _n_all_excluded(self) -> int:
         """Then number of types excluding all types."""
-        return sum(int(self._all_excluded(ii)) for ii in range(0, self.ntypes))
+        return sum(int(self._all_excluded(ii)) for ii in range(self.ntypes))
 
     def _convert_numpy_to_tensor(self) -> None:
         """Convert self.data from np.ndarray to tf.Tensor."""

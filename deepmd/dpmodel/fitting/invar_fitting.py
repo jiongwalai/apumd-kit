@@ -2,14 +2,13 @@
 from typing import (
     Any,
     NoReturn,
-    Optional,
-    Union,
 )
-
-import numpy as np
 
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
+)
+from deepmd.dpmodel.array_api import (
+    Array,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
@@ -94,6 +93,11 @@ class InvarFitting(GeneralFitting):
             this list is of length :math:`N_l + 1`, specifying if the hidden layers and the output layer are trainable.
     atom_ener
             Specifying atomic energy contribution in vacuum. The `set_davg_zero` key in the descriptor should be set.
+    vacuum_ref
+            Reference the network output of every atom to the output of the same
+            network for an isolated atom of the same type under the same
+            conditioning, so that an atom without neighbors contributes exactly
+            its output bias.
     activation_function
             The activation function :math:`\boldsymbol{\phi}` in the embedding net. Supported options are |ACTIVATION_FN|
     precision
@@ -113,7 +117,10 @@ class InvarFitting(GeneralFitting):
     default_fparam: list[float], optional
         The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
         this value will be used as the default value for the frame parameter in the fitting net.
-
+    moe: dict, optional
+        Mixture of experts (MoE) of the fitting network: the weights of every layer
+        depend on the task of the model and on the element of the atom (see
+        :class:`~deepmd.dpmodel.fitting.general_fitting.GeneralFitting`).
     """
 
     def __init__(
@@ -127,21 +134,23 @@ class InvarFitting(GeneralFitting):
         numb_fparam: int = 0,
         numb_aparam: int = 0,
         dim_case_embd: int = 0,
-        bias_atom: Optional[np.ndarray] = None,
-        rcond: Optional[float] = None,
+        bias_atom: Array | None = None,
+        rcond: float | None = None,
         tot_ener_zero: bool = False,
-        trainable: Optional[list[bool]] = None,
-        atom_ener: Optional[list[float]] = None,
+        trainable: list[bool] | None = None,
+        atom_ener: list[float] | None = None,
+        vacuum_ref: bool = False,
         activation_function: str = "tanh",
         precision: str = DEFAULT_PRECISION,
-        layer_name: Optional[list[Optional[str]]] = None,
+        layer_name: list[str | None] | None = None,
         use_aparam_as_mask: bool = False,
         spin: Any = None,
         mixed_types: bool = True,
         exclude_types: list[int] = [],
-        type_map: Optional[list[str]] = None,
-        seed: Optional[Union[int, list[int]]] = None,
-        default_fparam: Optional[list[float]] = None,
+        type_map: list[str] | None = None,
+        seed: int | list[int] | None = None,
+        default_fparam: list[float] | None = None,
+        moe: dict[str, Any] | None = None,
     ) -> None:
         if tot_ener_zero:
             raise NotImplementedError("tot_ener_zero is not implemented")
@@ -152,6 +161,15 @@ class InvarFitting(GeneralFitting):
 
         self.dim_out = dim_out
         self.atom_ener = atom_ener
+        if (
+            vacuum_ref
+            and atom_ener is not None
+            and any(x is not None for x in atom_ener)
+        ):
+            raise ValueError(
+                "atom_ener and vacuum_ref are exclusive; vacuum_ref references every "
+                "atom to the isolated atom of its type by itself"
+            )
         super().__init__(
             var_name=var_name,
             ntypes=ntypes,
@@ -175,9 +193,11 @@ class InvarFitting(GeneralFitting):
             remove_vaccum_contribution=None
             if atom_ener is None or len([x for x in atom_ener if x is not None]) == 0
             else [x is not None for x in atom_ener],
+            vacuum_ref=vacuum_ref,
             type_map=type_map,
             seed=seed,
             default_fparam=default_fparam,
+            moe=moe,
         )
 
     def serialize(self) -> dict:
@@ -190,18 +210,18 @@ class InvarFitting(GeneralFitting):
     @classmethod
     def deserialize(cls, data: dict) -> "GeneralFitting":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 4, 1)
+        check_version_compatibility(data.pop("@version", 1), 5, 1)
         return super().deserialize(data)
 
-    def _net_out_dim(self):
+    def _net_out_dim(self) -> int:
         """Set the FittingNet output dim."""
         return self.dim_out
 
-    def compute_output_stats(self, merged) -> NoReturn:
+    def compute_output_stats(self, merged: Any) -> NoReturn:
         """Update the output bias for fitting net."""
         raise NotImplementedError
 
-    def output_def(self):
+    def output_def(self) -> FittingOutputDef:
         return FittingOutputDef(
             [
                 OutputVariableDef(
@@ -211,20 +231,24 @@ class InvarFitting(GeneralFitting):
                     r_differentiable=True,
                     c_differentiable=True,
                 ),
+                *self._middle_output_def(),
             ]
         )
 
     @cast_precision
     def call(
         self,
-        descriptor: np.ndarray,
-        atype: np.ndarray,
-        gr: Optional[np.ndarray] = None,
-        g2: Optional[np.ndarray] = None,
-        h2: Optional[np.ndarray] = None,
-        fparam: Optional[np.ndarray] = None,
-        aparam: Optional[np.ndarray] = None,
-    ) -> dict[str, np.ndarray]:
+        descriptor: Array,
+        atype: Array,
+        gr: Array | None = None,
+        g2: Array | None = None,
+        h2: Array | None = None,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        vacuum_descriptor: Array | None = None,
+        return_middle_output: bool = False,
+        condition: Any = None,
+    ) -> dict[str, Array]:
         """Calculate the fitting.
 
         Parameters
@@ -246,6 +270,28 @@ class InvarFitting(GeneralFitting):
             The frame parameter. shape: nf x nfp. nfp being `numb_fparam`
         aparam
             The atomic parameter. shape: nf x nloc x nap. nap being `numb_aparam`
+        vacuum_descriptor
+            The descriptor of an isolated atom of every type, required by
+            ``vacuum_ref``. shape: ntypes x nd
+        return_middle_output
+            Whether this call also returns the input of the output layer, the
+            activation after the last hidden layer, under the
+            ``middle_output`` key.
+        condition
+            Conditions of the frames of the atoms (see
+            :class:`~deepmd.dpmodel.utils.expert_route.ExpertCondition`),
+            which an MoE fitting reads.
 
         """
-        return self._call_common(descriptor, atype, gr, g2, h2, fparam, aparam)
+        return self._call_common(
+            descriptor,
+            atype,
+            gr,
+            g2,
+            h2,
+            fparam,
+            aparam,
+            vacuum_descriptor=vacuum_descriptor,
+            return_middle_output=return_middle_output,
+            condition=condition,
+        )

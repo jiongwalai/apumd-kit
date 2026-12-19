@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import os
-import subprocess as sp
-import sys
 from pathlib import (
     Path,
 )
@@ -11,6 +9,9 @@ import numpy as np
 import pytest
 from lammps import (
     PyLammps,
+)
+from model_convert import (
+    ensure_converted_pb,
 )
 from write_lmp_data import (
     write_lmp_data_full,
@@ -265,12 +266,14 @@ beta = 0.4
 mesh = 10
 
 
-sp.check_output(
-    f"{sys.executable} -m deepmd convert-from pbtxt -i {pbtxt_file.resolve()} -o {pb_file.resolve()}".split()
-)
-
-
 def setup_module() -> None:
+    if os.environ.get("ENABLE_TENSORFLOW", "1") != "1":
+        pytest.skip(
+            "Skip test because TensorFlow support is not enabled.",
+        )
+    ensure_converted_pb(pbtxt_file, pb_file)
+    ensure_converted_pb(dipole_pbtxt_file, dipole_pb_file)
+
     write_lmp_data_full(
         box, coord, mol_list, type_OH, charge, data_file, bond_list, mass_list
     )
@@ -352,12 +355,19 @@ def lammps_si():
     lmp.close()
 
 
+@pytest.fixture
+def lammps_real():
+    lmp = _lammps(data_file=data_file, units="real")
+    yield lmp
+    lmp.close()
+
+
 def test_pair_deepmd_sr(lammps) -> None:
     lammps.pair_style(f"deepmd {pb_file.resolve()}")
     lammps.pair_coeff("* *")
     lammps.run(0)
     assert lammps.eval("pe") == pytest.approx(expected_e_sr)
-    id_list = lammps.lmp.numpy.extract_atom("id")
+    id_list = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]]
     for ii in range(6):
         assert lammps.atoms[np.where(id_list == (ii + 1))[0][0]].force == pytest.approx(
             expected_f_sr[ii]
@@ -378,7 +388,7 @@ def test_pair_deepmd_sr_virial(lammps) -> None:
     )
     lammps.dump_modify("1 sort id")
     lammps.run(0)
-    id_list = lammps.lmp.numpy.extract_atom("id")
+    id_list = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]]
     idx_list = [np.where(id_list == i)[0][0] for i in range(1, 7)]
     assert lammps.eval("pe") == pytest.approx(expected_e_sr)
     for ii in range(6):
@@ -445,7 +455,7 @@ def test_pair_deepmd_lr_efield_constant(lammps) -> None:
     )
     lammps.fix_modify("0 energy yes virial yes")
     lammps.run(0)
-    id_list = lammps.lmp.numpy.extract_atom("id")
+    id_list = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]]
     assert lammps.eval("evdwl") == pytest.approx(expected_evdwl_lr_efield_constant)
     assert lammps.eval("f_0") == pytest.approx(expected_e_efield_constant)
     assert lammps.eval("pe") == pytest.approx(expected_e_lr_efield_constant)
@@ -481,7 +491,7 @@ def test_pair_deepmd_lr_efield_variable(lammps) -> None:
     )
     lammps.fix_modify("0 energy yes virial yes")
     lammps.run(0)
-    id_list = lammps.lmp.numpy.extract_atom("id")
+    id_list = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]]
     assert lammps.eval("evdwl") == pytest.approx(expected_evdwl_lr_efield_variable)
     assert lammps.eval("f_0") == pytest.approx(expected_e_efield_variable)
     assert lammps.eval("pe") == pytest.approx(expected_e_lr_efield_variable)
@@ -503,6 +513,39 @@ def test_pair_deepmd_lr_efield_variable(lammps) -> None:
         assert lammps.atoms[np.where(id_list == (ii + 1))[0][0]].force == pytest.approx(
             expected_f_lr_efield_variable_step1[ii]
         )
+
+
+def test_pair_deepmd_lr_efield_constant_real(lammps_real) -> None:
+    lammps_real.pair_style(f"deepmd {pb_file.resolve()}")
+    lammps_real.pair_coeff("* *")
+    lammps_real.bond_style("zero")
+    lammps_real.bond_coeff("*")
+    lammps_real.special_bonds("lj/coul 1 1 1 angle no")
+    lammps_real.fix(
+        f"0 all dplr model {pb_file.resolve()} type_associate 1 3 bond_type 1 efield 0 0 1"
+    )
+    lammps_real.fix_modify("0 energy yes virial yes")
+    lammps_real.run(0)
+    assert lammps_real.eval("f_0") == pytest.approx(
+        expected_e_efield_constant * constants.ener_metal2real
+    )
+
+
+def test_pair_deepmd_lr_efield_variable_real(lammps_real) -> None:
+    lammps_real.variable("EFIELD_Z equal 1.0")
+    lammps_real.pair_style(f"deepmd {pb_file.resolve()}")
+    lammps_real.pair_coeff("* *")
+    lammps_real.bond_style("zero")
+    lammps_real.bond_coeff("*")
+    lammps_real.special_bonds("lj/coul 1 1 1 angle no")
+    lammps_real.fix(
+        f"0 all dplr model {pb_file.resolve()} type_associate 1 3 bond_type 1 efield 0 0 v_EFIELD_Z"
+    )
+    lammps_real.fix_modify("0 energy yes virial yes")
+    lammps_real.run(0)
+    assert lammps_real.eval("f_0") == pytest.approx(
+        expected_e_efield_constant * constants.ener_metal2real
+    )
 
 
 def test_min_dplr(lammps) -> None:
