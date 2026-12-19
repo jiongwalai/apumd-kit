@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from __future__ import annotations
 
+import pytest
 import torch
 from torch import nn
 
@@ -10,6 +11,8 @@ from deepmd.pt.apumd.fit.ener import (
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
 )
+
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 
 class _DummyLayer(nn.Module):

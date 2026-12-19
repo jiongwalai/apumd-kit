@@ -132,8 +132,6 @@ class TestDescrptSeAtten(unittest.TestCase, TestCaseSingleFrameWithNlist):
             [False, True],  # use_econf_tebd
         ):
             dtype = PRECISION_DICT[prec]
-            rtol, atol = get_tols(prec)
-            err_msg = f"idt={idt} prec={prec}"
             # dpa1 new impl
             dd0 = DescrptDPA1(
                 self.rcut,
@@ -151,6 +149,19 @@ class TestDescrptSeAtten(unittest.TestCase, TestCaseSingleFrameWithNlist):
             )
             dd0.se_atten.mean = torch.tensor(davg, dtype=dtype, device=env.DEVICE)
             dd0.se_atten.dstd = torch.tensor(dstd, dtype=dtype, device=env.DEVICE)
-            # dd1 = DescrptDPA1.deserialize(dd0.serialize())
-            model = torch.jit.script(dd0)
-            # model = torch.jit.script(dd1)
+            torch.jit.script(dd0)
+
+
+def test_attention_projection_trainability() -> None:
+    """The release MLP must respect the attention layer's freeze setting."""
+    from deepmd.pt.model.descriptor.se_atten import (
+        GatedAttentionLayer,
+    )
+
+    for trainable in (False, True):
+        layer = GatedAttentionLayer(
+            nnei=4, embed_dim=8, hidden_dim=8, num_heads=1, trainable=trainable
+        )
+        for projection in (layer.in_proj, layer.out_proj):
+            assert projection.matrix.requires_grad is trainable
+            assert projection.bias.requires_grad is trainable

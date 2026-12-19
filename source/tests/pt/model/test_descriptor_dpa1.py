@@ -240,7 +240,8 @@ class TestDPA1(unittest.TestCase):
         model_dpa1 = self.model_json
         dparams = model_dpa1["descriptor"]
         ntypes = len(model_dpa1["type_map"])
-        assert "se_atten" == dparams.pop("type")
+        descriptor_type = dparams.pop("type")
+        self.assertEqual(descriptor_type, "se_atten")
         dparams["ntypes"] = ntypes
         des = DescrptBlockSeAtten(
             **dparams,
@@ -250,6 +251,12 @@ class TestDPA1(unittest.TestCase):
         state_dict["compress_info.0"] = des.compress_info[0]
         state_dict["compress_data.0"] = des.compress_data[0]
         des.load_state_dict(state_dict)
+        assert "_apumd_gr2d_idx" not in des.state_dict()
+        # Older APUMD checkpoints stored this derived index as a buffer.
+        derived = des._apumd_gr2d_idx.clone()
+        state_dict["_apumd_gr2d_idx"] = torch.tensor([42], device=env.DEVICE)
+        des.load_state_dict(state_dict, strict=True)
+        torch.testing.assert_close(des._apumd_gr2d_idx, derived)
         coord = self.coord
         atype = self.atype
         box = self.cell
@@ -298,7 +305,8 @@ class TestDPA1(unittest.TestCase):
         ntypes = len(model_dpa2["type_map"])
         dparams = model_dpa2["descriptor"]
         dparams["ntypes"] = ntypes
-        assert dparams.pop("type") == "se_atten"
+        descriptor_type = dparams.pop("type")
+        self.assertEqual(descriptor_type, "se_atten")
         dparams["concat_output_tebd"] = False
         dparams["use_tebd_bias"] = True
         des = DescrptDPA1(

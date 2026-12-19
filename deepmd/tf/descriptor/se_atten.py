@@ -35,6 +35,9 @@ from deepmd.tf.env import (
     op_module,
     tf,
 )
+from deepmd.tf.nvnmd.descriptor import (
+    se_atten as nvnmd_se_atten,
+)
 from deepmd.tf.apumd.descriptor.se_atten import (
     build_davg_dstd,
     build_op_descriptor,
@@ -45,6 +48,9 @@ from deepmd.tf.apumd.descriptor.se_atten import (
 )
 from deepmd.tf.apumd.utils.config import (
     apumd_cfg,
+)
+from deepmd.tf.nvnmd.utils.config import (
+    nvnmd_cfg,
 )
 from deepmd.tf.utils.compress import (
     get_extra_side_embedding_net_variable,
@@ -252,7 +258,7 @@ class DescrptSeAtten(DescrptSeA):
         """
         Constructor
         """
-        if not apumd_cfg.enable:
+        if not apumd_cfg.enable and not (nvnmd_cfg.enable and nvnmd_cfg.version == 1):
             assert Version(TF_VERSION) > Version("2"), (
                 "se_atten only support tensorflow version 2.0 or higher."
             )
@@ -563,6 +569,11 @@ class DescrptSeAtten(DescrptSeA):
             if apumd_cfg.restore_descriptor:
                 davg, dstd = build_davg_dstd()
             check_switch_range(davg, dstd)
+        elif nvnmd_cfg.enable:
+            nvnmd_cfg.set_ntype(self.ntypes)
+            if nvnmd_cfg.restore_descriptor:
+                davg, dstd = nvnmd_se_atten.build_davg_dstd()
+            nvnmd_se_atten.check_switch_range(davg, dstd)
         with tf.variable_scope("descrpt_attr" + suffix, reuse=reuse):
             if davg is None:
                 davg = np.zeros([self.ntypes, self.ndescrpt])  # pylint: disable=no-explicit-dtype
@@ -605,7 +616,11 @@ class DescrptSeAtten(DescrptSeA):
         self.attn_weight_final = [None for i in range(self.attn_layer)]
 
         op_descriptor = (
-            build_op_descriptor() if apumd_cfg.enable else op_module.prod_env_mat_a_mix
+            build_op_descriptor()
+            if apumd_cfg.enable
+            else nvnmd_se_atten.build_op_descriptor()
+            if nvnmd_cfg.enable
+            else op_module.prod_env_mat_a_mix
         )
         (
             self.descrpt,
@@ -763,7 +778,8 @@ class DescrptSeAtten(DescrptSeA):
                 )
                 self.negative_mask = -(2 << 32) * (1.0 - self.nmask)
                 inputs_i *= mask
-        
+        if nvnmd_cfg.enable and nvnmd_cfg.quantize_descriptor:
+            inputs_i = nvnmd_se_atten.descrpt2r4(inputs_i, atype)
         layer, qmat = self._filter(
             inputs_i,
             type_i,
@@ -1180,6 +1196,20 @@ class DescrptSeAtten(DescrptSeA):
                             self.two_side_embeeding_net_variables = (
                                 apumd_cfg.get_dp_init_weights()
                             )
+                    elif nvnmd_cfg.enable:
+                        if nvnmd_cfg.quantize_descriptor:
+                            return nvnmd_se_atten.filter_lower_R42GR(
+                                inputs_i,
+                                atype,
+                                self.nei_type_vec,
+                            )
+                        elif nvnmd_cfg.restore_descriptor:
+                            self.embedding_net_variables = (
+                                nvnmd_cfg.get_dp_init_weights()
+                            )
+                            self.two_side_embeeding_net_variables = (
+                                nvnmd_cfg.get_dp_init_weights()
+                            )
                     if not self.compress:
                         xyz_scatter = embedding_net(
                             xyz_scatter,
@@ -1352,6 +1382,8 @@ class DescrptSeAtten(DescrptSeA):
         )
         if apumd_cfg.enable:
             return filter_GR2D(xyz_scatter_1)
+        if nvnmd_cfg.enable:
+            return nvnmd_se_atten.filter_GR2D(xyz_scatter_1)
         # natom x nei x outputs_size
         # xyz_scatter = tf.concat(xyz_scatter_total, axis=1)
         # natom x nei x 4

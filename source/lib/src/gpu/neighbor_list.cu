@@ -204,7 +204,7 @@ int build_nlist_gpu(InputNlist &nlist,
   int *temp_nlist = nlist_data;  // nloc*mem_size
   int *nei_order = temp_nlist + nloc * mem_size;
   nlist.inum = nloc;
-  FPTYPE rcut2 = rcut * rcut;
+  const FPTYPE rcut2 = static_cast<FPTYPE>(rcut) * rcut;
 
   dim3 block_grid(nloc, nblock);
   dim3 thread_grid(1, TPB);

@@ -5,9 +5,7 @@
 #include <limits>
 
 #include "device.h"
-// #include <iomanip>
 
-// using namespace std;
 enum {
   MAX_WARN_IDX_OUT_OF_BOUND = 10,
 };
@@ -325,7 +323,6 @@ void build_nlist(std::vector<std::vector<int> >& nlist0,
               global_grid);
 
   // compute the region info
-  int nall = coord.size() / 3;
   std::vector<int> ext_ncell(3);
   for (int dd = 0; dd < 3; ++dd) {
     ext_ncell[dd] = ext_end[dd] - ext_stt[dd];
@@ -819,7 +816,6 @@ void copy_coord(std::vector<double>& out_c,
         std::vector<int>& cur_clist = clist[cell_idx];
         for (int kk = 0; kk < cur_clist.size(); ++kk) {
           int p_idx = cur_clist[kk];
-          double shifted_coord[3];
           out_c.push_back(in_c[p_idx * 3 + 0] - shift_v[0]);
           out_c.push_back(in_c[p_idx * 3 + 1] - shift_v[1]);
           out_c.push_back(in_c[p_idx * 3 + 2] - shift_v[2]);
@@ -852,7 +848,11 @@ void deepmd::convert_nlist(InputNlist& to_nlist,
   for (int ii = 0; ii < to_nlist.inum; ++ii) {
     to_nlist.ilist[ii] = ii;
     to_nlist.numneigh[ii] = from_nlist[ii].size();
-    to_nlist.firstneigh[ii] = &from_nlist[ii][0];
+    // `&vec[0]` is undefined behaviour for empty vectors (libstdc++ debug
+    // mode asserts on it).  When numneigh[ii] is 0 the pointer is never
+    // dereferenced; use vector::data() which is well-defined for empty
+    // vectors (may return nullptr).
+    to_nlist.firstneigh[ii] = from_nlist[ii].data();
   }
 }
 
@@ -877,7 +877,7 @@ int deepmd::build_nlist_cpu(InputNlist& nlist,
   const int mem_size = mem_size_;
   *max_list_size = 0;
   nlist.inum = nloc;
-  FPTYPE rcut2 = rcut * rcut;
+  const FPTYPE rcut2 = static_cast<FPTYPE>(rcut) * rcut;
   std::vector<int> jlist;
   jlist.reserve(mem_size);
   for (int ii = 0; ii < nlist.inum; ++ii) {

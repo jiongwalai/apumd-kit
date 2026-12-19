@@ -39,7 +39,7 @@ if(BUILD_CPP_IF AND INSTALL_TENSORFLOW)
   )
 endif()
 
-if(BUILD_CPP_IF
+if((BUILD_CPP_IF OR (BUILD_PY_IF AND NOT TENSORFLOW_ROOT))
    AND USE_TF_PYTHON_LIBS
    AND NOT CMAKE_CROSSCOMPILING
    AND NOT SKBUILD
@@ -285,14 +285,47 @@ else(BUILD_CPP_IF)
   endif()
 endif(BUILD_CPP_IF)
 
+# Python-only builds link tensorflow_framework, which does not export
+# TF_Version. Use the wheel metadata reader from the Python build backend
+# when CMake is invoked directly, without its precomputed version.
+if(BUILD_PY_IF AND NOT BUILD_CPP_IF AND NOT TENSORFLOW_VERSION)
+  if(NOT Python_EXECUTABLE)
+    find_package(Python COMPONENTS Interpreter REQUIRED)
+  endif()
+  execute_process(
+    COMMAND
+      "${Python_EXECUTABLE}" -S
+      "${CMAKE_CURRENT_LIST_DIR}/../../backend/tf_version.py"
+      "${TENSORFLOW_ROOT}"
+    OUTPUT_VARIABLE TENSORFLOW_VERSION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _tf_version_status
+    ERROR_VARIABLE _tf_version_error)
+  if(NOT _tf_version_status EQUAL 0 OR NOT TENSORFLOW_VERSION)
+    message(
+      FATAL_ERROR
+        "Cannot determine the TensorFlow version in ${TENSORFLOW_ROOT}. "
+        "Set TENSORFLOW_VERSION explicitly. ${_tf_version_error}")
+  endif()
+  unset(_tf_version_status)
+  unset(_tf_version_error)
+endif()
+
 # detect TensorFlow version
 if(NOT DEFINED TENSORFLOW_VERSION)
+  if(CMAKE_VERSION VERSION_LESS 3.25)
+    set(_tf_run_output RUN_OUTPUT_VARIABLE)
+  else()
+    set(_tf_run_output RUN_OUTPUT_STDOUT_VARIABLE)
+  endif()
   try_run(
     TENSORFLOW_VERSION_RUN_RESULT_VAR TENSORFLOW_VERSION_COMPILE_RESULT_VAR
     ${CMAKE_CURRENT_BINARY_DIR}/tf_version
     "${CMAKE_CURRENT_LIST_DIR}/tf_version.cpp"
-    CMAKE_FLAGS "-DINCLUDE_DIRECTORIES:STRING=${TensorFlow_INCLUDE_DIRS}"
-    RUN_OUTPUT_VARIABLE TENSORFLOW_VERSION
+    CMAKE_FLAGS
+      "-DINCLUDE_DIRECTORIES:STRING=${TensorFlow_INCLUDE_DIRS}" LINK_LIBRARIES
+      ${TensorFlowFramework_LIBRARY} ${TensorFlow_LIBRARY}
+      ${_tf_run_output} TENSORFLOW_VERSION
     COMPILE_OUTPUT_VARIABLE TENSORFLOW_VERSION_COMPILE_OUTPUT_VAR)
   if(NOT ${TENSORFLOW_VERSION_COMPILE_RESULT_VAR})
     message(
@@ -300,7 +333,34 @@ if(NOT DEFINED TENSORFLOW_VERSION)
         "Failed to compile: \n ${TENSORFLOW_VERSION_COMPILE_OUTPUT_VAR}")
   endif()
   if(NOT ${TENSORFLOW_VERSION_RUN_RESULT_VAR} EQUAL "0")
-    message(FATAL_ERROR "Failed to run, return code: ${TENSORFLOW_VERSION}")
+    message(FATAL_ERROR "Failed to run, return code: ${TENSORFLOW_VERSION_RUN_RESULT_VAR}")
+  endif()
+  unset(_tf_run_output)
+  if(CMAKE_VERSION VERSION_LESS 3.25)
+    # Older try_run combines stdout with TensorFlow startup logs on stderr.
+    # The C API probe prints the version after library initialization.
+    string(STRIP "${TENSORFLOW_VERSION}" TENSORFLOW_VERSION)
+    string(REGEX REPLACE "^.*[\r\n]" "" TENSORFLOW_VERSION "${TENSORFLOW_VERSION}")
+  endif()
+  if(NOT TENSORFLOW_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+")
+    message(FATAL_ERROR "Unexpected TensorFlow version: ${TENSORFLOW_VERSION}")
+  endif()
+endif()
+
+if(TENSORFLOW_VERSION VERSION_GREATER_EQUAL 2.20)
+  # since TF 2.20, macros like TF_MAJOR_VERSION, TF_MINOR_VERSION, and
+  # TF_PATCH_VERSION are not defined We manuanlly define them in our CMake files
+  # first, split TENSORFLOW_VERSION (e.g. 2.20.0rc0) to 2 20 0 rc0
+  string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)(.*)$" _match
+               ${TENSORFLOW_VERSION})
+  if(_match)
+    set(TF_MAJOR_VERSION ${CMAKE_MATCH_1})
+    set(TF_MINOR_VERSION ${CMAKE_MATCH_2})
+    set(TF_PATCH_VERSION ${CMAKE_MATCH_3})
+    # add defines
+    add_definitions(-DTF_MAJOR_VERSION=${TF_MAJOR_VERSION})
+    add_definitions(-DTF_MINOR_VERSION=${TF_MINOR_VERSION})
+    add_definitions(-DTF_PATCH_VERSION=${TF_PATCH_VERSION})
   endif()
 endif()
 

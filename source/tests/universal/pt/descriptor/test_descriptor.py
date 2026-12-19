@@ -59,4 +59,4 @@ class TestDescriptorPT(unittest.TestCase, DescriptorTest, PTTestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
+        cls._release_test_modules()

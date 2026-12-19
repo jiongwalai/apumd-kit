@@ -23,9 +23,12 @@ NBIT_CUTF = 52 - NBIT_FLTF
 FLT_MASK = np.uint64(0xFFFFFFFF00000000)
 MAP_DX_MASK = np.uint64(0xFFFFFFF000000000)
 
-# Torch constants for pure-torch bit operations (signed int64 representation)
-_T_FLT_MASK = torch.tensor(-4294967296, dtype=torch.int64)  # 0xFFFFFFFF00000000
-_T_MAP_DX_MASK = torch.tensor(-68719476736, dtype=torch.int64)  # 0xFFFFFFF000000000
+# Torch constants for pure-torch bit operations (signed int64 representation).
+# They are created on the cpu on purpose: a module import must not depend on the
+# ambient default device (``source/tests/pt/__init__.py`` pins it to a cuda index
+# that does not exist); ``.to(x.device)`` moves them where they are needed.
+_T_FLT_MASK = torch.tensor(-4294967296, dtype=torch.int64, device="cpu")
+_T_MAP_DX_MASK = torch.tensor(-68719476736, dtype=torch.int64, device="cpu")
 
 
 def _flt_torch(x: torch.Tensor) -> torch.Tensor:

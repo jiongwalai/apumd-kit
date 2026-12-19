@@ -489,10 +489,23 @@ TYPED_TEST(TestInferDeepPotAHPP, cpu_build_nlist_empty_input) {
   std::vector<VALUETYPE> force, virial;
 
   dp.compute(ener, force, virial, coord, atype, box);
-  // no errors will be fine
   EXPECT_EQ(force.size(), natoms * 3);
   EXPECT_EQ(virial.size(), 9);
   EXPECT_LT(fabs(ener), EPSILON);
+
+  std::vector<VALUETYPE> atom_energy(1, 1), atom_virial(9, 1);
+  ener = 1;
+  force.assign(3, 1);
+  virial.assign(9, 1);
+  dp.compute(ener, force, virial, atom_energy, atom_virial, coord, atype, box);
+  EXPECT_TRUE(force.empty());
+  EXPECT_TRUE(atom_energy.empty());
+  EXPECT_TRUE(atom_virial.empty());
+  EXPECT_LT(fabs(ener), EPSILON);
+  ASSERT_EQ(virial.size(), 9);
+  for (const auto value : virial) {
+    EXPECT_LT(fabs(value), EPSILON);
+  }
 }
 
 TYPED_TEST(TestInferDeepPotAHPP, print_summary) {

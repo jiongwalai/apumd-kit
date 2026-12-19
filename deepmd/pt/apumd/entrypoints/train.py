@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from __future__ import annotations
+
 import glob
 import json
 import logging
 import os
-from typing import Optional
 
 import numpy as np
 import torch
@@ -35,7 +36,7 @@ from deepmd.pt.apumd.utils.fio import (
 log = logging.getLogger(__name__)
 
 
-def _latest_ckpt_file(save_ckpt_prefix: str) -> Optional[str]:
+def _latest_ckpt_file(save_ckpt_prefix: str) -> str | None:
     cands = sorted(glob.glob(save_ckpt_prefix + "-*.pt"))
     if not cands:
         cands = sorted(glob.glob(save_ckpt_prefix + "*.pt"))
@@ -146,7 +147,7 @@ def _resolve_qnn_policy(jdata: dict) -> dict:
     """Resolve unified QNN runtime policy from input.
 
     Supported optional keys in ``apumd``:
-    - qnn_start_lr (float, default 1e-10)
+    - qnn_start_lr (float, omit to keep the training schedule)
     - qnn_stop_lr (float, default qnn_start_lr)
     - qnn_numb_steps (int, default 0)
     - qnn_use_step0 (bool, default False)
@@ -154,20 +155,22 @@ def _resolve_qnn_policy(jdata: dict) -> dict:
     - qnn_skip_neighbor_stat (bool, default True)
     """
     apumd = jdata.get("apumd", {})
-    qnn_start_lr = float(apumd.get("qnn_start_lr", 1e-10))
-    qnn_stop_lr = float(apumd.get("qnn_stop_lr", qnn_start_lr))
     qnn_numb_steps = int(apumd.get("qnn_numb_steps", 0))
     qnn_use_step0 = bool(apumd.get("qnn_use_step0", False))
     qnn_step0_lr = float(apumd.get("qnn_step0_lr", 1e-20))
     qnn_skip_neighbor_stat = bool(apumd.get("qnn_skip_neighbor_stat", True))
-    return {
-        "qnn_start_lr": qnn_start_lr,
-        "qnn_stop_lr": qnn_stop_lr,
+    policy = {
         "qnn_numb_steps": qnn_numb_steps,
         "qnn_use_step0": qnn_use_step0,
         "qnn_step0_lr": qnn_step0_lr,
         "qnn_skip_neighbor_stat": qnn_skip_neighbor_stat,
     }
+    # CNN normalization removes runtime-only keys from the APUMD block.
+    if "qnn_start_lr" in apumd:
+        start_lr = float(apumd["qnn_start_lr"])
+        policy["qnn_start_lr"] = start_lr
+        policy["qnn_stop_lr"] = float(apumd.get("qnn_stop_lr", start_lr))
+    return policy
 
 
 def normalized_input(input_file: str, path_cnn: str, config_cnn: str) -> dict:
@@ -269,7 +272,8 @@ def normalized_input_qnn(
     map_cnn: str,
     qnn_policy: dict | None = None,
 ) -> dict:
-    qnn_policy = qnn_policy or {}
+    if qnn_policy is None:
+        qnn_policy = _resolve_qnn_policy(jdata)
     jdata_apumd = jdata.get("apumd", {}).copy()
     jdata_apumd["enable"] = True
     jdata_apumd["version"] = apumd_cfg.version
@@ -284,7 +288,7 @@ def normalized_input_qnn(
     # whatever the user supplied (typically start_lr=0.001).  We mirror that
     # behaviour: only override when the user explicitly sets qnn_start_lr.
     lr_cfg = jdata.get("learning_rate", {})
-    if "qnn_start_lr" in (jdata.get("apumd", {}) or {}):
+    if "qnn_start_lr" in qnn_policy:
         jdata["learning_rate"] = {
             "type": "exp",
             "start_lr": float(qnn_policy["qnn_start_lr"]),
@@ -602,8 +606,8 @@ def _sanitize_apumd_params(user_input: dict) -> dict:
 def train_apumd(
     *,
     INPUT: str,
-    init_model: Optional[str],
-    restart: Optional[str],
+    init_model: str | None,
+    restart: str | None,
     skip_neighbor_stat: bool = False,
     **kwargs,
 ) -> None:

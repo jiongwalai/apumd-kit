@@ -11,9 +11,7 @@ modules for performance.
 try:
     from deepmd._version import version as __version__
 except ImportError:
-    from .__about__ import (
-        __version__,
-    )
+    __version__ = "unknown"
 
 
 def DeepPotential(*args, **kwargs):

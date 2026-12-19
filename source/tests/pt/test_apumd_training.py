@@ -23,10 +23,7 @@ from deepmd.pt.apumd.entrypoints.wrap import (
     Wrap,
 )
 
-try:
-    torch.set_default_device("cpu")
-except Exception:
-    pass
+pytestmark = pytest.mark.usefixtures("apumd_runtime")
 
 
 class _DummyModel:
@@ -38,8 +35,9 @@ class _DummyModel:
 
 
 def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
+    tf_dir = Path(__file__).resolve().parents[1] / "tf"
     ref_weight = np.load(
-        "source/tests/tf/apumd/ref/weight_v0_cnn.npy", allow_pickle=True
+        tf_dir / "nvnmd" / "ref" / "weight_v1_cnn.npy", allow_pickle=True
     )[0]
     state = OrderedDict()
     for key, val in ref_weight.items():
@@ -50,7 +48,12 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     out_weight = tmp_path / "weight_pt.npy"
     out_map = tmp_path / "map_pt.npy"
     out_model = tmp_path / "model.pb"
-    config_file = "source/tests/tf/apumd/ref/config_v0_cnn.npy"
+    # Wrapping writes hardware settings back to the input configuration.
+    ref_config = tf_dir / "apumd" / "ref" / "config_v1_cnn.npy"
+    original_config = ref_config.read_bytes()
+    config_path = tmp_path / ref_config.name
+    config_path.write_bytes(original_config)
+    config_file = str(config_path)
 
     dic = save_weight_pt(model, str(out_weight))
     assert "train_attr.min_nbor_dist" in dic
@@ -63,18 +66,29 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     assert isinstance(bcfg, str)
     assert len(bcfg) > 0
     wrap_obj.wrap()
+    assert ref_config.read_bytes() == original_config
     assert out_model.exists()
     assert out_model.stat().st_size > 0
 
 
-def test_normalized_input_qnn_lr_and_type_one_side(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            normalized_input,
-            normalized_input_qnn,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
+@pytest.mark.parametrize(
+    ("overrides", "start_lr", "stop_lr"),
+    [
+        (None, 1e-3, 3e-8),
+        ({}, 1e-3, 3e-8),
+        ({"qnn_start_lr": 1e-8}, 1e-8, 1e-8),
+        ({"qnn_start_lr": 1e-7, "qnn_stop_lr": 1e-9}, 1e-7, 1e-9),
+    ],
+)
+def test_normalized_input_qnn_lr_and_type_one_side(
+    tmp_path: Path, overrides: dict | None, start_lr: float, stop_lr: float
+) -> None:
+    from deepmd.pt.apumd.entrypoints.train import (
+        _resolve_qnn_policy,
+        normalized_input,
+        normalized_input_qnn,
+    )
+
     input_json = tmp_path / "train.json"
     jdata = {
         "model": {
@@ -103,6 +117,10 @@ def test_normalized_input_qnn_lr_and_type_one_side(tmp_path: Path):
         },
         "apumd": {"enable": True, "type_one_side": True},
     }
+    policy = None
+    if overrides is not None:
+        jdata["apumd"].update(overrides)
+        policy = _resolve_qnn_policy(jdata)
     input_json.write_text(json.dumps(jdata), encoding="utf-8")
 
     cnn = normalized_input(
@@ -116,18 +134,20 @@ def test_normalized_input_qnn_lr_and_type_one_side(tmp_path: Path):
         str(tmp_path / "cnn/config.npy"),
         str(tmp_path / "cnn/weight.npy"),
         str(tmp_path / "cnn/map.npy"),
+        qnn_policy=policy,
     )
-    assert qnn["learning_rate"]["start_lr"] == 1e-8
-    assert qnn["learning_rate"]["stop_lr"] == 1e-8
+    assert qnn["learning_rate"] == {
+        "type": "exp",
+        "start_lr": start_lr,
+        "stop_lr": stop_lr,
+        "decay_steps": 2500,
+    }
 
 
 def test_make_qnn_step0_input(tmp_path: Path):
-    try:
-        from deepmd.pt.apumd.entrypoints.train import (
-            _make_qnn_step0_input,
-        )
-    except Exception:
-        pytest.skip("PT training entrypoint import unavailable in source-tree env")
+    from deepmd.pt.apumd.entrypoints.train import (
+        _make_qnn_step0_input,
+    )
 
     j = {
         "learning_rate": {

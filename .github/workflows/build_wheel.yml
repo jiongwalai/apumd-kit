@@ -20,46 +20,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # linux-64
-          - os: ubuntu-latest
-            python: 311
-            platform_id: manylinux_x86_64
-            dp_variant: cuda
-            cuda_version: 12.2
-          - os: ubuntu-latest
-            python: 311
-            platform_id: manylinux_x86_64
-            dp_variant: cuda
-            cuda_version: 11.8
-            dp_pkg_name: deepmd-kit-cu11
-          # macos-x86-64
-          - os: macos-13
-            python: 311
-            platform_id: macosx_x86_64
-            dp_variant: cpu
-          # macos-arm64
-          - os: macos-14
-            python: 311
-            platform_id: macosx_arm64
-            dp_variant: cpu
-          # win-64
-          - os: windows-2022
-            python: 311
-            platform_id: win_amd64
-            dp_variant: cpu
-          # linux-aarch64
-          - os: ubuntu-24.04-arm
-            python: 310
-            platform_id: manylinux_aarch64
-            dp_variant: cpu
+        # Omit desktop wheels before scheduling. Tags always build every platform.
+        include: >-
+          ${{ fromJSON(format('[{0}{1}{2}]',
+            '{"os": "ubuntu-latest", "python": 311,
+              "platform_id": "manylinux_x86_64", "dp_variant": "cuda",
+              "cuda_version": 12.2},
+             {"os": "ubuntu-latest", "python": 311,
+              "platform_id": "manylinux_x86_64", "dp_variant": "cuda",
+              "cuda_version": 11.8, "dp_pkg_name": "deepmd-kit-cu11"}',
+            (vars.APUMD_LINUX_ONLY != 'true' || startsWith(github.ref, 'refs/tags/'))
+            && ',{"os": "macos-15-intel", "python": 311,
+              "platform_id": "macosx_x86_64", "dp_variant": "cpu"},
+             {"os": "macos-15", "python": 311,
+              "platform_id": "macosx_arm64", "dp_variant": "cpu"},
+             {"os": "windows-2022", "python": 311,
+              "platform_id": "win_amd64", "dp_variant": "cpu"}' || '',
+            ',{"os": "ubuntu-24.04-arm", "python": 310,
+              "platform_id": "manylinux_aarch64", "dp_variant": "cpu"}'
+          )) }}
     steps:
       - uses: actions/checkout@v4
         with:
           # https://github.com/pypa/setuptools_scm/issues/480
           fetch-depth: 0
       - name: Install uv
-        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/astral-sh/uv/releases/download/0.2.24/uv-installer.sh | sh
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.0"
         if: runner.os != 'Linux'
       - uses: docker/setup-qemu-action@v3
         name: Setup QEMU

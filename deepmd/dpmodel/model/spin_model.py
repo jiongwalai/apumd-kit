@@ -300,10 +300,9 @@ class SpinModel(NativeOP):
 
     def __getattr__(self, name):
         """Get attribute from the wrapped model."""
-        if name in self.__dict__:
-            return self.__dict__[name]
-        else:
-            return getattr(self.backbone_model, name)
+        if "backbone_model" not in self.__dict__:
+            raise AttributeError(name)
+        return getattr(self.backbone_model, name)
 
     def serialize(self) -> dict:
         return {

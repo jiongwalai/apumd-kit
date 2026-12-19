@@ -36,8 +36,14 @@ from deepmd.tf.loss.loss import (
 from deepmd.tf.apumd.fit.ener import (
     one_layer_apumd,
 )
+from deepmd.tf.nvnmd.fit.ener import (
+    one_layer_nvnmd,
+)
 from deepmd.tf.apumd.utils.config import (
     apumd_cfg,
+)
+from deepmd.tf.nvnmd.utils.config import (
+    nvnmd_cfg,
 )
 from deepmd.tf.utils.errors import (
     GraphWithoutTensorError,
@@ -119,6 +125,8 @@ class EnerFitting(Fitting):
             Number of atomic parameter
     dim_case_embd
         Dimension of case specific embedding.
+    default_fparam
+        The default frame parameter. This parameter is not supported in TensorFlow.
     rcond
             The condition number for the regression of atomic energy.
     tot_ener_zero
@@ -146,6 +154,9 @@ class EnerFitting(Fitting):
     mixed_types : bool
         If true, use a uniform fitting net for all atom types, otherwise use
         different fitting nets for different atom types.
+    default_fparam: list[float], optional
+        The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
+        this value will be used as the default value for the frame parameter in the fitting net.
     type_map: list[str], Optional
             A list of strings. Give the name to each type of atoms.
     """
@@ -172,6 +183,7 @@ class EnerFitting(Fitting):
         spin: Optional[Spin] = None,
         mixed_types: bool = False,
         type_map: Optional[list[str]] = None,  # to be compat with input
+        default_fparam: Optional[list[float]] = None,  # to be compat with input
         **kwargs,
     ) -> None:
         """Constructor."""
@@ -196,6 +208,9 @@ class EnerFitting(Fitting):
         self.dim_case_embd = dim_case_embd
         if dim_case_embd > 0:
             raise ValueError("dim_case_embd is not supported in TensorFlow.")
+        self.default_fparam = default_fparam
+        if self.default_fparam is not None:
+            raise ValueError("default_fparam is not supported in TensorFlow.")
         self.n_neuron = neuron
         self.resnet_dt = resnet_dt
         self.rcond = rcond
@@ -399,6 +414,8 @@ class EnerFitting(Fitting):
 
         if apumd_cfg.enable:
             one_layer = one_layer_apumd
+        elif nvnmd_cfg.enable:
+            one_layer = one_layer_nvnmd
         else:
             one_layer = one_layer_deepmd
         for ii in range(0, len(self.n_neuron)):
@@ -538,6 +555,8 @@ class EnerFitting(Fitting):
             # fix the bug: CNN and QNN have different t_bias_atom_e.
             if "t_bias_atom_e" in apumd_cfg.weight.keys():
                 self.bias_atom_e = apumd_cfg.weight["t_bias_atom_e"]
+        elif nvnmd_cfg.enable and "t_bias_atom_e" in nvnmd_cfg.weight:
+            self.bias_atom_e = nvnmd_cfg.weight["t_bias_atom_e"]
 
         with tf.variable_scope("fitting_attr" + suffix, reuse=reuse):
             t_dfparam = tf.constant(self.numb_fparam, name="dfparam", dtype=tf.int32)
@@ -641,6 +660,13 @@ class EnerFitting(Fitting):
             and apumd_cfg.restore_descriptor
         ):
             type_embedding = apumd_cfg.map["t_ebd"]
+        elif (
+            nvnmd_cfg.enable
+            and nvnmd_cfg.quantize_descriptor
+            and nvnmd_cfg.restore_descriptor
+            and nvnmd_cfg.version == 1
+        ):
+            type_embedding = nvnmd_cfg.map["t_ebd"]
         if type_embedding is not None:
             # keep old behavior
             self.mixed_types = True
@@ -883,7 +909,7 @@ class EnerFitting(Fitting):
             The deserialized model
         """
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 3, 1)
+        check_version_compatibility(data.pop("@version", 1), 4, 1)
         fitting = cls(**data)
         fitting.fitting_net_variables = cls.deserialize_network(
             data["nets"],
@@ -909,7 +935,7 @@ class EnerFitting(Fitting):
         data = {
             "@class": "Fitting",
             "type": "ener",
-            "@version": 3,
+            "@version": 4,
             "var_name": "energy",
             "ntypes": self.ntypes,
             "dim_descrpt": self.dim_descrpt + self.tebd_dim,
@@ -920,6 +946,7 @@ class EnerFitting(Fitting):
             "numb_fparam": self.numb_fparam,
             "numb_aparam": self.numb_aparam,
             "dim_case_embd": self.dim_case_embd,
+            "default_fparam": self.default_fparam,
             "rcond": self.rcond,
             "tot_ener_zero": self.tot_ener_zero,
             "trainable": self.trainable,
