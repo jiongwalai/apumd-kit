@@ -2,6 +2,10 @@
 
 import torch
 
+from deepmd.pt.apumd.utils.network import (
+    dotmul_flt_apumd,
+    flt_apumd,
+)
 from deepmd.pt.utils.preprocess import (
     compute_exp_sw,
     compute_smooth_weight,
@@ -125,3 +129,52 @@ def prod_env_mat(
     t_std = stddev[atype]  # [n_atom, dim, 4 or 1]
     env_mat_se_a = (_env_mat_se_a - t_avg) / t_std
     return env_mat_se_a, diff, switch
+
+
+def _make_env_mat_apumd_quantize(
+    nlist: torch.Tensor,
+    coord: torch.Tensor,
+    rcut: float,
+    rcut_smth: float,
+    protection: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """APUMD quantized env-mat path.
+
+    Returns descriptor in APUMD raw format `(r^2, x, y, z)`.
+    """
+    bsz, natoms, nnei = nlist.shape
+    coord = coord.view(bsz, -1, 3)
+    nall = coord.shape[1]
+    mask = nlist >= 0
+    nlist = torch.where(mask, nlist, nall - 1)
+    coord_l = coord[:, :natoms].view(bsz, -1, 1, 3)
+    index = nlist.view(bsz, -1).unsqueeze(-1).expand(-1, -1, 3)
+    coord_r = torch.gather(coord, 1, index).reshape(bsz, natoms, nnei, 3)
+    diff = coord_r - coord_l
+    diff = flt_apumd(diff)
+    r2 = dotmul_flt_apumd(diff, diff)
+    weight = mask.unsqueeze(-1).to(diff.dtype)
+    env_mat = torch.cat([r2, diff], dim=-1) * weight
+    return env_mat, diff * weight, weight
+
+
+def prod_env_mat_apumd_quantize_pt(
+    extended_coord: torch.Tensor,
+    nlist: torch.Tensor,
+    atype: torch.Tensor,
+    rcut: float,
+    rcut_smth: float,
+    protection: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """APUMD quantized env-mat API for descriptor QNN path.
+
+    Returns raw descriptor `(r^2, x, y, z)` without mean/std normalization.
+    """
+    env_mat, diff, switch = _make_env_mat_apumd_quantize(
+        nlist,
+        extended_coord,
+        rcut,
+        rcut_smth,
+        protection=protection,
+    )
+    return env_mat, diff, switch

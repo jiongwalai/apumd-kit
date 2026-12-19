@@ -20,6 +20,37 @@ from deepmd.pt.entrypoints.main import (
 from deepmd.pt.infer.deep_eval import (
     DeepPot,
 )
+from deepmd.pt.model.model import (
+    get_model,
+)
+from deepmd.pt.train.wrapper import (
+    ModelWrapper,
+)
+
+
+def test_load_legacy_apumd_index(tmp_path: Path) -> None:
+    """A stale lookup table must not override the descriptor's derived index."""
+    with (Path(__file__).parent / "water" / "se_atten.json").open() as fp:
+        params = json.load(fp)["model"]
+    model = get_model(deepcopy(params))
+    state = ModelWrapper(model, model_params=params).state_dict()
+    path = tmp_path / "model.pt"
+    torch.save(state, path)
+    current = DeepPot(str(path))
+
+    # Earlier checkpoints stored the index even for ordinary attention models.
+    key = "model.Default.atomic_model.descriptor.se_atten._apumd_gr2d_idx"
+    assert key not in state
+    state[key] = torch.tensor([42], dtype=torch.long, device="cpu")
+    torch.save({"model": state}, path)
+    legacy = DeepPot(str(path))
+
+    coords = np.array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]])
+    expected = current.eval(coords, None, [0, 1])
+    actual = legacy.eval(coords, None, [0, 1])
+    assert len(actual) == len(expected)
+    for got, ref in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(got, ref)
 
 
 class TestDeepPot(unittest.TestCase):

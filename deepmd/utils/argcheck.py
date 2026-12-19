@@ -29,6 +29,9 @@ from deepmd.common import (
     VALID_ACTIVATION,
     VALID_PRECISION,
 )
+from deepmd.utils.argcheck_apumd import (
+    apumd_args,
+)
 from deepmd.utils.argcheck_nvnmd import (
     nvnmd_args,
 )
@@ -1790,6 +1793,22 @@ def descrpt_se_atten_args() -> list[Argument]:
 
     return [
         *descrpt_se_atten_common_args(),
+        # Keep these optional. A default would inject PT checkpoint metadata
+        # into ordinary DPA1 inputs for every backend, including Paddle.
+        Argument(
+            "apumd_enable",
+            bool,
+            optional=True,
+            doc=supported_backends("pt", "pt_expt")
+            + "Restore the APUMD descriptor layout from a saved model.",
+        ),
+        Argument(
+            "apumd_two_side_strip",
+            bool,
+            optional=True,
+            doc=supported_backends("pt", "pt_expt")
+            + "Restore the two-sided type embedding of an APUMD strip model.",
+        ),
         Argument(
             "stripped_type_embedding",
             bool,
@@ -7583,6 +7602,7 @@ def gen_args(multi_task: bool = False) -> list[Argument]:
             optimizer_args(),
             loss_args(),
             training_args(multi_task=multi_task),
+            apumd_args(),
             validating_args(),
             nvnmd_args(),
         ]
@@ -7593,6 +7613,7 @@ def gen_args(multi_task: bool = False) -> list[Argument]:
             optimizer_args(fold_subdoc=True),
             multi_loss_args(),
             training_args(multi_task=multi_task),
+            apumd_args(fold_subdoc=True),
             validating_args(),
             nvnmd_args(fold_subdoc=True),
         ]

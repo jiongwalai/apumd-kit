@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <string>
 
@@ -270,8 +271,16 @@ void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
 
     // Independently compute recvnum using firstrecv range.
     // In MPI, sendnum and recvnum are independent per process.
-    int firstrecv = lmp_list.firstrecv[s];
-    int orig_recvnum = lmp_list.recvnum[s];
+    const int orig_recvnum = lmp_list.recvnum[s];
+    if (orig_recvnum == 0) {
+      new_recvnum[s] = 0;
+      continue;
+    }
+    if (lmp_list.firstrecv == nullptr) {
+      throw deepmd_exception(
+          "Filtered communication requires the first received atom per swap.");
+    }
+    const int firstrecv = lmp_list.firstrecv[s];
     int recv_count = 0;
     for (int k = 0; k < orig_recvnum; ++k) {
       int orig_idx = firstrecv + k;
@@ -296,24 +305,40 @@ std::vector<std::intptr_t> deepmd::pack_comm_sendlist_pointers(
 
 void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
                                                const int natoms) {
-  int inum = natoms >= 0 ? natoms : inlist.inum;
-  ilist.resize(inum);
-  jlist.resize(inum);
-  // Guard against an empty subdomain (inum == 0) and atoms with zero
-  // neighbours (jnum == 0): `&vec[0]` is undefined behaviour for an
-  // empty vector and libstdc++ debug-mode asserts on it. Use data()
-  // and skip the copy when the count is zero.
-  if (inum > 0) {
-    memcpy(ilist.data(), inlist.ilist, inum * sizeof(int));
+  const bool dense = natoms >= 0;
+  const int nrows = dense ? natoms : inlist.inum;
+  if (inlist.inum < 0 || inlist.inum > nrows) {
+    throw deepmd_exception("Invalid number of neighbor list centers.");
   }
-  for (int ii = 0; ii < inum; ++ii) {
-    int jnum = inlist.numneigh[ii];
-    jlist[ii].resize(jnum);
-    if (jnum > 0) {
-      memcpy(jlist[ii].data(), inlist.firstneigh[ii], jnum * sizeof(int));
-      for (int jj = 0; jj < jnum; ++jj) {
-        jlist[ii][jj] &= inlist.mask;
-      }
+  ilist.resize(nrows);
+  jlist.resize(nrows);
+  if (dense) {
+    // Tensor backends need one row per local atom, even for a hybrid list.
+    std::iota(ilist.begin(), ilist.end(), 0);
+    for (auto& row : jlist) {
+      row.clear();
+    }
+  }
+  for (int ii = 0; ii < inlist.inum; ++ii) {
+    const int atom = inlist.ilist[ii];
+    // LAMMPS indexes the row arrays by atom, not by position in ilist.
+    // Without a requested dense layout, preserve the packed row convention.
+    const int row = dense ? atom : ii;
+    if (row < 0 || row >= nrows) {
+      throw deepmd_exception(
+          "Neighbor list center is outside the local atoms.");
+    }
+    if (!dense) {
+      ilist[row] = atom;
+    }
+    const int jnum = inlist.numneigh[row];
+    if (jnum < 0) {
+      throw deepmd_exception("Negative neighbor count.");
+    }
+    auto& neighbors = jlist[row];
+    neighbors.resize(jnum);
+    for (int jj = 0; jj < jnum; ++jj) {
+      neighbors[jj] = inlist.firstneigh[row][jj] & inlist.mask;
     }
   }
 }
@@ -351,7 +376,6 @@ void deepmd::NeighborListData::shuffle_exclude_empty(
       new_ilist.push_back(ilist[ii]);
     }
   }
-  int new_inum = new_ilist.size();
   for (int ii = 0; ii < jlist.size(); ++ii) {
     if (ilist[ii] >= 0) {
       std::vector<int> tmp_jlist;
@@ -550,13 +574,16 @@ int deepmd::session_input_tensors(
     const deepmd::AtomMap& atommap,
     const std::string scope,
     const bool aparam_nall) {
-  // if datype.size is 0, not clear nframes; but 1 is just ok
+  // With no atoms the coordinates cannot encode a frame count. Use one empty
+  // frame.
   int nframes = datype_.size() > 0 ? (dcoord_.size() / 3 / datype_.size()) : 1;
   int nall = datype_.size();
   int nloc = nall;
   assert(nall * 3 * nframes == dcoord_.size());
   bool b_pbc = (dbox.size() == nframes * 9);
 
+  // All frames share one type list. Sort once and broadcast those types
+  // while applying the same permutation to each frame's coordinates.
   std::vector<int> datype = atommap.get_type();
   std::vector<int> type_count(ntypes, 0);
   for (unsigned ii = 0; ii < datype.size(); ++ii) {
@@ -573,6 +600,8 @@ int deepmd::session_input_tensors(
   TensorShape box_shape;
   box_shape.AddDim(nframes);
   box_shape.AddDim(9);
+  // For an internally built neighbor list, a six-element mesh signals
+  // periodic boundaries and an empty mesh selects a nonperiodic system.
   TensorShape mesh_shape;
   if (b_pbc) {
     mesh_shape.AddDim(6);
@@ -616,13 +645,13 @@ int deepmd::session_input_tensors(
   std::vector<VALUETYPE> dcoord(dcoord_);
   atommap.forward<VALUETYPE>(dcoord.begin(), dcoord_.begin(), 3, nframes, nall);
   std::vector<VALUETYPE> aparam_(aparam__);
+  // An empty atom axis has no parameter rows or stride to compute.
   if ((aparam_nall ? nall : nloc) > 0) {
     atommap.forward<VALUETYPE>(
         aparam_.begin(), aparam__.begin(),
         aparam__.size() / nframes / (aparam_nall ? nall : nloc), nframes,
         (aparam_nall ? nall : nloc));
   }
-  // if == 0, aparam__.size should also be 0, so no need to forward
 
   for (int ii = 0; ii < nframes; ++ii) {
     for (int jj = 0; jj < nall * 3; ++jj) {
@@ -694,13 +723,16 @@ int deepmd::session_input_tensors(
     const int ago,
     const std::string scope,
     const bool aparam_nall) {
-  // if datype.size is 0, not clear nframes; but 1 is just ok
+  // With no atoms the coordinates cannot encode a frame count. Use one empty
+  // frame.
   int nframes = datype_.size() > 0 ? (dcoord_.size() / 3 / datype_.size()) : 1;
   int nall = datype_.size();
   int nloc = nall - nghost;
   assert(nall * 3 * nframes == dcoord_.size());
   assert(dbox.size() == nframes * 9);
 
+  // Only local atoms are sorted by type. Keep the ghost suffix in the
+  // order expected by the external neighbor list.
   std::vector<int> datype = atommap.get_type();
   std::vector<int> type_count(ntypes, 0);
   for (unsigned ii = 0; ii < datype.size(); ++ii) {
@@ -756,13 +788,13 @@ int deepmd::session_input_tensors(
   std::vector<VALUETYPE> dcoord(dcoord_);
   atommap.forward<VALUETYPE>(dcoord.begin(), dcoord_.begin(), 3, nframes, nall);
   std::vector<VALUETYPE> aparam_(aparam__);
+  // An empty atom axis has no parameter rows or stride to compute.
   if ((aparam_nall ? nall : nloc) > 0) {
     atommap.forward<VALUETYPE>(
         aparam_.begin(), aparam__.begin(),
         aparam__.size() / nframes / (aparam_nall ? nall : nloc), nframes,
         (aparam_nall ? nall : nloc));
   }
-  // if == 0, aparam__.size should also be 0, so no need to forward
 
   for (int ii = 0; ii < nframes; ++ii) {
     for (int jj = 0; jj < nall * 3; ++jj) {
@@ -786,6 +818,8 @@ int deepmd::session_input_tensors(
     mesh(ii) = 0;
   }
 
+  // The mesh holds the list age, local count and three borrowed pointers.
+  // The caller must keep the neighbor arrays alive through the session run.
   const int stride = sizeof(int*) / sizeof(int);
   assert(stride * sizeof(int) == sizeof(int*));
   assert(stride <= 4);
@@ -840,6 +874,8 @@ int deepmd::session_input_tensors_mixed_type(
   assert(nall * 3 * nframes == dcoord_.size());
   bool b_pbc = (dbox.size() == nframes * 9);
 
+  // Types can differ between frames. Apply the same permutation to each
+  // frame's own type vector, coordinates and per-atom parameters.
   std::vector<int> datype(datype_);
   atommap.forward<int>(datype.begin(), datype_.begin(), 1, nframes, nall);
 
@@ -895,13 +931,13 @@ int deepmd::session_input_tensors_mixed_type(
   std::vector<VALUETYPE> dcoord(dcoord_);
   atommap.forward<VALUETYPE>(dcoord.begin(), dcoord_.begin(), 3, nframes, nall);
   std::vector<VALUETYPE> aparam_(aparam__);
+  // An empty atom axis has no parameter rows or stride to compute.
   if ((aparam_nall ? nall : nloc) > 0) {
     atommap.forward<VALUETYPE>(
         aparam_.begin(), aparam__.begin(),
         aparam__.size() / nframes / (aparam_nall ? nall : nloc), nframes,
         (aparam_nall ? nall : nloc));
   }
-  // if == 0, aparam__.size should also be 0, so no need to forward
 
   for (int ii = 0; ii < nframes; ++ii) {
     for (int jj = 0; jj < nall * 3; ++jj) {
@@ -939,6 +975,8 @@ int deepmd::session_input_tensors_mixed_type(
   }
   natoms(0) = nloc;
   natoms(1) = nall;
+  // Mixed-type graphs read the actual types from t_type. Their shared
+  // natoms vector puts the entire count in the first type slot.
   natoms(2) = nall;
   if (ntypes > 1) {
     for (int ii = 1; ii < ntypes; ++ii) {
@@ -1058,13 +1096,14 @@ void deepmd::select_map(typename std::vector<VT>::iterator out,
                         const int& nframes,
                         const int& nall1,
                         const int& nall2) {
+  const typename std::vector<VT>::difference_type width = stride;
   for (int kk = 0; kk < nframes; ++kk) {
     for (int ii = 0; ii < idx_map.size(); ++ii) {
       if (idx_map[ii] >= 0) {
         int to_ii = idx_map[ii];
         for (int dd = 0; dd < stride; ++dd) {
-          *(out + kk * nall1 * stride + to_ii * stride + dd) =
-              *(in + kk * nall2 * stride + ii * stride + dd);
+          *(out + width * kk * nall1 + width * to_ii + dd) =
+              *(in + width * kk * nall2 + width * ii + dd);
         }
       }
     }
@@ -1100,11 +1139,12 @@ void deepmd::select_map_inv(typename std::vector<VT>::iterator out,
                             const typename std::vector<VT>::const_iterator in,
                             const std::vector<int>& idx_map,
                             const int& stride) {
+  const typename std::vector<VT>::difference_type width = stride;
   for (int ii = 0; ii < idx_map.size(); ++ii) {
     if (idx_map[ii] >= 0) {
       int from_ii = idx_map[ii];
       for (int dd = 0; dd < stride; ++dd) {
-        *(out + ii * stride + dd) = *(in + from_ii * stride + dd);
+        *(out + ii * width + dd) = *(in + from_ii * width + dd);
       }
     }
   }

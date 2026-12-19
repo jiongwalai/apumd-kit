@@ -27,6 +27,9 @@ from deepmd.tf.nvnmd.utils.config import (
 from deepmd.tf.utils.graph import (
     get_type_embedding_net_variables_from_graph_def,
 )
+from deepmd.tf.apumd.utils.config import (
+    get_model_config,
+)
 from deepmd.tf.utils.network import (
     embedding_net,
 )
@@ -172,6 +175,7 @@ class TypeEmbedNet:
         embedded_types
             The computational graph for embedded types
         """
+        apumd_cfg = get_model_config()
         assert ntypes == self.ntypes
         if not self.use_econf_tebd:
             types = tf.convert_to_tensor(list(range(ntypes)), dtype=tf.int32)
@@ -186,6 +190,12 @@ class TypeEmbedNet:
             )
         ebd_type = tf.reshape(ebd_type, [ntypes, -1])
         name = "type_embed_net" + suffix
+        if apumd_cfg.enable:
+            self.use_tebd_bias = True
+        if apumd_cfg.enable and (
+            apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
+        ):
+            self.type_embedding_net_variables = apumd_cfg.get_dp_init_weights()
         if (
             nvnmd_cfg.enable
             and (nvnmd_cfg.version == 1)

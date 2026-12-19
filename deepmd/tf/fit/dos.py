@@ -32,6 +32,12 @@ from deepmd.tf.loss.dos import (
 from deepmd.tf.loss.loss import (
     Loss,
 )
+from deepmd.tf.apumd.fit.ener import (
+    one_layer_apumd,
+)
+from deepmd.tf.apumd.utils.config import (
+    get_model_config,
+)
 from deepmd.tf.nvnmd.fit.ener import (
     one_layer_nvnmd,
 )
@@ -330,6 +336,7 @@ class DOSFitting(Fitting):
         reuse: bool | None = None,
     ) -> tf.Tensor:
         # cut-out inputs
+        apumd_cfg = get_model_config()
         inputs_i = tf.slice(inputs, [0, start_index, 0], [-1, natoms, -1])
         inputs_i = tf.reshape(inputs_i, [-1, self.dim_descrpt])
         layer = inputs_i
@@ -348,7 +355,9 @@ class DOSFitting(Fitting):
             ext_aparam = tf.cast(ext_aparam, self.fitting_precision)
             layer = tf.concat([layer, ext_aparam], axis=1)
 
-        if nvnmd_cfg.enable:
+        if apumd_cfg.enable:
+            one_layer = one_layer_apumd
+        elif nvnmd_cfg.enable:
             one_layer = one_layer_nvnmd
         else:
             one_layer = one_layer_deepmd

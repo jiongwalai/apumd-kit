@@ -16,6 +16,7 @@ def convert_backend(
     INPUT: str,
     OUTPUT: str,
     atomic_virial: bool = False,
+    lower_kind: str = "preserve",
     **kwargs: Any,
 ) -> None:
     """Convert a model file from one backend to another.
@@ -30,6 +31,12 @@ def convert_backend(
         If True, export .pt2/.pte models with per-atom virial correction.
         This adds ~2.5x inference cost.  Default False.  Silently ignored
         (with a warning) for backends that don't support the flag.
+    lower_kind : str
+        What to do with the neighbor input kind (``lower_input_kind``)
+        reported by the source.  ``"preserve"`` (default) forwards it to the
+        target.  ``"auto"`` discards it and lets the target backend select
+        its own lower; this is how a graph-lowered ``.pte``/``.pt2`` is
+        turned into a ``.pth``.
 
     Notes
     -----
@@ -37,8 +44,12 @@ def convert_backend(
     the source serializer. Sources without this metadata retain the target's
     automatic lower selection for backward compatibility. A target backend
     that cannot represent an explicit non-dense lower is rejected rather than
-    silently changing the model function.
+    silently changing the model function.  ``lower_kind="auto"`` lifts that
+    rejection on request, with a warning: for a ``smooth_type_embedding``
+    model the dense and the graph lower differ by up to ~1e-4.
     """
+    if lower_kind not in ("preserve", "auto"):
+        raise ValueError(f"Unsupported lower_kind {lower_kind!r}.")
     inp_backend: Backend = Backend.detect_backend_by_model(INPUT)()
     out_backend: Backend = Backend.detect_backend_by_model(OUTPUT)()
     inp_hook = inp_backend.serialize_hook
@@ -49,6 +60,18 @@ def convert_backend(
     sig = inspect.signature(out_hook)
     hook_kwargs: dict[str, Any] = {}
     lower_input_kind = data.get("lower_input_kind")
+    if lower_kind == "auto":
+        if lower_input_kind not in (None, "auto", "nlist"):
+            log.warning(
+                "Ignoring the source lower_input_kind %r: the output backend %s "
+                "selects its own lower (lower_kind='auto'). For a "
+                "smooth_type_embedding model the dense and the graph lower differ "
+                "by up to ~1e-4; compare the two artifacts on representative "
+                "frames.",
+                lower_input_kind,
+                out_backend.name,
+            )
+        lower_input_kind = None
     if "lower_kind" in sig.parameters:
         hook_kwargs["lower_kind"] = (
             lower_input_kind if lower_input_kind is not None else "auto"

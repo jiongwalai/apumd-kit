@@ -65,52 +65,20 @@ def get_extra_side_embedding_net_variable(
     return ret
 
 
-def _layer_0(self: Any, x: tf.Tensor, w: tf.Tensor, b: tf.Tensor) -> tf.Tensor:
-    return self.filter_activation_fn(tf.matmul(x, w) + b)
-
-
-def _layer_1(
-    self: Any, x: tf.Tensor, w: tf.Tensor, b: tf.Tensor
-) -> tuple[tf.Tensor, tf.Tensor]:
-    t = tf.concat([x, x], axis=1)
-    return t, self.filter_activation_fn(tf.matmul(x, w) + b) + t
-
-
 def make_data(self: Any, xx: np.ndarray) -> np.ndarray:
+    """Replay a frozen stripped type-embedding network."""
     with tf.Session() as sess:
+        yy = tf.convert_to_tensor(xx)
         for layer in range(self.layer_size):
-            if layer == 0:
-                if self.filter_neuron[0] == 1:
-                    yy = (
-                        _layer_0(
-                            self,
-                            xx,
-                            self.matrix["layer_" + str(layer + 1)],
-                            self.bias["layer_" + str(layer + 1)],
-                        )
-                        + xx
-                    )
-                elif self.filter_neuron[0] == 2:
-                    tt, yy = _layer_1(
-                        self,
-                        xx,
-                        self.matrix["layer_" + str(layer + 1)],
-                        self.bias["layer_" + str(layer + 1)],
-                    )
-                else:
-                    yy = _layer_0(
-                        self,
-                        xx,
-                        self.matrix["layer_" + str(layer + 1)],
-                        self.bias["layer_" + str(layer + 1)],
-                    )
-            else:
-                tt, zz = _layer_1(
-                    self,
-                    yy,
-                    self.matrix["layer_" + str(layer + 1)],
-                    self.bias["layer_" + str(layer + 1)],
-                )
-                yy = zz
-        vv = sess.run(zz)
+            matrix = tf.convert_to_tensor(self.matrix[f"layer_{layer + 1}"])
+            bias = tf.convert_to_tensor(self.bias[f"layer_{layer + 1}"])
+            hidden = self.filter_activation_fn(tf.matmul(yy, matrix) + bias)
+            input_width = int(yy.shape[1])
+            output_width = int(matrix.shape[1])
+            if output_width == input_width:
+                hidden = hidden + yy
+            elif output_width == input_width * 2:
+                hidden = hidden + tf.concat([yy, yy], axis=1)
+            yy = hidden
+        vv = sess.run(yy)
     return vv

@@ -47,6 +47,13 @@ from deepmd.pt.utils.utils import (
 from deepmd.utils.env_mat_stat import (
     StatItem,
 )
+from deepmd.pt.apumd.utils.guard import (
+    APUMD_DESCRIPTOR_ACTIVATION,
+    APUMD_FITTING_ACTIVATION,
+)
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
+)
 from deepmd.utils.finetune import (
     get_index_between_two_maps,
     map_atom_exclude_types,
@@ -541,6 +548,20 @@ class GeneralFitting(Fitting):
             + self.dim_case_embd
         )
 
+        # APUMD: the fitting net is always tanh4 (matches TF one_layer_apumd and
+        # the FPGA hardware). Standard training keeps the requested activation.
+        _fit_activation = self.activation_function
+        if apumd_cfg.building_model:
+            if _fit_activation not in (
+                APUMD_FITTING_ACTIVATION,
+                APUMD_DESCRIPTOR_ACTIVATION,
+            ):
+                raise ValueError(
+                    "APUMD requires the fitting net activation function to be "
+                    f"{APUMD_FITTING_ACTIVATION!r}, got {_fit_activation!r}; only "
+                    "tanh4 can be packed for the device."
+                )
+            _fit_activation = APUMD_FITTING_ACTIVATION
         self.filter_layers = NetworkCollection(
             1 if not self.mixed_types else 0,
             self.ntypes,
@@ -550,7 +571,7 @@ class GeneralFitting(Fitting):
                     in_dim,
                     net_dim_out,
                     self.neuron,
-                    self.activation_function,
+                    _fit_activation,
                     self.resnet_dt,
                     self.precision,
                     bias_out=True,

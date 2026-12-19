@@ -100,6 +100,12 @@ from deepmd.pt.utils.env import (
     LOCAL_RANK,
     SAMPLER_RECORD,
 )
+from deepmd.pt.utils.finetune import (
+    migrate_apumd_concat_to_strip,
+)
+from deepmd.pt.utils.finetune_state import (
+    load_finetune_state,
+)
 from deepmd.pt.utils.learning_rate import (
     BaseLR,
 )
@@ -133,6 +139,17 @@ from deepmd.pt_expt.train.validation import (
 )
 from deepmd.pt_expt.utils.contact_clamp import (
     synchronize_contact_edges,
+)
+from deepmd.pt.apumd.fit.ener import (
+    apply_qnn_restore_policy,
+)
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
+)
+from deepmd.pt.apumd.utils.guard import (
+    config_diff,
+    config_snapshot,
+    validate_apumd_model,
 )
 from deepmd.utils.data import (
     DataRequirementItem,
@@ -219,6 +236,63 @@ class Trainer:
 
         validating_params = config.get("validating") or {}
         eval_env_defaults = infer_env_defaults(validating_params)
+
+        apumd_param = config.get("apumd", {})
+        # ``init_from_jdata`` is a no-op for an empty block (TF parity), so a
+        # model without ``apumd`` would otherwise inherit ``enable`` from a
+        # previous APUMD run in the same process (e.g. the fine-tune step of a
+        # normal training test) and be validated as an APUMD model.
+        apumd_cfg.enable = False
+        apumd_cfg.init_from_jdata(apumd_param)
+        if apumd_cfg.enable:
+            _model_for_apumd = (
+                model_params["model_dict"][
+                    next(iter(model_params["model_dict"].keys()))
+                ]
+                if "model_dict" in model_params
+                else model_params
+            )
+            # B4: the device pack only supports the v1 se_atten CNN.
+            validate_apumd_model(_model_for_apumd, allow_fitting_tanh=True)
+            _loaded_config = config_snapshot(getattr(apumd_cfg, "config", None))
+            apumd_cfg.init_from_deepmd_input(_model_for_apumd)
+            apumd_cfg.disp_message()
+            # B4: re-deriving the config from an already normalized input must
+            # not change what normalized_input() handed to the Trainer.
+            _derived_config = config_snapshot(getattr(apumd_cfg, "config", None))
+            if _loaded_config and _derived_config != _loaded_config:
+                log.error(
+                    "APUMD: deriving the config from the model changed it; the "
+                    "normalized config is not idempotent. Differences: %s",
+                    config_diff(_loaded_config, _derived_config),
+                )
+                raise RuntimeError(
+                    "APUMD config is not idempotent: init_from_deepmd_input() "
+                    "changed the config loaded from "
+                    f"{getattr(apumd_cfg, 'config_file', '')!r}."
+                )
+            if not resuming:
+                # TF sets the real type count from the descriptor
+                # (``tf/descriptor/se_atten.py:562``) before the config is
+                # persisted; ``dscp.ntype`` drives the one-hot in mapt's t2g
+                # stage and the packed type-embedding table, so it must not be
+                # left at the ``None`` of the template.
+                _type_map = apumd_cfg.dpin.get("type_map") or []
+                if _type_map:
+                    apumd_cfg.set_ntype(len(_type_map))
+                _before_save = config_snapshot(getattr(apumd_cfg, "config", None))
+                apumd_cfg.save()
+                _after_save = config_snapshot(getattr(apumd_cfg, "config", None))
+                if _after_save != _before_save:
+                    log.error(
+                        "APUMD: save() mutated the config in memory. Differences: %s",
+                        config_diff(_before_save, _after_save),
+                    )
+                    raise RuntimeError(
+                        "APUMD config changed while saving; save() must only "
+                        "persist the derived config."
+                    )
+
         self.multi_task = "model_dict" in model_params
         self.finetune_links = finetune_links
         finetune_updates_statistics = finetune_links is not None and any(
@@ -423,13 +497,24 @@ class Trainer:
         # Model
         # SeZMModel samples these eval/inference env vars exactly once inside
         # __init__; keep config-derived defaults scoped to construction.
-        with scoped_env_defaults(eval_env_defaults):
+        with scoped_env_defaults(eval_env_defaults), apumd_cfg.model_build():
             self.model = get_model_for_wrapper(
                 model_params,
                 resuming=resuming,
             )
         # SeZM specific process for DeNS training
         prepare_model_for_loss(self.model, loss_params_for_model)
+        if apumd_cfg.enable and (
+            apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
+        ):
+            if self.multi_task:
+                for _mk in self.model_keys:
+                    _m = self.model[_mk]
+                    apply_qnn_restore_policy(_m.get_descriptor(), _m.get_fitting_net())
+            else:
+                apply_qnn_restore_policy(
+                    self.model.get_descriptor(), self.model.get_fitting_net()
+                )
 
         # Loss
         if not self.multi_task:
@@ -678,9 +763,12 @@ class Trainer:
         ema_state_dict = None
         if resuming:
             log.info(f"Resuming from {resume_model}.")
-            state_dict = torch.load(
-                resume_model, map_location=DEVICE, weights_only=True
-            )
+            if finetune_model is not None:
+                state_dict = load_finetune_state(finetune_model)
+            else:
+                state_dict = torch.load(
+                    resume_model, map_location=DEVICE, weights_only=True
+                )
             if "model" in state_dict:
                 ema_state_dict = (
                     state_dict.get(EMA_CHECKPOINT_KEY)
@@ -731,6 +819,28 @@ class Trainer:
                             pretrained_model_params
                         )
                         pretrained_model_wrapper = ModelWrapper(pretrained_model)
+                    if force_load:
+                        # Allow finetune from checkpoints saved by older
+                        # versions whose state_dict misses buffers added
+                        # later (e.g. type_embd_data): re-init the missing
+                        # keys from the freshly built wrapper, mirroring the
+                        # resume branch above.
+                        pretrained_state_dict = pretrained_model_wrapper.state_dict()
+                        missing_keys = [
+                            item
+                            for item in pretrained_state_dict
+                            if item not in state_dict
+                        ]
+                        if missing_keys:
+                            for item in missing_keys:
+                                state_dict[item] = (
+                                    pretrained_state_dict[item].clone().detach()
+                                )
+                            log.warning(
+                                "Force load mode allowed! These keys are not in "
+                                "the finetune ckpt and will re-init: %s",
+                                missing_keys,
+                            )
                     pretrained_model_wrapper.load_state_dict(state_dict)
                     # update type related params
                     for model_key in self.model_keys:
@@ -812,6 +922,17 @@ class Trainer:
                             use_random_initialization = _new_fitting and (
                                 ".descriptor." not in item_key
                             )
+                            migrated_value = migrate_apumd_concat_to_strip(
+                                item_key,
+                                new_key,
+                                _origin_state_dict,
+                                _random_state_dict[item_key],
+                                _input_model_params,
+                                _pretrained_model_params,
+                            )
+                            if migrated_value is not None:
+                                _new_state_dict[item_key] = migrated_value
+                                continue
                             if (
                                 not use_random_initialization
                                 and new_key not in _origin_state_dict
@@ -915,6 +1036,31 @@ class Trainer:
                 log.warning(
                     f"Checkpoint loaded non-strictly. Missing keys: {missing}, Unexpected keys: {unexpected}"
                 )
+        if apumd_cfg.enable and (
+            apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
+        ):
+            if self.multi_task:
+                for _mk in self.model_keys:
+                    _m = self.model[_mk]
+                    apply_qnn_restore_policy(_m.get_descriptor(), _m.get_fitting_net())
+            else:
+                apply_qnn_restore_policy(
+                    self.model.get_descriptor(), self.model.get_fitting_net()
+                )
+        if apumd_cfg.enable and apumd_cfg.weight is not None:
+            t_bias = apumd_cfg.weight.get("t_bias_atom_e", None)
+            if t_bias is not None:
+                _target = (
+                    self.model
+                    if not self.multi_task
+                    else self.model[self.model_keys[0]]
+                )
+                fitting = _target.get_fitting_net()
+                if hasattr(fitting, "bias_atom_e"):
+                    t_bias_t = torch.tensor(t_bias, dtype=fitting.bias_atom_e.dtype)
+                    if t_bias_t.shape != fitting.bias_atom_e.shape:
+                        t_bias_t = t_bias_t.reshape(fitting.bias_atom_e.shape)
+                    fitting.bias_atom_e.data.copy_(t_bias_t)
 
         # Multi-task share params
         if shared_links is not None:

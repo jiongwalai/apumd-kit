@@ -62,7 +62,7 @@ class ForceTest:
         places = 5
         delta = 1e-5
         natoms = 5
-        generator = paddle.seed(GLOBAL_SEED)
+        paddle.seed(GLOBAL_SEED)
         cell = paddle.rand([3, 3], dtype=dtype).to(device="cpu")
         cell = (cell + cell.T) + 5.0 * paddle.eye(3).to(device="cpu")
         coord = paddle.rand([natoms, 3], dtype=dtype).to(device="cpu")
@@ -134,7 +134,7 @@ class VirialTest:
         places = 5
         delta = 1e-4
         natoms = 5
-        generator = paddle.seed(GLOBAL_SEED)
+        paddle.seed(GLOBAL_SEED)
         cell = paddle.rand([3, 3], dtype=dtype).to(device="cpu")
         cell = (cell) + 5.0 * paddle.eye(3).to(device="cpu")
         coord = paddle.rand([natoms, 3], dtype=dtype).to(device="cpu")
@@ -176,6 +176,14 @@ class VirialTest:
 class TestEnergyModelSeAForce(unittest.TestCase, ForceTest):
     def setUp(self) -> None:
         model_params = copy.deepcopy(model_se_e2_a)
+        self.type_split = False
+        self.model = get_model(model_params).to(env.DEVICE)
+
+
+class TestEnergyModelSeATwoSidedForce(unittest.TestCase, ForceTest):
+    def setUp(self) -> None:
+        model_params = copy.deepcopy(model_se_e2_a)
+        model_params["descriptor"]["type_one_side"] = False
         self.type_split = False
         self.model = get_model(model_params).to(env.DEVICE)
 

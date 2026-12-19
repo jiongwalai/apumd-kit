@@ -46,6 +46,31 @@ class TestModel(tf.test.TestCase):
     def tearDown(self) -> None:
         os.remove("tab.xvg")
 
+    def test_default_smin_alpha(self) -> None:
+        jdata = j_loader("water_se_a_srtab.json")
+        jdata["model"]["descriptor"].pop("type", None)
+        descrpt = DescrptSeA(
+            **jdata["model"]["descriptor"],
+            uniform_seed=True,
+        )
+        jdata["model"]["fitting_net"]["ntypes"] = descrpt.get_ntypes()
+        jdata["model"]["fitting_net"]["dim_descrpt"] = descrpt.get_dim_out()
+        jdata["model"]["fitting_net"]["dim_rot_mat_1"] = descrpt.get_dim_rot_mat_1()
+        fitting = EnerFitting(
+            **jdata["model"]["fitting_net"],
+            uniform_seed=True,
+        )
+        model = EnerModel(
+            descrpt,
+            fitting,
+            None,
+            jdata["model"].get("type_map"),
+            use_srtab=jdata["model"].get("use_srtab"),
+            sw_rmin=jdata["model"].get("sw_rmin"),
+            sw_rmax=jdata["model"].get("sw_rmax"),
+        )
+        self.assertEqual(model.smin_alpha, 0.1)
+
     def test_model(self) -> None:
         jfile = "water_se_a_srtab.json"
         jdata = j_loader(jfile)
