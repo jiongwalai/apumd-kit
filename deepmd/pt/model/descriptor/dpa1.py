@@ -263,6 +263,7 @@ class DescrptDPA1(BaseDescriptor, torch.nn.Module):
         type_map: list[str] | None = None,
         apumd_enable: bool = False,
         apumd_two_side_strip: bool = False,
+        apumd_pad_slots: bool = False,
         # not implemented
         spin: Any | None = None,
         type: str | None = None,
@@ -317,6 +318,7 @@ class DescrptDPA1(BaseDescriptor, torch.nn.Module):
             trainable=trainable,
             apumd_enable=apumd_enable,
             apumd_two_side_strip=apumd_two_side_strip,
+            apumd_pad_slots=apumd_pad_slots,
         )
         self.use_econf_tebd = use_econf_tebd
         self.use_tebd_bias = use_tebd_bias
@@ -563,6 +565,8 @@ class DescrptDPA1(BaseDescriptor, torch.nn.Module):
         if obj._apumd_enable or obj._apumd_force_two_side_strip:
             data["apumd_enable"] = obj._apumd_enable
             data["apumd_two_side_strip"] = obj._apumd_force_two_side_strip
+        if getattr(obj, "_apumd_pad_slots", False):
+            data["apumd_pad_slots"] = True
         if obj.adam_degree_gain_raw is not None:
             data["@variables"]["degree_gain_raw"] = (
                 obj.adam_degree_gain_raw.detach().cpu().numpy()

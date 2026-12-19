@@ -1,4 +1,13 @@
 file(GLOB OP_SRC print_summary.cc comm.cc tabulate_multi_device.cc)
+
+# Keep CMake's build RPATH for the C API runtime dependency scan. On
+# Linux, prefer the CUDA wheel's own libraries over a colocated CPU build.
+if(USE_CUDA_TOOLKIT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckLinkerFlag)
+  check_linker_flag(CXX "LINKER:--disable-new-dtags" DEEPMD_HAS_NO_NEW_DTAGS)
+endif()
+add_subdirectory(kernels_cuda)
+
 option(
   DEEPMD_CUDA_PORTABLE_PTX
   "Embed a lowest-supported PTX fallback in the PyTorch CUDA operator library"
@@ -402,6 +411,10 @@ if(APPLE)
   set_target_properties(deepmd_op_pt PROPERTIES INSTALL_RPATH "@loader_path")
 else()
   set_target_properties(deepmd_op_pt PROPERTIES INSTALL_RPATH "$ORIGIN")
+endif()
+
+if(USE_CUDA_TOOLKIT AND DEEPMD_HAS_NO_NEW_DTAGS)
+  target_link_options(deepmd_op_pt PRIVATE "LINKER:--disable-new-dtags")
 endif()
 
 find_package(MPI)
