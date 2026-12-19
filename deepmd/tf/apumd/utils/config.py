@@ -1,20 +1,32 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import logging
-
 import copy
-import numpy as np
+import logging
+from collections.abc import (
+    Iterator,
+)
+from contextlib import (
+    contextmanager,
+)
+from contextvars import (
+    ContextVar,
+)
 
+import numpy as np
 from deepmd.tf.apumd.data.data import (
     APUMD_CITATION,
     APUMD_WELCOME,
     jdata_config_tmp,
     jdata_deepmd_input_tmp,
 )
-from deepmd.tf.apumd.utils.fio import (
-    FioDic,
-)
 from deepmd.tf.apumd.utils.op import (
     r2s,
+)
+from deepmd.utils.argcheck_apumd import (
+    validate_apumd_target_type_map,
+)
+
+from deepmd.tf.apumd.utils.fio import (
+    FioDic,
 )
 from deepmd.utils.apumd_version import (
     VERSION_PARAMS,
@@ -47,6 +59,15 @@ class ApumdConfig:
         self.weight = {}
         self.init_from_jdata(jdata)
 
+    @contextmanager
+    def model_build(self) -> Iterator[None]:
+        """Bind this trainer's configuration for the duration of graph construction."""
+        token = _model_config.set(self)
+        try:
+            yield
+        finally:
+            _model_config.reset(token)
+
     def init_from_jdata(self, jdata: dict = {}):
         r"""Initialize this class with `jdata` loaded from input script."""
         if not jdata:
@@ -72,14 +93,20 @@ class ApumdConfig:
             self.weight = FioDic().load(self.weight_file, {})
             self.init_config_by_version(self.version, self.sub_version)
             load_config = FioDic().load(self.config_file, self.config)
+            load_ctrl = load_config.get("ctrl") or {}
+            if "VERSION" in load_ctrl:
+                self.version = int(load_ctrl["VERSION"])
+            if "SUB_VERSION" in load_ctrl:
+                self.sub_version = int(load_ctrl["SUB_VERSION"])
+            if "MAX_NNEI" in load_ctrl:
+                self.max_nnei = int(load_ctrl["MAX_NNEI"])
             self.init_from_config(load_config)
             # if load the file, set net_size
             self.init_net_size()
 
     def apumd_jdata2verion(self, jdata):
         """
-        Select the APUMD version for the requested network dimensions.
-
+        Jdata is apumd item for input json file
         Version
             1.1.1.0 NI=128, M1=32, FittingNetNodes=128-128-128-1
             1.1.2.0 NI=256, M1=32, FittingNetNodes=128-128-128-1
@@ -90,25 +117,45 @@ class ApumdConfig:
         self.version = 0
         self.sub_version = 0
 
-        if jdata['version'] == 1:
+        if jdata["version"] == 1:
             self.version = 1
-            if jdata["max_nnei"] == 128 and jdata['fea_size'] == 32 and jdata['net_size'] == 128:
+            if (
+                jdata["max_nnei"] == 128
+                and jdata["fea_size"] == 32
+                and jdata["net_size"] == 128
+            ):
                 self.sub_version = 1
-            if jdata["max_nnei"] == 256 and jdata['fea_size'] == 32 and jdata['net_size'] == 128:
+            if (
+                jdata["max_nnei"] == 256
+                and jdata["fea_size"] == 32
+                and jdata["net_size"] == 128
+            ):
                 self.sub_version = 2
-            if jdata["max_nnei"] == 128 and jdata['fea_size'] == 64 and jdata['net_size'] == 256:
+            if (
+                jdata["max_nnei"] == 128
+                and jdata["fea_size"] == 64
+                and jdata["net_size"] == 256
+            ):
                 self.sub_version = 3
-            if jdata["max_nnei"] == 256 and jdata['fea_size'] == 64 and jdata['net_size'] == 256:
+            if (
+                jdata["max_nnei"] == 256
+                and jdata["fea_size"] == 64
+                and jdata["net_size"] == 256
+            ):
                 self.sub_version = 4
-            if jdata["max_nnei"] == 128 and jdata['fea_size'] == 64 and jdata['net_size'] == 128:
+            if (
+                jdata["max_nnei"] == 128
+                and jdata["fea_size"] == 64
+                and jdata["net_size"] == 128
+            ):
                 self.sub_version = 5
             if self.sub_version == 0:
-                log.error( "Unsupported model setting: "
-                f"max_nnei={jdata['max_nnei']}, "
-                f"fea_size={jdata['fea_size']}, "
-                f"net_size={jdata['net_size']}. "
+                log.error(
+                    "Unsupported model setting: "
+                    f"max_nnei={jdata['max_nnei']}, "
+                    f"fea_size={jdata['fea_size']}, "
+                    f"net_size={jdata['net_size']}. "
                 )
-
 
     def init_value(self):
         r"""Initialize member with dict."""
@@ -143,10 +190,10 @@ class ApumdConfig:
 
     def init_from_config(self, jdata):
         r"""Initialize member element one by one."""
+        validate_apumd_target_type_map((jdata.get("dpin") or {}).get("type_map"))
         if "ctrl" in jdata.keys():
             self.init_config_by_version(
-                jdata["ctrl"]["VERSION"],
-                jdata["ctrl"]["SUB_VERSION"]
+                jdata["ctrl"]["VERSION"], jdata["ctrl"]["SUB_VERSION"]
             )
         self.config = FioDic().update(jdata, self.config)
         self.config["dscp"] = self.init_dscp(self.config["dscp"], self.config)
@@ -174,6 +221,7 @@ class ApumdConfig:
 
     def init_from_deepmd_input(self, jdata):
         r"""Initialize members with input script of deepmd."""
+        validate_apumd_target_type_map(jdata.get("type_map"))
         fioObj = FioDic()
         self.config["dscp"] = fioObj.update(jdata["descriptor"], self.config["dscp"])
         self.config["fitn"] = fioObj.update(jdata["fitting_net"], self.config["fitn"])
@@ -194,7 +242,9 @@ class ApumdConfig:
         # embedding
         jdata["SEL"] = jdata["sel"]
         if jdata["sel"] > self.max_nnei:
-            log.error(f"The sel ({jdata['sel']}) cannot be greater than the max_nnei ({self.max_nnei})")
+            log.error(
+                f"The sel ({jdata['sel']}) cannot be greater than the max_nnei ({self.max_nnei})"
+            )
             raise SystemExit(1)
         jdata["NNODE_FEAS"] = [1] + jdata["neuron"]
         jdata["nlayer_fea"] = len(jdata["neuron"])
@@ -237,6 +287,8 @@ class ApumdConfig:
 
     def init_nbit(self, jdata: dict, jdata_parent: dict = {}) -> dict:
         r"""Initialize members about quantification precision."""
+        # Validate both size fields even though NaX sets the list width.
+        _ = jdata_parent["size"]["Na"]
         NaX = jdata_parent["size"]["NaX"]
         ntype_max = jdata_parent["dscp"]["ntype_max"]
         NSEL = jdata_parent["ctrl"]["NSEL"]
@@ -266,12 +318,12 @@ class ApumdConfig:
         r"""Set the number of type."""
         self.dscp["ntype"] = ntype
         self.config["dscp"]["ntype"] = ntype
-        apumd_cfg.save()
+        self.save()
 
     def get_s_range(self, davg, dstd):
         r"""Get the range of switch function."""
-        rmin = apumd_cfg.dscp["rcut_smth"]
-        rmax = apumd_cfg.dscp["rcut"]
+        rmin = self.dscp["rcut_smth"]
+        rmax = self.dscp["rcut"]
         ntype = self.dscp["ntype"]
         dmin = self.dscp["dmin"]
         s0 = r2s(dmin, rmin, rmax)
@@ -281,7 +333,7 @@ class ApumdConfig:
         smax = np.max(smax_)
         self.dscp["smin"] = smin
         self.dscp["smax"] = smax
-        apumd_cfg.save()
+        self.save()
         # check
         log.info(f"the range of s is [{smin}, {smax}]")
         if smax - smin > 32.0:
@@ -437,5 +489,22 @@ class ApumdConfig:
         jdata2 = jdata
         return jdata1, jdata2
 
-# global configuration for apumd
+
+# Model construction must not inherit the settings used to pack a device file.
+_model_config: ContextVar[ApumdConfig] = ContextVar(
+    "tf_apumd_model_config", default=ApumdConfig({})
+)
+
+
+def get_model_config() -> ApumdConfig:
+    """Return the current trainer's settings or the disabled model default."""
+    return _model_config.get()
+
+
+# The standalone normalization, map and wrap commands share this export state.
 apumd_cfg = ApumdConfig(jdata_deepmd_input_tmp["apumd"])
+
+
+def get_device_config() -> ApumdConfig:
+    """Use the trainer's settings for a graph or the explicit APUMD command's settings."""
+    return _model_config.get(apumd_cfg)

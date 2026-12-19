@@ -10,9 +10,8 @@ from deepmd.tf.env import (
     tf,
 )
 
-#
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    get_device_config,
 )
 from deepmd.tf.apumd.utils.weight import (
     get_normalize,
@@ -31,14 +30,15 @@ def build_davg_dstd():
     r"""Get the davg and dstd from the dictionary apumd_cfg.
     The davg and dstd have been obtained by training CNN.
     """
+    apumd_cfg = get_device_config()
     davg, dstd = get_normalize(apumd_cfg.weight)
     return davg, dstd
 
 
 def check_switch_range(davg, dstd) -> None:
     r"""Check the range of switch, let it in range [-2, 14]."""
+    apumd_cfg = get_device_config()
     rmin = apumd_cfg.dscp["rcut_smth"]
-    #
     namelist = [n.name for n in tf.get_default_graph().as_graph_def().node]
     if "train_attr/min_nbor_dist" in namelist:
         min_dist = get_tensor_by_name_from_graph(
@@ -66,6 +66,7 @@ def check_switch_range(davg, dstd) -> None:
 
 def build_op_descriptor():
     r"""Replace se_a.py/DescrptSeA/build."""
+    apumd_cfg = get_device_config()
     if apumd_cfg.quantize_descriptor:
         return op_module.prod_env_mat_a_nvnmd_quantize
     else:
@@ -77,6 +78,7 @@ def descrpt2r4(inputs, natoms):
     where :math:`r_{ji} = (x_{ji}, y_{ji}, z_{ji})` and
     :math:`r'_{ji} = (s_{ji}, \frac{s_{ji} x_{ji}}{r_{ji}}, \frac{s_{ji} y_{ji}}{r_{ji}}, \frac{s_{ji} z_{ji}}{r_{ji}})`.
     """
+    apumd_cfg = get_device_config()
     ntypes = apumd_cfg.dscp["ntype"]
     NIDP = apumd_cfg.dscp["NIDP"]
     ndescrpt = NIDP * 4
@@ -103,7 +105,6 @@ def descrpt2r4(inputs, natoms):
         s = []
         h = []
         for type_i in range(ntypes):
-            type_input = 0
             u_i = tf.slice(u, [0, start_index * NIDP], [-1, natoms[2 + type_i] * NIDP])
             u_i = tf.reshape(u_i, [-1, 1])
             # s
@@ -185,12 +186,11 @@ def filter_lower_R42GR(
     embedding_net_variables,
 ):
     r"""Replace se_a.py/DescrptSeA/_filter_lower."""
+    apumd_cfg = get_device_config()
     shape_i = inputs_i.get_shape().as_list()
     inputs_reshape = tf.reshape(inputs_i, [-1, 4])
     natom = tf.shape(inputs_i)[0]
     M1 = apumd_cfg.dscp["M1"]
-
-    type_input = 0 if (type_input < 0) else type_input
 
     if apumd_cfg.quantize_descriptor:
         # copy
@@ -271,6 +271,7 @@ def filter_lower_R42GR(
 
 def filter_GR2D(xyz_scatter_1):
     r"""Replace se_a.py/_filter."""
+    apumd_cfg = get_device_config()
     NIX = apumd_cfg.dscp["NIX"]
     M1 = apumd_cfg.dscp["M1"]
     M2 = apumd_cfg.dscp["M2"]
@@ -301,7 +302,6 @@ def filter_GR2D(xyz_scatter_1):
         result = tf.ensure_shape(result, [None, M1, M1])
         # D': natom x (outputs_size x outputs_size_2)
         result = tf.reshape(result, [-1, M1 * M1])
-        #
         index_subset = []
         for ii in range(M1):
             for jj in range(ii, ii + M2):
@@ -331,7 +331,6 @@ def filter_GR2D(xyz_scatter_1):
         # natom x (outputs_size x outputs_size_2)
         # result = tf.reshape(result, [-1, outputs_size_2 * outputs_size[-1]])
         result = tf.reshape(result, [-1, M1 * M1])
-        #
         index_subset = []
         for ii in range(M1):
             for jj in range(ii, ii + M2):

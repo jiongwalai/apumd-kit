@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from contextlib import (
+    ExitStack,
+)
 from typing import (
     Any,
 )
@@ -22,7 +25,6 @@ from deepmd.pt.utils.nlist import (
 from ...consistent.common import (
     parameterized,
 )
-
 
 def eval_pt_descriptor(
     pt_obj: Any, natoms, coords, atype, box, mixed_types: bool = False
@@ -80,6 +82,9 @@ def eval_pt_descriptor_with_gradient(
 @parameterized(("float32", "float64"), (True, False), (1, 2, 3, 4))
 class TestDescriptorSeAtten(unittest.TestCase):
     def setUp(self) -> None:
+        devices = ExitStack()
+        self.addCleanup(devices.close)
+        devices.enter_context(torch.device("cpu"))
         (self.dtype, self.type_one_side, self.lmax) = self.param
         if self.dtype == "float32":
             self.atol = 1e-5
@@ -237,6 +242,52 @@ class TestDescriptorSeAtten(unittest.TestCase):
             atol=self.atol,
             rtol=self.atol,
         )
+
+    def test_apumd_two_side_strip_compression(self) -> None:
+        if (self.dtype, self.type_one_side, self.lmax) != ("float64", True, 1):
+            self.skipTest("A single APUMD representative is sufficient.")
+
+        descriptor = DescrptDPA1(
+            self.rcut,
+            self.rcut_smth,
+            self.sel,
+            self.ntypes,
+            self.neuron,
+            self.axis_neuron,
+            8,
+            attn=8,
+            attn_layer=0,
+            seed=self.seed,
+            precision=self.dtype,
+            type_one_side=True,
+            tebd_input_mode="strip",
+            apumd_enable=True,
+            apumd_two_side_strip=True,
+        )
+        dense = eval_pt_descriptor(
+            descriptor,
+            self.natoms,
+            self.coords,
+            self.atype,
+            self.box,
+        )
+        serialized = descriptor.serialize()
+        self.assertTrue(serialized["apumd_enable"])
+        self.assertTrue(serialized["apumd_two_side_strip"])
+
+        descriptor.enable_compression(0.5)
+        compressed = eval_pt_descriptor(
+            descriptor,
+            self.natoms,
+            self.coords,
+            self.atype,
+            self.box,
+        )
+        self.assertEqual(
+            descriptor.se_atten.type_embd_data.shape[0],
+            (self.ntypes + 1) ** 2,
+        )
+        torch.testing.assert_close(compressed, dense, atol=self.atol, rtol=self.atol)
 
 
 if __name__ == "__main__":

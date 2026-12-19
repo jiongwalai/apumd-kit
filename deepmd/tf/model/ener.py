@@ -130,7 +130,7 @@ class EnerModel(StandardModel):
         data_stat_nbatch: int = 10,
         data_stat_protect: float = 1e-2,
         use_srtab: str | None = None,
-        smin_alpha: float | None = None,
+        smin_alpha: float | None = 0.1,
         sw_rmin: float | None = None,
         sw_rmax: float | None = None,
         srtab_add_bias: bool = True,
@@ -161,7 +161,7 @@ class EnerModel(StandardModel):
         self.srtab_name = use_srtab
         if self.srtab_name is not None:
             self.srtab = PairTab(self.srtab_name, rcut=self.get_rcut())
-            self.smin_alpha = smin_alpha
+            self.smin_alpha = 0.1 if smin_alpha is None else smin_alpha
             self.sw_rmin = sw_rmin
             self.sw_rmax = sw_rmax
             self.srtab_add_bias = srtab_add_bias

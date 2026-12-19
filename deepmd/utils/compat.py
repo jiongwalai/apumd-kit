@@ -379,6 +379,24 @@ def deprecate_numb_test(
     return jdata
 
 
+def update_deepmd_input_for_compression(
+    jdata: dict[str, Any],
+    warning: bool = True,
+) -> dict[str, Any]:
+    """Normalize a training script used to recompute compression statistics.
+
+    Raw APUMD inputs are allowed to derive their ``model`` block at runtime,
+    so they can legitimately contain only the ``apumd`` and ``training``
+    sections.  The legacy input detector otherwise treats such a script as a
+    v0.x input and expects the unrelated ``use_smooth`` field.
+    """
+    if "model" not in jdata and "apumd" in jdata:
+        type_map = (jdata.get("apumd") or {}).get("type_map") or []
+        jdata["model"] = {"type_map": list(type_map)}
+        return jdata
+    return update_deepmd_input(jdata, warning=warning)
+
+
 def migrate_training_warmup(
     jdata: dict[str, Any], warning: bool = True
 ) -> dict[str, Any]:

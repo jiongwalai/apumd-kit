@@ -355,6 +355,12 @@ def main_parser() -> argparse.ArgumentParser:
         help="(Supported backend: TensorFlow) the name of weight file (.npy), if set, save the model's weight into the file",
     )
     parser_frz.add_argument(
+        "--apumd-weight",
+        type=str,
+        default=None,
+        help="(Supported backend: TensorFlow) the name of weight file (.npy), if set, save the model's weight into the file",
+    )
+    parser_frz.add_argument(
         "--task",
         "--head",
         "--model-branch",
@@ -1083,6 +1089,187 @@ def main_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip calculating neighbor statistics. Sel checking, automatic sel, and model compression will be disabled.",
     )
+    # * train apumd script ******************************************************************
+    parser_train_apumd = subparsers.add_parser(
+        "train-apumd",
+        parents=[parser_log],
+        help="(Supported backend: TensorFlow, PyTorch, PyTorch-Exportable) "
+        "train apumd model",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog=textwrap.dedent(
+            """\
+        examples:
+            dp train-apumd input.json
+            dp train-apumd input.json --restart model.ckpt
+            dp train-apumd input.json --init-model model.ckpt
+        """
+        ),
+    )
+    parser_train_apumd.add_argument(
+        "INPUT", help="the input parameter file in json format"
+    )
+    parser_train_apumd.add_argument(
+        "-i",
+        "--init-model",
+        type=str,
+        default=None,
+        help="Initialize the model by the provided path prefix of checkpoint files.",
+    )
+    parser_train_apumd.add_argument(
+        "-r",
+        "--restart",
+        type=str,
+        default=None,
+        help="Restart the training from the provided path prefix of checkpoint files.",
+    )
+    parser_train_apumd.add_argument(
+        "-s",
+        "--step",
+        type=str,
+        default="all",
+        choices=["all", "s1", "s2"],
+        help="(Supported backend: PyTorch) training/export stage to run: "
+        "s1 = CNN train + freeze + weight + mapt + wrap, "
+        "s2 = QNN fine-tune (only with qnn_numb_steps > 0), all = both.",
+    )
+    parser_train_apumd.add_argument(
+        "-t",
+        "--finetune",
+        type=str,
+        default=None,
+        help="Initialize from a training checkpoint. For PyTorch, use a .pt "
+        "file or a .pt2 package prepared with attach-finetune-state.",
+    )
+    parser_train_apumd.add_argument(
+        "--force-load",
+        dest="force_load",
+        action="store_true",
+        default=False,
+        help="(Supported backend: PyTorch) force loading the pretrained model "
+        "for finetune/resume, ignoring mismatched keys and re-initializing "
+        "missing ones.",
+    )
+    parser_train_apumd.add_argument(
+        "--export",
+        type=str,
+        default=None,
+        choices=["all", "pt", "tf"],
+        help="(Supported backend: PyTorch) export artifacts to produce: "
+        "all/pt produce the device package with PT wrap; tf is not available.",
+    )
+    parser_train_apumd.add_argument(
+        "--pretrained-cache-dir",
+        type=str,
+        default=None,
+        help="(Supported backend: PyTorch) directory of cached pretrained weights.",
+    )
+    parser_train_apumd.add_argument(
+        "--offline",
+        action="store_true",
+        help="(Supported backend: PyTorch) never access the network while training.",
+    )
+
+    parser_attach = subparsers.add_parser(
+        "attach-finetune-state",
+        parents=[parser_log],
+        help="(Supported backend: PyTorch) attach model weights to a .pt2 package",
+    )
+    parser_attach.add_argument(
+        "-c", "--ckpt", required=True, help="Matching training checkpoint (.pt)."
+    )
+    parser_attach.add_argument(
+        "-m", "--model", required=True, help="Compiled deployment package (.pt2)."
+    )
+    parser_attach.add_argument(
+        "-o",
+        "--output",
+        help="Output .pt2 path. Defaults to updating the model in place.",
+    )
+
+    # * mapt script ******************************************************************
+    parser_mapt = subparsers.add_parser(
+        "mapt",
+        parents=[parser_log],
+        help="(Supported backend: TensorFlow, PyTorch) build mapping table of embeddingNet",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog=textwrap.dedent(
+            """\
+        examples:
+            dp mapt -c config.npy -w weight.npy -m map.npy
+        """
+        ),
+    )
+    parser_mapt.add_argument(
+        "-c",
+        "--apumd_config",
+        type=str,
+        default="config.npy",
+        help="configuration file",
+    )
+    parser_mapt.add_argument(
+        "-w",
+        "--apumd_weight",
+        type=str,
+        default="weight.npy",
+        help="weight file",
+    )
+    parser_mapt.add_argument(
+        "-m",
+        "--apumd_map",
+        type=str,
+        default="map.npy",
+        help="output mapping table file",
+    )
+    parser_mapt.add_argument(
+        "--force-srange",
+        action="store_true",
+        help="(Supported backend: PyTorch) recompute smin/smax from the weight "
+        "statistics even when config.npy already carries a stored range "
+        "(e.g. after changing rcut_smth/dmin by hand); the recomputed values "
+        "are written back to the config",
+    )
+
+    # * wrap script ******************************************************************
+    parser_wrap = subparsers.add_parser(
+        "wrap",
+        parents=[parser_log],
+        help="(Supported backend: TensorFlow, PyTorch) build model file for apumd device",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog=textwrap.dedent(
+            """\
+        examples:
+            dp wrap -c config.npy -w weight.npy -m map.npy -o model.pb
+        """
+        ),
+    )
+    parser_wrap.add_argument(
+        "-c",
+        "--apumd_config",
+        type=str,
+        default="config.npy",
+        help="configuration file",
+    )
+    parser_wrap.add_argument(
+        "-w",
+        "--apumd_weight",
+        type=str,
+        default="weight.npy",
+        help="weight file",
+    )
+    parser_wrap.add_argument(
+        "-m",
+        "--apumd_map",
+        type=str,
+        default="map.npy",
+        help="mapping table file",
+    )
+    parser_wrap.add_argument(
+        "-o",
+        "--apumd_model",
+        type=str,
+        default="model.pb",
+        help="output model file for apumd device",
+    )
 
     # gui
     parser_gui = subparsers.add_parser(
@@ -1118,6 +1305,7 @@ def main_parser() -> argparse.ArgumentParser:
         examples:
             dp convert-backend model.pb model.pth
             dp convert-backend model.pb model.dp
+            dp convert-backend model.pte model.pth --lower-kind auto
         """
         ),
     )
@@ -1131,6 +1319,16 @@ def main_parser() -> argparse.ArgumentParser:
         "This adds ~2.5x inference cost but is required for "
         "LAMMPS compute/atom virial output. "
         "Ignored (with a warning) for other output backends.",
+    )
+    parser_convert_backend.add_argument(
+        "--lower-kind",
+        choices=["preserve", "auto"],
+        default="preserve",
+        help="What to do with the neighbor input kind of the source model. "
+        "'preserve' requires the output backend to keep it and rejects "
+        "conversions that cannot. 'auto' lets the output backend select its "
+        "own lower, which turns a graph-lowered .pte/.pt2 into a .pth; "
+        "compare both artifacts on representative frames.",
     )
 
     # * show model ******************************************************************
@@ -1255,6 +1453,40 @@ def main(args: list[str] | None = None) -> None:
     if args.backend not in BACKEND_TABLE:
         raise ValueError(f"Unknown backend {args.backend}")
 
+    if (
+        args.command == "attach-finetune-state"
+        and BACKEND_TABLE[args.backend] != "pytorch"
+    ):
+        raise ValueError("attach-finetune-state requires the PyTorch backend (--pt).")
+
+    # PyTorch-only train-apumd options: reject them for other backends instead
+    # of letting **kwargs swallow them silently.  The PyTorch-Exportable
+    # (pt_expt) backend supports the common subset (init-model/restart/step/
+    # finetune); the remaining options are PT-backend specific.
+    _PT_ONLY_TRAIN_APUMD = (
+        "finetune",
+        "export",
+        "pretrained_cache_dir",
+        "offline",
+        "force_load",
+    )
+    if args.command == "train-apumd" and BACKEND_TABLE[args.backend] != "pytorch":
+        _pt_expt_allowed = (
+            ("finetune",) if BACKEND_TABLE[args.backend] == "pytorch-exportable" else ()
+        )
+        _used = [
+            opt
+            for opt in _PT_ONLY_TRAIN_APUMD
+            if opt not in _pt_expt_allowed
+            and getattr(args, opt, None) not in (None, False)
+        ]
+        if _used:
+            raise ValueError(
+                "These train-apumd options are only supported by the PyTorch "
+                f"backend: {', '.join('--' + o.replace('_', '-') for o in _used)} "
+                f"(current backend: {args.backend})."
+            )
+
     if args.command in (
         "test",
         "eval-desc",
@@ -1276,6 +1508,10 @@ def main(args: list[str] | None = None) -> None:
         "compress",
         "convert-from",
         "train-nvnmd",
+        "train-apumd",
+        "attach-finetune-state",
+        "mapt",
+        "wrap",
         "change-bias",
         "moe-merge",
     ):

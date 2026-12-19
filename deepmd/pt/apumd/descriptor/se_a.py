@@ -56,7 +56,7 @@ def _dump_npz_once(tag: str, **arrays: torch.Tensor) -> None:
 
 
 def descrpt2r4_pt(inputs: torch.Tensor, natoms: torch.Tensor) -> torch.Tensor:
-    ntype = apumd_cfg.dscp["ntype"]
+    _ = apumd_cfg.dscp["ntype"]
     nidp = apumd_cfg.dscp["NIDP"]
     ndescrpt = nidp * 4
     x = inputs.reshape(-1, 4)

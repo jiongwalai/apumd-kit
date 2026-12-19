@@ -42,4 +42,3 @@ This document freezes the PT-side operator contracts before integration.
 - `tanh4_flt_apumd(x) -> y`
   - Input/output: same shape
   - Forward follows C++ quantized path (`xhi/xlo/xxhi` + output quantization)
-

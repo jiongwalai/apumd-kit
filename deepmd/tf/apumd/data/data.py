@@ -1,5 +1,3 @@
-import copy
-
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 jdata_sys = {"debug": False}
@@ -46,7 +44,7 @@ jdata_config_tmp = {
         "nlayer_fit": "len(neuron)+1",
         "NLAYER": "nlayer_fit",
         "NTAVC": 8,
-        "numb_fparam":0,
+        "numb_fparam": 0,
     },
     # other input for generate input file
     "dpin": {"type_map": []},
@@ -73,7 +71,7 @@ jdata_config_tmp = {
         "NSADV": "NSTDM+1",
         "VERSION": 1,
         "SUB_VERSION": 1,
-        "PATCH_VERSION": 0
+        "PATCH_VERSION": 0,
     },
     "nbit": {
         # general
@@ -146,24 +144,24 @@ jdata_deepmd_input_tmp = {
             "attn_mask": False,
         },
         "fitting_net": {
-            "seed": 1, 
-            "neuron": [128, 128, 128], 
+            "seed": 1,
+            "neuron": [128, 128, 128],
             "activation_function": "tanh4",
             "resnet_dt": False,
-            "numb_fparam":0
+            "numb_fparam": 0,
         },
     },
     "apumd": {
         "version": 1,
-        "max_nnei": 128, # 128 or 256
-        "fea_size": 32, # 32 or 64
-        "net_size": 128, # 128 or 256
+        "max_nnei": 128,  # 128 or 256
+        "fea_size": 32,  # 32 or 64
+        "net_size": 128,  # 128 or 256
         "config_file": "none",
         "weight_file": "none",
         "map_file": "none",
-        "numb_fparam":0,
+        "numb_fparam": 0,
         "enable": False,
-        "seed":[1, 1],
+        "seed": [1, 1],
         "restore_descriptor": False,
         "restore_fitting_net": False,
         "quantize_descriptor": False,

@@ -5,28 +5,30 @@ import logging
 
 import numpy as np
 import torch
-
 from deepmd.pt.apumd.data.data import (
     jdata_deepmd_input,
-    jdata_deepmd_input_v1_ni256,
-    jdata_sys,
-)
-from deepmd.pt.apumd.utils.config import (
-    apumd_cfg,
 )
 from deepmd.pt.apumd.utils.encode import (
     Encode,
 )
-from deepmd.pt.apumd.utils.fio import (
-    FioBin,
-    FioTxt,
-)
 from deepmd.pt.apumd.utils.network import (
     map_flt_apumd,
+)
+from deepmd.pt.apumd.utils.pack import (
+    wrap_dat,
+    wrap_dat_extend,
+    wrap_fparam,
 )
 from deepmd.pt.apumd.utils.weight import (
     get_fitnet_weight,
     get_type_weight,
+)
+
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
+)
+from deepmd.pt.apumd.utils.fio import (
+    FioBin,
 )
 
 log = logging.getLogger(__name__)
@@ -44,10 +46,19 @@ class Wrap:
         self.model_file = model_file
 
         loc_config = np.load(config_file, allow_pickle=True)
-        loc_version = int(loc_config[0].get("ctrl", {}).get("VERSION", 0))
-        loc_nstdm = int(loc_config[0].get("ctrl", {}).get("NSTDM", 32))
+        loc_ctrl = loc_config[0].get("ctrl", {})
+        loc_version = int(loc_ctrl.get("VERSION", 0))
+        loc_sub_version = int(loc_ctrl.get("SUB_VERSION", 0))
+        loc_nstdm = int(loc_ctrl.get("NSTDM", 32))
+        loc_fitn = loc_config[0].get("fitn", {})
         if loc_version == 1:
-            jdata = jdata_deepmd_input_v1_ni256["apumd"].copy()
+            # TF reads the preset from the config file itself
+            # (``tf/apumd/entrypoints/wrap.py:81``: ``init_config_by_version``
+            # before reading ``jdata_deepmd_input``), so the template already
+            # carries the matching max_nnei/fea_size/net_size.  Deriving it from
+            # NSTDM instead only ever worked for 1.1.1.0 and 1.1.2.0.
+            apumd_cfg.init_config_by_version(loc_version, loc_sub_version)
+            jdata = apumd_cfg.jdata_deepmd_input["apumd"].copy()
         else:
             jdata = jdata_deepmd_input["apumd"].copy()
         jdata["device"] = "vu13p" if loc_nstdm == 32 else 64
@@ -55,8 +66,23 @@ class Wrap:
         jdata["weight_file"] = weight_file
         jdata["map_file"] = map_file
         jdata["enable"] = True
+        # TF derives both from the loaded config (init_net_size / init_fitn), so
+        # the fparam segment length follows config.npy and not a CLI default.
+        jdata["numb_fparam"] = int(loc_fitn.get("numb_fparam", 0) or 0)
+        _neuron = loc_fitn.get("neuron", None)
+        if _neuron:
+            jdata["net_size"] = int(_neuron[0])
 
         apumd_cfg.init_from_jdata(jdata)
+        # init_from_jdata re-derives dscp from the template, which resets
+        # ``dscp.ntype``; restore it like the mapt entrypoint does (dpin
+        # fallback for older exports without dscp.ntype).
+        _ntype = apumd_cfg.dscp.get("ntype")
+        if _ntype is None:
+            _ntype_map = apumd_cfg.dpin.get("type_map") or []
+            _ntype = len(_ntype_map) if _ntype_map else None
+        if _ntype is not None:
+            apumd_cfg.set_ntype(int(_ntype))
         self._cfg_u2s = torch.tensor(
             np.array([np.float64(v) for vs in apumd_cfg.map["cfg_u2s"] for v in vs]),
             dtype=torch.float64,
@@ -100,6 +126,16 @@ class Wrap:
         return y.reshape(-1).detach().cpu().numpy()
 
     def wrap(self) -> None:
+        r"""Pack config/weight/map into the device binary ``model.pb``.
+
+        The segment order, the extension block and ``size.NH_DATA`` /
+        ``size.NW_DATA`` follow the frozen TF implementation byte by byte.
+        """
+        if apumd_cfg.version != 1:
+            raise ValueError(
+                "APUMD device package generation only supports VERSION=1 "
+                f"(got {apumd_cfg.version})"
+            )
         e = Encode()
         bcfg = self.wrap_dscp()
         hcfg = e.bin2hex(e.split_bin(bcfg, 72))
@@ -115,29 +151,22 @@ class Wrap:
         hfea = e.bin2hex(bfea)
         hgra = e.bin2hex(bgra)
 
-        if apumd_cfg.version == 1:
-            bstd, bgtt, bavc = self.wrap_lut()
-            hstd = e.bin2hex(bstd)
-            hgtt = e.bin2hex(bgtt)
-            havc = e.bin2hex(bavc)
+        bstd, bgtt, bavc = self.wrap_lut()
+        hstd = e.bin2hex(bstd)
+        hgtt = e.bin2hex(bgtt)
+        havc = e.bin2hex(bavc)
 
-        nbit = 32
+        # fparam extension segment (kept out of size.NH_DATA / size.NW_DATA)
+        hfpa = e.bin2hex(self.wrap_fparam())
+
         keys = "cfg fps bps swt dsw std fea gra gtt avc".split()
         datas = [hcfg, hfps, hbps, hswt, hdsw, hstd, hfea, hgra, hgtt, havc]
         nhs = []
         nws = []
         for ii, d in enumerate(datas):
-            k = keys[ii]
-            h = len(d)
-            w = len(d[0])
-            w4 = w * 4
+            h, w, d = wrap_dat(d, keys[ii])
             nhs.append(h)
             nws.append(w)
-            w_full = int(np.ceil(w4 / nbit) * nbit)
-            d = e.extend_hex(d, w_full)
-            if jdata_sys.get("debug", False):
-                log.info("%s: %d x %d bit", k, h, w * 4)
-                FioTxt().save(f"apumd/wrap/h{k}.txt", d)
             datas[ii] = d
         apumd_cfg.size["NH_DATA"] = nhs
         apumd_cfg.size["NW_DATA"] = nws
@@ -146,8 +175,25 @@ class Wrap:
         hs = [*head]
         for d in datas:
             hs.extend(d)
+        hs.extend(wrap_dat_extend(hfpa, "fparam", apumd_cfg.nbit))
         FioBin().save(self.model_file, hs)
         log.info("APUMD: finish wrapping model file")
+
+    def wrap_dat(self, d, k=""):
+        r"""Pad a hex block to full 32-bit rows (TF ``Wrap.wrap_dat``)."""
+        return wrap_dat(d, k)
+
+    def wrap_dat_extend(self, d, k):
+        r"""Append the ``[id, height, width]`` header of an extension segment."""
+        return wrap_dat_extend(d, k, apumd_cfg.nbit)
+
+    def wrap_fparam(self):
+        r"""Encode the fparam extension segment (TF ``Wrap.wrap_fparam``)."""
+        return wrap_fparam(
+            getattr(apumd_cfg, "numb_fparam", 0),
+            getattr(apumd_cfg, "net_size", 128),
+            apumd_cfg.weight,
+        )
 
     def wrap_head(self, nhs, nws):
         nbit = apumd_cfg.nbit
@@ -157,7 +203,7 @@ class Wrap:
         weight = apumd_cfg.weight
         VERSION = ctrl.get("VERSION", apumd_cfg.version)
         SUB_VERSION = ctrl.get("SUB_VERSION", 0)
-        MAX_NNEI = ctrl.get("MAX_NNEI", dscp.get("NIDP", dscp.get("NIX", 0)))
+        PATCH_VERSION = ctrl.get("PATCH_VERSION", 0)
         nhead = 128
         NBIT_MODEL_HEAD = nbit["NBIT_MODEL_HEAD"]
         NBIT_FIXD_FL = nbit["NBIT_FIXD_FL"]
@@ -167,7 +213,8 @@ class Wrap:
 
         bs = ""
         e = Encode()
-        vv = VERSION + 256 * SUB_VERSION + 256 * 256 * MAX_NNEI
+        # version word: TF packs VERSION | SUB_VERSION << 8 | PATCH_VERSION << 16
+        vv = VERSION + 256 * SUB_VERSION + 256 * 256 * PATCH_VERSION
         bs = e.dec2bin(vv, NBIT_MODEL_HEAD)[0] + bs
         bs = e.dec2bin(nhead, NBIT_MODEL_HEAD)[0] + bs
         for n in nhs:
@@ -219,27 +266,25 @@ class Wrap:
         if apumd_cfg.version == 1:
             NBIT_IDX_S2G = nbit["NBIT_IDX_S2G"]
             NBIT_FLTE = nbit["NBIT_FLTE"]
-            NBIT_NSTEP = nbit.get("NBIT_NSTEP", 8)
             NIX = dscp["NIX"]
             x_st, _x_ed, x_dt, _N0, _N1 = mapt["cfg_s2g"][0]
             shift_idx_s2g = int(np.round(-x_st / x_dt))
             bs = e.dec2bin(shift_idx_s2g, NBIT_IDX_S2G)[0] + bs
             ln2_NIX = -int(np.log2(NIX))
             bs = e.dec2bin(ln2_NIX, NBIT_FLTE, signed=True)[0] + bs
-            nstep = dscp.get("NSTEP", 32)
-            bs = e.dec2bin(nstep, NBIT_NSTEP)[0] + bs
+            # TF writes only these two fields for version 1; the extra NSTEP
+            # field must not be emitted or the device header drifts.
         return bs
 
     def wrap_fitn(self):
-        dscp = apumd_cfg.dscp
+        _ = apumd_cfg.dscp
         fitn = apumd_cfg.fitn
         weight = apumd_cfg.weight
         nbit = apumd_cfg.nbit
         ctrl = apumd_cfg.ctrl
 
-        if apumd_cfg.version == 1:
-            ntype = 1
-            ntype_max = 1
+        ntype = 1
+        ntype_max = 1
 
         nlayer_fit = fitn["nlayer_fit"]
         NNODE_FITS = fitn["NNODE_FITS"]
@@ -322,7 +367,7 @@ class Wrap:
                         for rr in range(nrs)
                         for cc in range(nc)
                     ]
-                    bbp += [bdr[ll][tt][sc * ncs + cc] for cc in range(ncs)]
+                    bbp += [bdr[ll][tt][sr * nrs + rr] for rr in range(nrs)]
                     bbp += [bb[ll][tt][sc * ncs + cc] for cc in range(ncs)]
             bfps.append("".join(bfp[::-1]))
             bbps.append("".join(bbp[::-1]))
@@ -363,6 +408,11 @@ class Wrap:
         return NRs, NCs, WRs, WCs
 
     def wrap_map(self):
+        if apumd_cfg.version != 1:
+            raise ValueError(
+                "APUMD device package generation only supports VERSION=1 "
+                f"(got {apumd_cfg.version})"
+            )
         dscp = apumd_cfg.dscp
         maps = apumd_cfg.map
         nbit = apumd_cfg.nbit
@@ -371,9 +421,8 @@ class Wrap:
         NBIT_FLTE = nbit["NBIT_FLTE"]
         NBIT_FLTF = nbit["NBIT_FLTF"]
 
-        if apumd_cfg.version == 1:
-            ntype = 1
-            ntype_max = 1
+        ntype = 1
+        ntype_max = 1
 
         e = Encode()
         swts = []

@@ -1,16 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
 import logging
-from typing import (
-    Optional,
-)
 
 import numpy as np
 
-from deepmd.tf.env import (
-    op_module,
-    tf,
-)
 from deepmd.tf.apumd.data.data import (
     jdata_sys,
 )
@@ -24,15 +17,9 @@ from deepmd.tf.apumd.utils.fio import (
     FioBin,
     FioTxt,
 )
-from deepmd.tf.apumd.utils.network import (
-    get_sess,
-)
 from deepmd.tf.apumd.utils.weight import (
     get_fitnet_weight,
     get_type_weight,
-)
-from deepmd.tf.utils.sess import (
-    run_sess,
 )
 
 log = logging.getLogger(__name__)
@@ -77,9 +64,9 @@ class Wrap:
         self.map_file = map_file
         self.model_file = model_file
         # init according to local file
-        loc_config = np.load(config_file,allow_pickle=True)
-        loc_version = loc_config[0]['ctrl']['VERSION']
-        loc_sub_version = loc_config[0]['ctrl']['SUB_VERSION']
+        loc_config = np.load(config_file, allow_pickle=True)
+        loc_version = loc_config[0]["ctrl"]["VERSION"]
+        loc_sub_version = loc_config[0]["ctrl"]["SUB_VERSION"]
         apumd_cfg.init_config_by_version(loc_version, loc_sub_version)
         jdata = apumd_cfg.jdata_deepmd_input["apumd"]
         jdata["config_file"] = config_file
@@ -115,12 +102,12 @@ class Wrap:
         hstd = e.bin2hex(bstd)
         hgtt = e.bin2hex(bgtt)
         havc = e.bin2hex(bavc)
-        
+
         # fparam
         bfpa = self.wrap_fparam()
         hfpa = e.bin2hex(bfpa)
 
-        # extend data according to the number of bits per row of BRAM        
+        # extend data according to the number of bits per row of BRAM
         keys = "cfg fps bps swt dsw std fea gra gtt avc".split()
         datas = [hcfg, hfps, hbps, hswt, hdsw, hstd, hfea, hgra, hgtt, havc]
         nhs = []
@@ -141,9 +128,8 @@ class Wrap:
         hs = [*head]
         for d in datas:
             hs.extend(d)
-        
-        #
-        hs.extend(self.wrap_dat_extend(hfpa, 'fparam'))
+
+        hs.extend(self.wrap_dat_extend(hfpa, "fparam"))
 
         FioBin().save(self.model_file, hs)
         log.info("APUMD: finish wrapping model file")
@@ -151,29 +137,23 @@ class Wrap:
     def wrap_dat(self, d, k=""):
         e = Encode()
         nbit = 32
-        #
         h = len(d)
         w = len(d[0])  # nhex
         w4 = w * 4  # nbit
-        #
         w_full = np.ceil(w4 / nbit) * nbit
         d = e.extend_hex(d, w_full)
         # DEVELOP_DEBUG
         if jdata_sys["debug"]:
-            log.info("%s: %d x % d bit" % (k, h, w * 4))
-            FioTxt().save("apumd/wrap/h%s.txt" % (k), d)
+            log.info("%s: %d x % d bit", k, h, w * 4)
+            FioTxt().save(f"apumd/wrap/h{k}.txt", d)
         return h, w, d
 
     def wrap_dat_extend(self, d, k):
         nbit = apumd_cfg.nbit
         NBIT_MODEL_HEAD = nbit["NBIT_MODEL_HEAD"]
-        k2c = {
-            "fparam":1
-        }
-        #
+        k2c = {"fparam": 1}
         c = k2c[k]
         h, w, d = self.wrap_dat(d, k)
-        #
         e = Encode()
         bs = []
         bs.append(e.dec2bin(c, NBIT_MODEL_HEAD)[0])
@@ -182,7 +162,6 @@ class Wrap:
         hs = e.bin2hex(bs)
         hs.extend(d)
         return hs
-
 
     def wrap_head(self, nhs, nws):
         r"""Wrap the head information.
@@ -205,7 +184,7 @@ class Wrap:
         VERSION = ctrl["VERSION"]
         SUB_VERSION = ctrl["SUB_VERSION"]
         PATCH_VERSION = ctrl["PATCH_VERSION"]
-        MAX_NNEI = ctrl["MAX_NNEI"]
+        _ = ctrl["MAX_NNEI"]
         nhead = 128
         NBIT_MODEL_HEAD = nbit["NBIT_MODEL_HEAD"]
         NBIT_FIXD_FL = nbit["NBIT_FIXD_FL"]
@@ -290,7 +269,7 @@ class Wrap:
         w weight
         b bias
         """
-        dscp = apumd_cfg.dscp
+        _ = apumd_cfg.dscp
         fitn = apumd_cfg.fitn
         weight = apumd_cfg.weight
         nbit = apumd_cfg.nbit
@@ -302,7 +281,7 @@ class Wrap:
         nlayer_fit = fitn["nlayer_fit"]
         NNODE_FITS = fitn["NNODE_FITS"]
 
-        NBIT_FIT_DATA = nbit["NBIT_FIT_DATA"]
+        _ = nbit["NBIT_FIT_DATA"]
         NBIT_FIT_DATA_FL = nbit["NBIT_FIT_DATA_FL"]
         NBIT_FIT_WEIGHT = nbit["NBIT_FIT_WEIGHT"]
         NBIT_FIT_DISP = nbit["NBIT_FIT_DISP"]
@@ -339,7 +318,6 @@ class Wrap:
             bdc.append(bdct)
             bwr.append(bwrt)
             bwc.append(bwct)
-        #
         bfps, bbps = [], []
         numdata = 4 if NSTDM == 32 else 2
         for ss in range(NSEL):
@@ -367,7 +345,12 @@ class Wrap:
                         for rr in range(nrs)
                         for cc in range(nc)
                     ]
-                    bbp += [''.join([bdc[ll][tt][sc * ncs * 0 + cc] for cc in range(ncs)]*numdata)] # fix bug-adjust to multi data
+                    bbp += [
+                        "".join(
+                            [bdc[ll][tt][sc * ncs * 0 + cc] for cc in range(ncs)]
+                            * numdata
+                        )
+                    ]  # fix bug-adjust to multi data
                     bbp += [bb[ll][tt][sc * ncs * 0 + cc] for cc in range(ncs)]
                 else:
                     # fp
@@ -487,7 +470,6 @@ class Wrap:
             d1 = np.reshape(d[:, :, 0:2], [-1, nd * 2])
             d2 = np.reshape(d[:, :, 2:4], [-1, nd * 2])
             d = np.concatenate([d1, d2], axis=1)
-            #
             bs = e.flt2bin(d, NBIT_FLTE, NBIT_FLTF)
             bss.append(bs)
         (
@@ -501,7 +483,7 @@ class Wrap:
     def wrap_lut(self):
         r"""Wrap the LUT."""
         dscp = apumd_cfg.dscp
-        fitn = apumd_cfg.fitn
+        _ = apumd_cfg.fitn
         maps = apumd_cfg.map
         nbit = apumd_cfg.nbit
         weight = apumd_cfg.weight
@@ -511,7 +493,7 @@ class Wrap:
         ntype_max = dscp["ntype_max"]
         NBIT_FLTE = nbit["NBIT_FLTE"]
         NBIT_FLTF = nbit["NBIT_FLTF"]
-        NBIT_DATA = apumd_cfg.nbit["NBIT_FIT_DATA"]
+        _ = apumd_cfg.nbit["NBIT_FIT_DATA"]
         NBIT_WXDB = apumd_cfg.nbit["NBIT_FIT_WXDB"]
         NBIT_DATA_FL = apumd_cfg.nbit["NBIT_FIT_DATA_FL"]
 
@@ -549,7 +531,7 @@ class Wrap:
         d2 = e.qr(d2, NBIT_DATA_FL)
         bavc = e.dec2bin(d2, NBIT_WXDB, True)
         return bstd, bgtt, bavc
-    
+
     def wrap_fparam(self):
         r"""Wrap the LUT."""
         weight = apumd_cfg.weight
@@ -564,7 +546,7 @@ class Wrap:
         d_w = np.reshape(d_w, [-1])
 
         e = Encode()
-        d = [d_avg, d_istd] + [dd for dd in d_w]
+        d = [d_avg, d_istd, *list(d_w)]
         d = [np.float64(dd) for dd in d]
         bfpa = e.flt2bin_ieee(d)
 
@@ -573,10 +555,10 @@ class Wrap:
 
 def wrap(
     *,
-    apumd_config: Optional[str] = "apumd/config.npy",
-    apumd_weight: Optional[str] = "apumd/weight.npy",
-    apumd_map: Optional[str] = "apumd/map.npy",
-    apumd_model: Optional[str] = "apumd/model.pb",
+    apumd_config: str | None = "apumd/config.npy",
+    apumd_weight: str | None = "apumd/weight.npy",
+    apumd_map: str | None = "apumd/map.npy",
+    apumd_model: str | None = "apumd/model.pb",
     **kwargs,
 ) -> None:
     wrapObj = Wrap(apumd_config, apumd_weight, apumd_map, apumd_model)

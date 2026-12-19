@@ -10,7 +10,7 @@ from deepmd.tf.apumd.utils.network import one_layer as one_layer_apumd
 
 __all__ = [
     "GLOBAL_TF_FLOAT_PRECISION",
-    "tf",
     "apumd_cfg",
     "one_layer_apumd",
+    "tf",
 ]
