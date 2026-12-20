@@ -15,6 +15,7 @@ from deepmd.pt.apumd.descriptor.se_a import (
     filter_GR2D_pt,
 )
 from deepmd.pt.apumd.utils.config import (
+    ApumdConfig,
     apumd_cfg,
 )
 from deepmd.pt.apumd.utils.network import (
@@ -53,12 +54,12 @@ def _dump_npz_once(tag: str, **arrays: torch.Tensor) -> None:
     _APUMD_DUMP_DONE_TAGS.add(tag)
 
 
-def snapshot_descriptor_tables() -> DescriptorTables:
+def snapshot_descriptor_tables(cfg: ApumdConfig = apumd_cfg) -> DescriptorTables:
     """Bind the current QNN lookup data to a single descriptor instance."""
     return DescriptorTables(
-        copy.deepcopy(apumd_cfg.dscp),
-        copy.deepcopy(apumd_cfg.nbit),
-        copy.deepcopy(apumd_cfg.map),
+        copy.deepcopy(cfg.dscp),
+        copy.deepcopy(cfg.nbit),
+        copy.deepcopy(cfg.map),
     )
 
 

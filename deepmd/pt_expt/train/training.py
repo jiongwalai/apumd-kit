@@ -2074,11 +2074,10 @@ class Trainer(AbstractTrainer):
         apumd = config.get("apumd") or {}
         if apumd.get("enable") and apumd.get("quantize_descriptor"):
             from deepmd.pt_expt.apumd.model import (
-                install_qnn_descriptors,
+                install_qnn_training_hooks,
             )
 
-            for model in self.models.values():
-                install_qnn_descriptors(model)
+            install_qnn_training_hooks(self.models.values(), apumd)
 
         # Loss ----------------------------------------------------------------
         self.losses: dict[str, EnergyLoss] = {}
