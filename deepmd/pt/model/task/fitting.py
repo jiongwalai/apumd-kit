@@ -6,6 +6,9 @@ from abc import (
 from collections.abc import (
     Callable,
 )
+from functools import (
+    partial,
+)
 from typing import (
     Any,
     Optional,
@@ -551,6 +554,7 @@ class GeneralFitting(Fitting):
         # APUMD: the fitting net is always tanh4 (matches TF one_layer_apumd and
         # the FPGA hardware). Standard training keeps the requested activation.
         _fit_activation = self.activation_function
+        fitting_network = FittingNet
         if apumd_cfg.building_model:
             if _fit_activation not in (
                 APUMD_FITTING_ACTIVATION,
@@ -562,12 +566,18 @@ class GeneralFitting(Fitting):
                     "tanh4 can be packed for the device."
                 )
             _fit_activation = APUMD_FITTING_ACTIVATION
+            if apumd_cfg.quantize_fitting_net:
+                from deepmd.pt.apumd.fit.network import (
+                    QNNFittingNet,
+                )
+
+                fitting_network = partial(QNNFittingNet, numb_fparam=self.numb_fparam)
         self.filter_layers = NetworkCollection(
             1 if not self.mixed_types else 0,
             self.ntypes,
             network_type="fitting_network",
             networks=[
-                FittingNet(
+                fitting_network(
                     in_dim,
                     net_dim_out,
                     self.neuron,

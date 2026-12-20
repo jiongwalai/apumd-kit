@@ -1109,6 +1109,11 @@ def main_parser() -> argparse.ArgumentParser:
         "INPUT", help="the input parameter file in json format"
     )
     parser_train_apumd.add_argument(
+        "--skip-neighbor-stat",
+        action="store_true",
+        help="Skip neighbor statistics and selection checks in the CNN stage.",
+    )
+    parser_train_apumd.add_argument(
         "-i",
         "--init-model",
         type=str,
@@ -1471,6 +1476,8 @@ def main(args: list[str] | None = None) -> None:
         "force_load",
     )
     if args.command == "train-apumd" and BACKEND_TABLE[args.backend] != "pytorch":
+        if BACKEND_TABLE[args.backend] == "tensorflow" and args.step == "s2":
+            raise ValueError("TensorFlow train-apumd does not support --step s2.")
         _pt_expt_allowed = (
             ("finetune",) if BACKEND_TABLE[args.backend] == "pytorch-exportable" else ()
         )
