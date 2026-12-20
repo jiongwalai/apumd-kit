@@ -949,10 +949,24 @@ class Trainer:
                             for i in _random_state_dict.keys()
                             if i != "_extra_state" and f".{_model_key}." in i
                         ]
+                        # A concat checkpoint has no strip layers. Detect the
+                        # ZBL wrapper once per source branch, independently of
+                        # the individual parameter being migrated.
+                        atomic_prefix = f"model.{_model_key_from}.atomic_model."
+                        wrapped_prefix = atomic_prefix + "models.0."
+                        source_wrapped = any(
+                            key.startswith(wrapped_prefix) for key in _origin_state_dict
+                        )
                         for item_key in target_keys:
                             new_key = item_key.replace(
                                 f".{_model_key}.", f".{_model_key_from}."
                             )
+                            if not source_wrapped and new_key.startswith(
+                                wrapped_prefix
+                            ):
+                                new_key = atomic_prefix + new_key.removeprefix(
+                                    wrapped_prefix
+                                )
                             use_random_initialization = _new_fitting and (
                                 ".descriptor." not in item_key
                             )
@@ -967,12 +981,6 @@ class Trainer:
                             if migrated_value is not None:
                                 _new_state_dict[item_key] = migrated_value
                                 continue
-                            # Standard checkpoints omit the ZBL model wrapper.
-                            if (
-                                new_key not in _origin_state_dict
-                                and ".models.0." in new_key
-                            ):
-                                new_key = new_key.replace(".models.0.", ".")
                             if (
                                 not use_random_initialization
                                 and new_key not in _origin_state_dict
