@@ -182,7 +182,34 @@ DPA-1 supports both the [standard data format](../data/system.md) and the [mixed
 
 ## Model compression
 
-Model compression is supported only when there is no attention layer (`attn_layer` is 0) and `tebd_input_mode` is `strip`.
+The original geometric compression path uses `attn_layer=0` and
+`tebd_input_mode="strip"`.
+
+### PyTorch-Exportable
+
+For one-sided `concat` models, the exportable backend can tabulate the existing
+embedding network once per neighbor type. Each table takes the normalized
+radial coordinate, including the center type's statistics. The fitting network
+still receives the original center embedding when configured to do so.
+
+The `concat` path requires an enabled graph lower, `attn_layer=0`,
+`type_one_side=true`, `lmax=1`, `set_davg_zero=true` with zero means,
+`resnet_dt=false` in the descriptor, a standard environment matrix, no
+excluded type pairs, and tanh or SiLU embedding activations. It supports
+float32 and float64. Set `DP_TRITON_INFER=1` **during export** to fuse the
+per-neighbor lookup and moment reduction on a Triton-enabled GPU.
+
+```bash
+DP_TRITON_INFER=1 dp --pt-expt compress -i model.pt2 -o tabulated.pt2 -t input.json
+```
+
+The training script and data supply the minimum neighbor distance when it is
+missing from the model. Omit `-t input.json` if the distance was saved.
+The table uses the endpoint value beyond its extrapolation range. Runtime
+overflow checks are unsupported, so keep the default check frequency of
+`-1`. Validate energy, force and virial differences on representative
+structures and measure throughput on the target device. The tables can
+increase the archive size and memory footprint.
 
 ## Training example
 
