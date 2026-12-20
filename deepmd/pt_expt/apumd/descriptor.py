@@ -112,11 +112,15 @@ def quantize_forward(
     slots are ``None`` (the standard dpmodel DPA1 path also returns ``None``
     for ``g2``/``h2``).
     """
-    del type_embedding
+    from deepmd.dpmodel.utils.type_embed import (
+        take_type_embedding,
+    )
     from deepmd.pt.apumd.descriptor.se_atten import (
         descrpt2r4_pt,
         filter_GR2D_pt,
         filter_lower_R42GR_pt,
+        mask_quantized_neighbors,
+        quantized_nlist,
     )
     from deepmd.pt.model.descriptor.env_mat import (
         prod_env_mat_apumd_quantize_pt,
@@ -124,35 +128,43 @@ def quantize_forward(
 
     inner = getattr(descriptor, "se_atten", descriptor)
     nframes, nloc, nnei = nlist.shape
-    nb = nframes
     atype = atype_ext[:, :nloc]
+    centers = atype.clamp_min(0)
+    tables = descriptor._apumd_tables
+    nlist, nei_type = quantized_nlist(nlist, atype_ext)
     dmatrix, _diff, sw = prod_env_mat_apumd_quantize_pt(
         coord_ext,
         nlist,
-        atype,
+        centers,
         inner.rcut,
         inner.rcut_smth,
         protection=inner.env_protection,
     )
-    dmatrix_q, recovered_switch = descrpt2r4_pt(dmatrix, atype)
-    dmatrix_q = dmatrix_q.view(-1, nnei, 4)
-    nlist_safe = torch.where(nlist == -1, 0, nlist)
-    nei_type = torch.gather(
-        atype_ext,
-        dim=1,
-        index=nlist_safe.reshape(nb, nloc * nnei),
-    ).reshape(nb, nloc, nnei)
-    ntypes = inner.ntypes
-    nei_type = torch.where(nlist == -1, ntypes, nei_type)
+    dmatrix_q, recovered_switch = descrpt2r4_pt(dmatrix, centers, tables=tables)
+    dmatrix_q, recovered_switch = mask_quantized_neighbors(
+        dmatrix_q, recovered_switch, nlist, atype_ext
+    )
     gr = filter_lower_R42GR_pt(
         dmatrix_q.reshape(-1, nnei * 4),
-        atype.reshape(-1),
+        centers.reshape(-1),
         nei_type.reshape(-1, nnei),
         recovered_switch,
+        tables=tables,
     )
-    result, _qmat = filter_GR2D_pt(gr)
+    result, _qmat = filter_GR2D_pt(gr, tables=tables)
+    result = result.view(nframes, nloc, -1)
+    # This hook replaces the outer DPA1 call. Its type channels still feed
+    # the first fitting layer's separate type-weight product.
+    if descriptor.concat_output_tebd:
+        if type_embedding is None:
+            type_embedding = descriptor.type_embedding.call()
+        center_embedding = take_type_embedding(type_embedding, atype.reshape(-1))
+        result = torch.cat(
+            [result, center_embedding.reshape(nframes, nloc, descriptor.tebd_dim)],
+            dim=-1,
+        )
     return (
-        result.view(nframes, nloc, -1),
+        result,
         None,
         None,
         None,

@@ -12,12 +12,9 @@ Pipeline (mirrors the PT backend, same artifact names):
   the backend-agnostic ``mapt``, and the device package ``model.pb`` via
   ``wrap`` (NBIT-encoded — with ``apumd.mod: qnn`` this one-step package IS
   the QNN device package, TensorFlow parity).
-- s2 (optional, ``apumd.qnn_numb_steps > 0`` and ``mod != "qnn"``): QNN
-  quantize fine-tuning with the fixed-table quantized descriptor
-  (``quantize_descriptor=True``), initialized from the s1 checkpoint through
-  the pt_expt trainer's native ``init_model`` path (the fitting input
-  dimension is identical between the two passes by construction:
-  ``M1 * axis_neuron == M1 * M2``).
+- s2 (optional, ``apumd.qnn_numb_steps > 0`` and ``mod != "qnn"``): initialize
+  the trainer from the s1 checkpoint and fine-tune the quantized fitting
+  network against the fixed descriptor tables produced by s1.
 """
 
 from __future__ import annotations
@@ -27,11 +24,16 @@ import glob
 import logging
 import os
 import re
+from contextlib import (
+    contextmanager,
+)
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
 import torch
+import torch.distributed as dist
 
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
@@ -40,9 +42,67 @@ from deepmd.pt.apumd.utils.fio import (
     FioDic,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
+
 log = logging.getLogger(__name__)
 
 _PATH_OUT = "apumd"
+
+
+@contextmanager
+def _training_session(input_file: str, config: dict) -> Iterator[None]:
+    """Keep the trainer's process group alive across all stages and exports."""
+    from deepmd.dpmodel.train.entrypoint import (
+        TrainEntrypointOptions,
+    )
+    from deepmd.pt_expt.entrypoints.main import (
+        PTExptTrainEntrypoint,
+    )
+    from deepmd.pt_expt.utils.env import (
+        DEVICE,
+    )
+
+    if os.environ.get("LOCAL_RANK") is not None:
+        if not dist.is_available():
+            raise RuntimeError("Distributed PT-Expt APUMD requires torch.distributed.")
+        # The regular PT-Expt launcher requests both NCCL and Gloo. A CPU
+        # build may only have Gloo. Keep any caller-owned group intact.
+        if DEVICE.type == "cpu" and not dist.is_initialized():
+            if not dist.is_gloo_available():
+                raise RuntimeError("Distributed CPU PT-Expt APUMD requires Gloo.")
+            dist.init_process_group(backend="gloo")
+            try:
+                yield
+            finally:
+                dist.destroy_process_group()
+            return
+    owner = PTExptTrainEntrypoint()
+    options = TrainEntrypointOptions(input_file=input_file)
+    owner.setup_run(options, config)
+    try:
+        yield
+    finally:
+        owner.teardown_run(options, config)
+
+
+def _on_primary(action: Callable[..., Any], *args: Any) -> Any:
+    """Publish rank zero's result or error before workers use its files."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return action(*args)
+    message: list[Any] = [None, None]
+    if dist.get_rank() == 0:
+        try:
+            message[0] = action(*args)
+        except Exception as exc:
+            message[1] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(message, src=0)
+    if message[1] is not None:
+        raise RuntimeError(f"APUMD(pt_expt) rank zero failed: {message[1]}")
+    return message[0]
 
 
 def _latest_ckpt(save_ckpt_prefix: str) -> str | None:
@@ -52,7 +112,7 @@ def _latest_ckpt(save_ckpt_prefix: str) -> str | None:
     EMA copies); the highest step wins.
     """
     cands = []
-    for path in glob.glob(f"{save_ckpt_prefix}*.pt"):
+    for path in glob.glob(f"{glob.escape(save_ckpt_prefix)}-*.pt"):
         m = re.search(r"-(\d+)\.pt$", path)
         if m is not None and "ema" not in os.path.basename(path).lower():
             cands.append((int(m.group(1)), path))
@@ -65,6 +125,15 @@ def _latest_ckpt(save_ckpt_prefix: str) -> str | None:
     if os.path.isfile(final_link):
         return final_link
     return None
+
+
+def _require_ckpt(prefix: str) -> str:
+    checkpoint = _latest_ckpt(prefix)
+    if checkpoint is None:
+        raise FileNotFoundError(
+            f"APUMD(pt_expt): no checkpoint under {prefix}, cannot export."
+        )
+    return checkpoint
 
 
 def _run_pt_expt_training(
@@ -89,6 +158,9 @@ def _run_pt_expt_training(
     )
 
     class _Entrypoint(PTExptTrainEntrypoint):
+        def dump_config(self, config: dict[str, Any], output: str) -> None:
+            _on_primary(super().dump_config, config, output)
+
         def run_training(self, config, options, neighbor_stat) -> None:  # noqa: ANN001
             trainer = get_trainer(
                 config,
@@ -99,6 +171,11 @@ def _run_pt_expt_training(
                 shared_links=self.shared_links,
             )
             model = trainer.model
+            if isinstance(neighbor_stat, dict):
+                for key, distance in neighbor_stat.items():
+                    model[key].min_nbor_dist = distance
+            elif neighbor_stat is not None:
+                model.min_nbor_dist = neighbor_stat
             models = model.values() if hasattr(model, "values") else [model]
             for sub in models:
                 install_apumd_hooks(sub)
@@ -125,6 +202,7 @@ def _normalized_input(
     *,
     qnn: bool,
     qnn_numb_steps: int,
+    qnn_policy: dict | None = None,
 ) -> dict:
     """Build the normalized training config for one pass."""
     from deepmd.pt_expt.apumd.model import (
@@ -134,8 +212,6 @@ def _normalized_input(
     model_cfg, _apumd_block, _rcut, _rcut_smth, _type_map, _max_nnei = (
         derive_apumd_model(user_input, input_file)
     )
-    if qnn:
-        apumd_cfg.init_train_mode("qnn")
     train_cfg = dict(user_input.get("training") or {})
     # Keep every APUMD artifact (checkpoints, lcurve, config) inside the
     # apumd/ output dir, same discipline as the PT backend's path_cnn.
@@ -144,16 +220,9 @@ def _normalized_input(
         _PATH_OUT, os.path.basename(train_cfg.get("disp_file", "lcurve.out"))
     )
     ckpt_stem = os.path.basename(train_cfg.get("save_ckpt", "model.ckpt"))
-    if qnn:
-        # The QNN pass gets its own checkpoint prefix so the two stores never
-        # mix (the s1 export must keep selecting the s1 checkpoint).
-        stem, ext = os.path.splitext(ckpt_stem)
-        ckpt_stem = f"{stem}_qnn{ext or '.ckpt'}"
     train_cfg["save_ckpt"] = os.path.join(_PATH_OUT, ckpt_stem)
     if "stop_batch" in train_cfg:
         train_cfg["numb_steps"] = train_cfg.pop("stop_batch")
-    if qnn:
-        train_cfg["numb_steps"] = int(qnn_numb_steps)
     opt_cfg = copy.deepcopy(user_input.get("optimizer") or {})
     jdata: dict[str, Any] = {
         "model": model_cfg,
@@ -168,10 +237,30 @@ def _normalized_input(
     }
     # The apumd block is validated by argcheck (``apumd_args``) and records
     # the runtime mode for any consumer that re-reads the input file.
-    apumd_jdata = apumd_cfg.get_apumd_jdata()
-    apumd_jdata["quantize_descriptor"] = bool(qnn)
-    apumd_jdata["quantize_fitting_net"] = bool(qnn)
-    jdata["apumd"] = apumd_jdata
+    jdata["apumd"] = copy.deepcopy(apumd_cfg.get_apumd_jdata())
+    if qnn:
+        from deepmd.pt.apumd.entrypoints.train import (
+            normalized_input_qnn,
+        )
+
+        # DDP must know the descriptor is frozen when it constructs its
+        # reducer, before the per-instance QNN hooks can be installed.
+        model_cfg["descriptor"]["trainable"] = False
+        # The s1 input was normalized before export, so its map and weight
+        # paths can still be "none". Reload the actual artifacts just as PT does.
+        jdata = normalized_input_qnn(
+            jdata,
+            _PATH_OUT,
+            os.path.join(_PATH_OUT, "config.npy"),
+            os.path.join(_PATH_OUT, "weight.npy"),
+            os.path.join(_PATH_OUT, "map.npy"),
+            qnn_policy={**(qnn_policy or {}), "qnn_numb_steps": qnn_numb_steps},
+        )
+        if not apumd_cfg.map or not apumd_cfg.weight:
+            raise ValueError(
+                "APUMD(pt_expt): s2 requires nonempty apumd/map.npy and "
+                "apumd/weight.npy from s1."
+            )
     return jdata
 
 
@@ -189,7 +278,7 @@ def _export_weight(
         build_model,
     )
 
-    state = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+    state = torch.load(ckpt_file, map_location="cpu", weights_only=True)
     state = state["model"] if "model" in state else state
     # The pt_expt trainer wraps every model in a multi-task branch namespace
     # (``model.<branch>.<key>``); the export model is the plain DP model.
@@ -234,8 +323,12 @@ def train_apumd(
         mapt,
     )
     from deepmd.pt.apumd.entrypoints.train import (
+        _make_qnn_step0_input,
+        _require_model_pb,
         _resolve_mod,
         _resolve_qnn_policy,
+        _update_config_from_weights,
+        _validate_apumd_params,
     )
     from deepmd.pt.apumd.entrypoints.wrap import (
         wrap,
@@ -245,7 +338,7 @@ def train_apumd(
         raise ValueError(f"Unknown --step {step!r}; expected one of all/s1/s2.")
     del kwargs
 
-    user_input = FioDic().load(INPUT, {})
+    user_input = _validate_apumd_params(FioDic().load(INPUT, {}))
     qnn_policy = _resolve_qnn_policy(user_input)
     mod = _resolve_mod(user_input.get("apumd", {}) or {})
     if mod == "qnn" and step == "s2":
@@ -259,99 +352,108 @@ def train_apumd(
             qnn_steps,
         )
 
-    os.makedirs(_PATH_OUT, exist_ok=True)
     config_cnn = os.path.join(_PATH_OUT, "config.npy")
     input_cnn = os.path.join(_PATH_OUT, "train.json")
     weight_cnn = os.path.join(_PATH_OUT, "weight.npy")
     map_cnn = os.path.join(_PATH_OUT, "map.npy")
     model_pb = os.path.join(_PATH_OUT, "model.pb")
     out_cnn = os.path.join(_PATH_OUT, "out.json")
-
-    run_s2 = step in ("s2", "all") and qnn_steps > 0 and mod != "qnn"
-
-    if step in ("s1", "all"):
-        # --- s1: CNN pass -------------------------------------------------
-        jdata = _normalized_input(user_input, INPUT, qnn=False, qnn_numb_steps=0)
-        FioDic().save(input_cnn, jdata)
-        apumd_cfg.save(config_cnn)
-        _run_pt_expt_training(
-            input_file=input_cnn,
-            output=out_cnn,
-            init_model=init_model,
-            restart=restart,
-            finetune=finetune,
-            skip_neighbor_stat=skip_neighbor_stat,
-        )
-        ckpt_prefix = jdata["training"]["save_ckpt"]
-        latest = _latest_ckpt(ckpt_prefix)
-        if latest is None:
-            log.warning(
-                "APUMD(pt_expt): no checkpoint found under %s; skip export.",
-                ckpt_prefix,
-            )
-            return
-        log.info("APUMD(pt_expt): selected checkpoint %s", latest)
-        _export_weight(jdata["model"], latest, weight_cnn, out_cnn)
-        mapt(apumd_config=config_cnn, apumd_weight=weight_cnn, apumd_map=map_cnn)
-        wrap(
-            apumd_config=config_cnn,
-            apumd_weight=weight_cnn,
-            apumd_map=map_cnn,
-            apumd_model=model_pb,
-        )
-        log.info(
-            "APUMD(pt_expt): %s device package written to %s",
-            "QNN (one-step, TF parity)" if mod == "qnn" else "CNN",
-            model_pb,
-        )
-    if not run_s2:
-        log.info("APUMD(pt_expt): training completed.")
-        return
-
-    # --- s2: QNN quantize fine-tuning ------------------------------------
     config_qnn = os.path.join(_PATH_OUT, "config_qnn.npy")
     input_qnn = os.path.join(_PATH_OUT, "train_qnn.json")
     weight_qnn = os.path.join(_PATH_OUT, "weight_qnn.npy")
     out_qnn = os.path.join(_PATH_OUT, "out_qnn.json")
+    input_step0 = os.path.join(_PATH_OUT, "train_qnn_step0.json")
 
-    # The QNN tables come from the s1 map/weight artifacts.
-    jdata_qnn = _normalized_input(
-        user_input if not os.path.isfile(out_cnn) else FioDic().load(out_cnn, {}),
-        INPUT,
-        qnn=True,
-        qnn_numb_steps=qnn_steps,
-    )
-    FioDic().save(input_qnn, jdata_qnn)
-    apumd_cfg.save(config_qnn)
-    ckpt_prefix_cnn = os.path.join(
-        _PATH_OUT,
-        os.path.basename(
-            (user_input.get("training") or {}).get("save_ckpt", "model.ckpt")
-        ),
-    )
-    latest_cnn = _latest_ckpt(ckpt_prefix_cnn)
-    if latest_cnn is None:
-        log.warning(
-            "APUMD(pt_expt): no s1 checkpoint for QNN init; fallback to random init."
+    def prepare(qnn: bool) -> dict:
+        os.makedirs(_PATH_OUT, exist_ok=True)
+        source = (
+            FioDic().load(out_cnn, {})
+            if qnn and os.path.isfile(out_cnn)
+            else user_input
         )
-    _run_pt_expt_training(
-        input_file=input_qnn,
-        output=out_qnn,
-        init_model=latest_cnn,
-        restart=None,
-        finetune=None,
-        skip_neighbor_stat=bool(qnn_policy.get("qnn_skip_neighbor_stat", True)),
-    )
-    latest_qnn = _latest_ckpt(jdata_qnn["training"]["save_ckpt"])
-    if latest_qnn is None:
-        log.warning("APUMD(pt_expt): no QNN checkpoint; skip QNN export.")
-        return
-    _export_weight(jdata_qnn["model"], latest_qnn, weight_qnn, out_qnn)
-    wrap(
-        apumd_config=config_qnn,
-        apumd_weight=weight_qnn,
-        apumd_map=map_cnn,
-        apumd_model=model_pb,
-    )
-    log.info("APUMD(pt_expt): QNN device package written to %s", model_pb)
+        jdata = _normalized_input(
+            source,
+            INPUT,
+            qnn=qnn,
+            qnn_numb_steps=qnn_steps,
+            qnn_policy=qnn_policy,
+        )
+        apumd_cfg.set_ntype(len(jdata["model"]["type_map"]))
+        apumd_cfg.save(config_qnn if qnn else config_cnn)
+        FioDic().save(input_qnn if qnn else input_cnn, jdata)
+        if qnn and qnn_policy["qnn_use_step0"]:
+            FioDic().save(
+                input_step0,
+                _make_qnn_step0_input(jdata, _PATH_OUT, qnn_policy["qnn_step0_lr"]),
+            )
+        return jdata
+
+    def export_stage(jdata: dict, qnn: bool) -> str:
+        checkpoint = _require_ckpt(jdata["training"]["save_ckpt"])
+        config = config_qnn if qnn else config_cnn
+        weight = weight_qnn if qnn else weight_cnn
+        _export_weight(jdata["model"], checkpoint, weight, out_qnn if qnn else out_cnn)
+        if not qnn:
+            _update_config_from_weights(config, weight)
+            mapt(apumd_config=config, apumd_weight=weight, apumd_map=map_cnn)
+        wrap(
+            apumd_config=config,
+            apumd_weight=weight,
+            apumd_map=map_cnn,
+            apumd_model=model_pb,
+        )
+        _require_model_pb(model_pb)
+        log.info("APUMD(pt_expt): packaged checkpoint %s as %s", checkpoint, model_pb)
+        return checkpoint
+
+    def prepare_stage(qnn: bool) -> dict:
+        jdata = _on_primary(prepare, qnn)
+        # Each worker needs its own in-memory configuration and fixed tables.
+        if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+            apumd_cfg.init_from_jdata(jdata["apumd"])
+        return jdata
+
+    with _training_session(INPUT, user_input):
+        latest_cnn = None
+        if step in ("s1", "all"):
+            jdata = prepare_stage(False)
+            _run_pt_expt_training(
+                input_file=input_cnn,
+                output=out_cnn,
+                init_model=init_model,
+                restart=restart,
+                finetune=finetune,
+                skip_neighbor_stat=skip_neighbor_stat,
+            )
+            latest_cnn = _on_primary(export_stage, jdata, False)
+
+        if step in ("s2", "all") and qnn_steps > 0 and mod != "qnn":
+            if latest_cnn is None:
+                prefix = (user_input.get("training") or {}).get(
+                    "save_ckpt", "model.ckpt"
+                )
+                latest_cnn = _on_primary(
+                    _require_ckpt, os.path.join(_PATH_OUT, os.path.basename(prefix))
+                )
+            jdata_qnn = prepare_stage(True)
+            # Start both passes from the same CNN checkpoint. Step zero's
+            # diagnostics and checkpoint are separate from the real fine-tune.
+            if qnn_policy["qnn_use_step0"]:
+                _run_pt_expt_training(
+                    input_file=input_step0,
+                    output=os.path.join(_PATH_OUT, "out_qnn_step0.json"),
+                    init_model=latest_cnn,
+                    restart=None,
+                    finetune=None,
+                    skip_neighbor_stat=qnn_policy["qnn_skip_neighbor_stat"],
+                )
+            _run_pt_expt_training(
+                input_file=input_qnn,
+                output=out_qnn,
+                init_model=latest_cnn,
+                restart=None,
+                finetune=None,
+                skip_neighbor_stat=qnn_policy["qnn_skip_neighbor_stat"],
+            )
+            _on_primary(export_stage, jdata_qnn, True)
     log.info("APUMD(pt_expt): training completed.")
