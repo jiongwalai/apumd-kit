@@ -1613,6 +1613,12 @@ class TestWignerDCalculator(_SeZMTestCase):
         device = torch.device("cpu")
         dtype = torch.float64
         edge_quat = _random_quaternion(4, device=device, dtype=dtype)
+        # Include rotations with small degree-10 corner entries, where a
+        # poorly conditioned coefficient fit can exceed the absolute error.
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(3)
+            extra = _random_quaternion(4, device=device, dtype=dtype)
+        edge_quat = torch.cat((edge_quat, extra))
         wigner = WignerDCalculator(lmax=10, dtype=dtype).to(device)
         d_full, _ = wigner(edge_quat)
         reference = WignerDCalculator._compute_generic_reference_blocks(
