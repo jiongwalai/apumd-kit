@@ -2,6 +2,7 @@
 """Test the PT checkpoint attachment and PyTorch fine-tuning path."""
 
 import io
+import os
 import pickle
 import zipfile
 from pathlib import (
@@ -50,6 +51,14 @@ def _inputs(tmp_path: Path) -> tuple[str, str]:
         archive.writestr(_BINARY, b"compiled program")
         archive.writestr("model/extra/metadata.json", b"{}")
     return str(checkpoint), str(package)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+def test_attach_preserves_permissions(tmp_path: Path) -> None:
+    ckpt, package = _inputs(tmp_path)
+    Path(package).chmod(0o640)
+    attach_finetune_state(ckpt, package)
+    assert Path(package).stat().st_mode & 0o777 == 0o640
 
 
 def test_attach_cli(tmp_path: Path) -> None:

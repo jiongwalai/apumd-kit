@@ -86,6 +86,8 @@ def attach_finetune_state(ckpt: str, model: str, output: str | None = None) -> s
                     raise ValueError(f"Expected one AOTInductor package in {model}.")
                 with package.open(roots.pop() + _ENTRY, "w", force_zip64=True) as entry:
                     torch.save({"model": state.get("model", state)}, entry)
+        # Keep an existing destination's access policy on atomic replacement.
+        shutil.copymode(destination if destination.exists() else model, temporary.name)
         os.replace(temporary.name, destination)
     finally:
         Path(temporary.name).unlink(missing_ok=True)
