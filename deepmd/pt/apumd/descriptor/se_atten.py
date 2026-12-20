@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import os
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -26,7 +27,11 @@ from deepmd.pt.apumd.utils.network import (
 )
 
 
-def _flatten_cfg(cfgs):
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+
+def _flatten_cfg(cfgs: Iterable[Iterable[float]]) -> np.ndarray:
     return np.array([np.float64(v) for vs in cfgs for v in vs], dtype=np.float64)
 
 
@@ -74,12 +79,18 @@ def mask_quantized_neighbors(
     recovered_switch: torch.Tensor,
     nlist: torch.Tensor,
     extended_atype: torch.Tensor,
+    pair_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Mask virtual atoms while retaining the device's radial padding term."""
+    """Mask virtual and excluded pairs while retaining radial padding."""
     valid = nlist >= 0
     # TF and the APUMD tables normalize a missing slot's raw zero to
     # -mean/std. Dropping that radial constant would change trained models.
     radial = (extended_atype[:, : nlist.shape[1], None] >= 0).expand_as(nlist)
+    if pair_mask is not None:
+        # Excluded real pairs contribute nothing, even after normalization.
+        # A truly vacant slot is kept by PairExcludeMask.
+        valid = valid & pair_mask
+        radial = radial & pair_mask
     rows = r4.reshape(-1, 4)
     masked = torch.cat(
         (
