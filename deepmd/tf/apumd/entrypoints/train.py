@@ -16,6 +16,13 @@ from deepmd.tf.apumd.entrypoints.mapt import (
 from deepmd.tf.apumd.entrypoints.wrap import (
     wrap,
 )
+from deepmd.tf.apumd.utils.config import (
+    ApumdConfig,
+    apumd_cfg,
+)
+from deepmd.tf.apumd.utils.fio import (
+    FioDic,
+)
 from deepmd.tf.entrypoints.freeze import (
     freeze,
 )
@@ -28,14 +35,6 @@ from deepmd.tf.env import (
 from deepmd.utils.argcheck_apumd import (
     ZBL_MODEL_KEYS,
     validate_apumd_target_type_map,
-)
-
-from deepmd.tf.apumd.utils.config import (
-    ApumdConfig,
-    apumd_cfg,
-)
-from deepmd.tf.apumd.utils.fio import (
-    FioDic,
 )
 
 log = logging.getLogger(__name__)
@@ -123,9 +122,8 @@ def derive_apumd_model(
     }
     apumd_type_map = effective_apumd.get("type_map", [])
     model_type_map = user_model.get("type_map") or []
-    validate_apumd_target_type_map(apumd_type_map)
-    validate_apumd_target_type_map(model_type_map)
     jdata_model["type_map"] = apumd_type_map or model_type_map
+    validate_apumd_target_type_map(jdata_model["type_map"])
     config.init_from_jdata(jdata_apumd)
     config.init_from_deepmd_input(jdata_model)
     config.init_train_mode("cnn")

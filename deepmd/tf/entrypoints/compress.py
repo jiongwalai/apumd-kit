@@ -119,7 +119,19 @@ def compress(
         else:
             log.info("stage 0: compute the min_nbor_dist")
             jdata = j_loader(training_script)
-            if "apumd" in jdata and "model" not in jdata:
+            # A raw train-apumd script can contain a placeholder model.
+            # Expanded scripts carry restore/quantization flags instead of
+            # raw type-map and cutoff controls. Keep those scripts intact.
+            apumd = jdata.get("apumd")
+            if (
+                apumd is not None
+                and apumd.get("enable", True)
+                and (
+                    "model" not in jdata
+                    or "restore_descriptor" not in apumd
+                    or any(key in apumd for key in ("type_map", "rcut", "rcut_smth"))
+                )
+            ):
                 from deepmd.tf.apumd.entrypoints.train import (
                     derive_apumd_model,
                 )
