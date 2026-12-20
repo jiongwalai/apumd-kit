@@ -132,17 +132,20 @@ def quantize_forward(
     centers = atype.clamp_min(0)
     tables = descriptor._apumd_tables
     nlist, nei_type = quantized_nlist(nlist, atype_ext)
+    pair_mask = inner.emask.build_type_exclude_mask(nlist, atype_ext).bool()
+    # Skip excluded coordinates before interpolation, as in the PT backend.
     dmatrix, _diff, sw = prod_env_mat_apumd_quantize_pt(
         coord_ext,
-        nlist,
+        nlist.masked_fill(~pair_mask, -1),
         centers,
         inner.rcut,
         inner.rcut_smth,
         protection=inner.env_protection,
     )
     dmatrix_q, recovered_switch = descrpt2r4_pt(dmatrix, centers, tables=tables)
+    sw = sw.masked_fill(~pair_mask.unsqueeze(-1), 0.0)
     dmatrix_q, recovered_switch = mask_quantized_neighbors(
-        dmatrix_q, recovered_switch, nlist, atype_ext
+        dmatrix_q, recovered_switch, nlist, atype_ext, pair_mask
     )
     gr = filter_lower_R42GR_pt(
         dmatrix_q.reshape(-1, nnei * 4),

@@ -1189,9 +1189,12 @@ class DescrptBlockSeAtten(DescriptorBlock):
         """Evaluate a QNN descriptor with the tables bound at construction."""
         atype = extended_atype[:, :nloc].clamp_min(0)
         nlist, nei_type = quantized_nlist(nlist, extended_atype)
+        pair_mask = self.emask(nlist, extended_atype).bool()
+        # Avoid any coordinate dependency through the quantized backward.
+        # Keep the original mask below to distinguish exclusions from padding.
         dmatrix, diff, sw = prod_env_mat_apumd_quantize_pt(
             extended_coord,
-            nlist,
+            nlist.masked_fill(~pair_mask, -1),
             atype,
             self.rcut,
             self.rcut_smth,
@@ -1200,8 +1203,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
         dmatrix_q, recovered_switch = descrpt2r4_pt(
             dmatrix, atype, tables=self._apumd_tables
         )
+        sw = sw.masked_fill(~pair_mask.unsqueeze(-1), 0.0)
         dmatrix_q, recovered_switch = mask_quantized_neighbors(
-            dmatrix_q, recovered_switch, nlist, extended_atype
+            dmatrix_q, recovered_switch, nlist, extended_atype, pair_mask
         )
         gr = filter_lower_R42GR_pt(
             dmatrix_q.reshape(-1, self.nnei * 4),
