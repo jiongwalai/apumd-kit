@@ -1085,11 +1085,55 @@ class HybridMuonOptimizer(Optimizer):
         state_dict : dict[str, Any]
             Optimizer state returned by :meth:`state_dict`.
         """
-        super().load_state_dict(state_dict)
-        self._adam_signature = None
-        self._per_parameter_adam_clock = False
-        self._bias_corrections_migrated = False
-        self._clear_cuda_graphs()
+
+        # Capture the effective checkpoint *after* any user pre-hooks. The
+        # base loader casts floating state to the parameter dtype. Recasting
+        # those buffers to FP32 would not recover bits lost to FP16 or BF16.
+        def remember(_optim: Optimizer, loaded: dict[str, Any]) -> None:
+            nonlocal state_dict
+            state_dict = loaded
+
+        def restore(_optim: Optimizer) -> None:
+            self._restore_fp32_state(state_dict)
+            self._adam_signature = None
+            self._per_parameter_adam_clock = False
+            self._bias_corrections_migrated = False
+            self._clear_cuda_graphs()
+
+        # User post-hooks must observe the restored buffers and may edit them.
+        # Both temporary handles are removed even when validation fails.
+        with (
+            self.register_load_state_dict_pre_hook(remember),
+            self.register_load_state_dict_post_hook(restore, prepend=True),
+        ):
+            super().load_state_dict(state_dict)
+
+    def _restore_fp32_state(self, state_dict: dict[str, Any]) -> None:
+        """Keep Adam moments, clocks and MAGMA scores at working precision."""
+        fp32_keys = (
+            "exp_avg",
+            "exp_avg_sq",
+            "bias_correction1",
+            "bias_correction2",
+            "beta1_pow",
+            "beta2_pow",
+            "magma_score",
+        )
+        for saved, group in zip(
+            state_dict["param_groups"], self.param_groups, strict=True
+        ):
+            for index, param in zip(saved["params"], group["params"], strict=True):
+                if param.dtype == torch.float32:
+                    continue
+                state = self.state.get(param)
+                if not state:
+                    continue
+                source = state_dict["state"][index]
+                for key in fp32_keys:
+                    if key in state and torch.is_tensor(source.get(key)):
+                        state[key] = source[key].to(
+                            device=param.device, dtype=torch.float32, copy=True
+                        )
 
     def _clear_cuda_graphs(self) -> None:
         """Discard captures whose tensor addresses or routing may be stale."""
