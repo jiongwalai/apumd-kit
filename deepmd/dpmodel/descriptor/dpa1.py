@@ -239,6 +239,21 @@ def apply_apumd_gr2d(gr: Array, axis_neuron: int) -> Array:
     return xp.reshape(xp.take(flat, index, axis=1), (-1, m1, axis_neuron))
 
 
+def mask_apumd_cnn_env(rr: Array, nlist_mask: Array, atype: Array) -> Array:
+    """Keep the normalized radial zero of a vacant slot at a real center."""
+    xp = array_api_compat.array_namespace(rr, nlist_mask, atype)
+    real = xp.reshape(atype >= 0, (-1, 1, 1))
+    return xp.concat(
+        [
+            xp.where(real, rr[..., :1], xp.zeros_like(rr[..., :1])),
+            xp.where(
+                real & nlist_mask[..., None], rr[..., 1:], xp.zeros_like(rr[..., 1:])
+            ),
+        ],
+        axis=-1,
+    )
+
+
 @BaseDescriptor.register("se_atten")
 @BaseDescriptor.register("dpa1")
 class DescrptDPA1(NativeOP, BaseDescriptor):
@@ -619,6 +634,15 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         :meth:`call_graph`).
         """
         if self._graph_lower_disabled:
+            return False
+        # The carry-all graph omits vacant slots. A native APUMD CNN with
+        # learned means needs their -mean/std term. Converted TF models
+        # with an explicit padding correction already add it on the graph.
+        if (
+            getattr(self.se_atten, "_apumd_enable", False)
+            and not self.se_atten.set_davg_zero
+            and not getattr(self.se_atten, "_apumd_pad_slots", False)
+        ):
             return False
         if self.compress:
             return (
@@ -1870,11 +1894,13 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
 
         # nfnl x nnei x 4
         rr = xp.reshape(dmatrix, (nf * nloc, nnei, 4))
-        # Dense DeePMD includes the normalized zero of a vacant slot.
-        # APUMD masks it here and handles legacy TF padding separately.
         valid_edge = exclude_mask
         if self._apumd_enable:
-            valid_edge = valid_edge & nlist_mask
+            if getattr(self, "_apumd_pad_slots", False):
+                # Converted TF models add the whole padding moment separately.
+                valid_edge = valid_edge & nlist_mask
+            else:
+                rr = mask_apumd_cnn_env(rr, nlist_mask, atype)
         rr = rr * xp.astype(valid_edge[:, :, None], rr.dtype)
         # nfnl x nnei x 1
         ss = rr[..., 0:1]

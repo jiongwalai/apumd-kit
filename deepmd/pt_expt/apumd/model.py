@@ -221,6 +221,25 @@ def _qnn_layer_call(
     )
 
 
+def install_qnn_descriptors(model: Any) -> None:
+    """Pin the learned branch (including ZBL) to the quantized nlist lower."""
+    from deepmd.pt.apumd.descriptor.se_atten import (
+        snapshot_descriptor_tables,
+    )
+    from deepmd.pt_expt.descriptor.dpa1 import (
+        DescrptDPA1,
+    )
+
+    for module in model.modules():
+        if isinstance(module, DescrptDPA1):
+            if not getattr(module, "_apumd_quantize_descriptor", False):
+                module._apumd_tables = snapshot_descriptor_tables()
+                module._apumd_quantize_descriptor = True
+            module.disable_graph_lower()
+            if apumd_cfg.restore_descriptor:
+                module.requires_grad_(False)
+
+
 def install_apumd_hooks(model: Any) -> None:
     """Install the CNN switch or the model-local QNN descriptor and fitting."""
     from deepmd.pt_expt.apumd.descriptor import (
@@ -230,25 +249,16 @@ def install_apumd_hooks(model: Any) -> None:
 
     quantize_descriptor = apumd_quantize_active()
     quantize_fitting = apumd_cfg.enable and apumd_cfg.quantize_fitting_net
-    if quantize_descriptor or quantize_fitting:
-        from deepmd.pt.apumd.descriptor.se_atten import (
-            snapshot_descriptor_tables,
-        )
-        from deepmd.pt_expt.descriptor.dpa1 import (
-            DescrptDPA1,
-        )
+    if quantize_descriptor:
+        install_qnn_descriptors(model)
+    if quantize_fitting:
         from deepmd.pt_expt.utils.network import (
             FittingNet,
         )
 
         # Include the learned branch of a composite ZBL model.
         for module in model.modules():
-            if quantize_descriptor and isinstance(module, DescrptDPA1):
-                module._apumd_tables = snapshot_descriptor_tables()
-                module._apumd_quantize_descriptor = True
-                if apumd_cfg.restore_descriptor:
-                    module.requires_grad_(False)
-            if quantize_fitting and isinstance(module, FittingNet):
+            if isinstance(module, FittingNet):
                 # GeneralFitting runs call_until_last and call_last separately.
                 # Bind each instance's call without replacing its parameters
                 # or changing the state-dict keys used by the CNN checkpoint.

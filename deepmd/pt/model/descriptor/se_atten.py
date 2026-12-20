@@ -885,7 +885,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
             t_std = self.stddev.reshape(self.ntypes, -1, 4)
             avg_s = t_avg[:, 0, 0]
             std_s = t_std[:, 0, 0]
-            atype_flat = atype.reshape(-1)
+            atype_flat = atype_for_env.reshape(-1)
             avg_lookup = avg_s[atype_flat].reshape(-1, 1)
             std_lookup = std_s[atype_flat].reshape(-1, 1)
             recovered_r = s_raw * std_lookup + avg_lookup
@@ -903,7 +903,18 @@ class DescrptBlockSeAtten(DescriptorBlock):
         rr = dmatrix
         rr = rr * exclude_mask[:, :, None]
         if self._apumd_enable:
-            rr = rr * nlist_mask.view(-1, self.nnei, 1)
+            # A vacant slot still contributes -mean/std at a real center.
+            # Converted TF models account for the entire slot separately.
+            valid = nlist_mask.view(-1, self.nnei, 1)
+            real = (atype >= 0).reshape(-1, 1, 1)
+            radial = valid & real if getattr(self, "_apumd_pad_slots", False) else real
+            rr = torch.cat(
+                (
+                    rr[..., :1].masked_fill(~radial, 0.0),
+                    rr[..., 1:].masked_fill(~(valid & real), 0.0),
+                ),
+                dim=-1,
+            )
         ss = rr[:, :, :1]
         diff_flat = diff.view(nfnl, nnei, 3)
         nlist_mask_flat = nlist_mask.view(nfnl, nnei)
