@@ -1219,7 +1219,8 @@ def train_apumd(
                         "Multi-node training: no checkpoint from phase 1; "
                         "skip finetune phase."
                     )
-        if rank == 0:
+
+        def export_cnn() -> None:
             jdata = FioDic().load(input_cnn, {})
             selected_ckpt, completed_steps, weight_kind = _selected_checkpoint(
                 out_cnn, jdata["training"]["save_ckpt"]
@@ -1234,6 +1235,8 @@ def train_apumd(
                     pt_freeze(model=selected_ckpt, output=frz_model_cnn)
                     log.info("APUMD: frozen model saved to %s", frz_model_cnn)
                 except Exception as e:
+                    if export == "pt" and not run_s2:
+                        raise
                     log.warning("APUMD: failed to freeze model: %s", e)
                 if _save_weight_from_ckpt(out_cnn, selected_ckpt, weight_cnn):
                     _update_config_from_weights(config_cnn, weight_cnn)
@@ -1261,8 +1264,14 @@ def train_apumd(
                         "Cannot load PT checkpoint for weight export; skip "
                         "mapt/wrap in s1."
                     )
+            elif export == "pt" and not run_s2:
+                raise FileNotFoundError("Cannot locate CNN checkpoint for --export pt.")
             else:
                 log.warning("Cannot locate PT checkpoint; skip freeze/mapt/wrap in s1.")
+
+        if not run_s2 and rank == 0:
+            export_cnn()
+
     if run_s2:
         # With --step all, --restart belongs to the CNN pass only.
         qnn_restart = restart if step == "s2" else None
@@ -1275,6 +1284,10 @@ def train_apumd(
         out_qnn = os.path.join(path_out, "out_qnn.json")
 
         def prepare_qnn() -> tuple[str | None, str]:
+            # Keep the full CNN export inside the existing rank-zero broadcast.
+            # A failed map or wrap must reach all workers before QNN training.
+            if step == "all":
+                export_cnn()
             qnn_map = map_cnn
             if step == "s2" and not os.path.isfile(map_cnn):
                 if not os.path.isfile(weight_cnn):

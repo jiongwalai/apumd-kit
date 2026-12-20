@@ -296,6 +296,7 @@ def test_train_apumd_export_pt_stops_before_the_device_package(tmp_path, monkeyp
     )
 
     out = tmp_path / "apumd"
+    assert (out / "frozen_model.pth").stat().st_size > 0
     for name in ("config.npy", "weight.npy"):
         assert (out / name).is_file(), f"--export pt did not write apumd/{name}"
     assert not (out / "map.npy").exists(), "--export pt must not run mapt"
