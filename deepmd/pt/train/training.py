@@ -263,6 +263,7 @@ class Trainer:
         # normal training test) and be validated as an APUMD model.
         apumd_cfg.enable = False
         apumd_cfg.init_from_jdata(apumd_param)
+        self._apumd_training = apumd_cfg.enable
         if apumd_cfg.enable:
             # Persist the effective build settings even when callers bypass
             # train-apumd. A new process rebuilds from model_params alone.
@@ -815,6 +816,25 @@ class Trainer:
                 if self.restart_training
                 else 0
             )
+            if self._apumd_training and self.restart_training:
+                # Older PT snapshots stored the last zero-based batch index.
+                # Correct only a one-step discrepancy confirmed by the store
+                # or, for a renamed checkpoint, the optimizer's step count.
+                path = Path(resume_model).resolve()
+                completed = self.ckpt_store.step_of(path)
+                if completed is None and self.ema_ckpt_store is not None:
+                    completed = self.ema_ckpt_store.step_of(path)
+                if completed is None and optimizer_state_dict:
+                    completed = max(
+                        (
+                            int(slot["step"])
+                            for slot in optimizer_state_dict.get("state", {}).values()
+                            if isinstance(slot, dict) and "step" in slot
+                        ),
+                        default=None,
+                    )
+                if completed == self.start_step + 1:
+                    self.start_step = completed
             if self.rank == 0:
                 # Fine-tuning loads the source architecture first. Its missing
                 # buffers must come from that architecture, before migration.
@@ -1168,7 +1188,8 @@ class Trainer:
                 self.bias_tasks.append((model, sampler))
 
         if self.is_distributed:
-            torch.cuda.set_device(LOCAL_RANK)
+            if DEVICE.type == "cuda":
+                torch.cuda.set_device(LOCAL_RANK)
             if self.sharding.shards_parameters:
                 if fully_shard is None:
                     raise RuntimeError(
@@ -1194,18 +1215,14 @@ class Trainer:
                 # autograd graph on every iteration to find parameters that
                 # produced no gradient bucket, which it would otherwise wait
                 # for forever. Multi-task needs it, because a step uses one
-                # fitting net and leaves the others out of the graph. A
-                # single-task step reaches every parameter (an all-zero
-                # gradient still produces a bucket), so the traversal is pure
-                # overhead there. A configuration that did leave a parameter
-                # out of the graph would hang the reducer rather than fail, so
-                # an optional branch added later has to be checked against
-                # this assumption before it ships.
+                # fitting net and leaves the others out of the graph. APUMD
+                # can also bypass parameters in a single-task step when it
+                # uses device-specific descriptor and fitting paths.
                 self.wrapper = DDP(
                     self.wrapper,
-                    device_ids=[LOCAL_RANK],
-                    find_unused_parameters=self.multi_task,
-                    output_device=LOCAL_RANK,
+                    device_ids=None if DEVICE.type == "cpu" else [LOCAL_RANK],
+                    find_unused_parameters=self.multi_task or self._apumd_training,
+                    output_device=None if DEVICE.type == "cpu" else LOCAL_RANK,
                 )
 
         # TODO add lr warmups for multitask
@@ -1883,9 +1900,10 @@ class Trainer:
                         fout, display_step_id, cur_lr, train_results, valid_results
                     )
 
+            checkpoint_step = display_step_id if self._apumd_training else _step_id
             if self.full_validator is not None:
                 self.full_validator.run(
-                    step_id=_step_id,
+                    step_id=checkpoint_step,
                     display_step=display_step_id,
                     lr=cur_lr,
                     prepare_checkpoint=self.ensure_finite_gradients_for_checkpoint,
@@ -1897,7 +1915,7 @@ class Trainer:
                 )
             if self.ema_full_validator is not None:
                 self.ema_full_validator.run(
-                    step_id=_step_id,
+                    step_id=checkpoint_step,
                     display_step=display_step_id,
                     lr=cur_lr,
                     prepare_checkpoint=self.ensure_finite_gradients_for_checkpoint,
@@ -2057,6 +2075,10 @@ class Trainer:
         if not is_chief and not self.sharding.enabled:
             return
         self.latest_model = self.ckpt_store.path_for(display_step)
+        if self._apumd_training:
+            # Restart begins at range(start_step, num_steps). Match PT-Expt
+            # and the checkpoint filename, including a zero-step snapshot.
+            step = display_step
         self.save_model(self.latest_model, lr=lr, step=step)
         if is_chief:
             log.info(f"Saved model to {self.latest_model}")

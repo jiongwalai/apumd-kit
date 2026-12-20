@@ -205,7 +205,11 @@ def test_qnn_restart_preserves_trained_weights_and_bias(tmp_path, monkeypatch, z
     assert bias.item() != 0.25
     fitting.bias_atom_e.add_(3)
     energy_bias.add_(4)
-    trainer.wrapper.train_infos["step"] = 1
+    trainer._save_training_checkpoint(step=0, display_step=1, lr=1e-3)
+    saved = torch.load(trainer.latest_model, map_location="cpu", weights_only=True)
+    assert saved["model"]["_extra_state"]["train_infos"]["step"] == 1
+    # Exercise both the old zero-based PT record and an explicit count.
+    trainer.wrapper.train_infos["step"] = 0 if zbl else 1
     torch.save(
         {
             "model": trainer.wrapper.state_dict(),

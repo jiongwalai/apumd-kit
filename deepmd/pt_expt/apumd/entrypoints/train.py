@@ -235,6 +235,8 @@ def _normalized_input(
         ),
         "optimizer": opt_cfg if opt_cfg.get("type") else {"type": "Adam"},
     }
+    if "validating" in user_input:
+        jdata["validating"] = copy.deepcopy(user_input["validating"])
     # The apumd block is validated by argcheck (``apumd_args``) and records
     # the runtime mode for any consumer that re-reads the input file.
     jdata["apumd"] = copy.deepcopy(apumd_cfg.get_apumd_jdata())
@@ -342,6 +344,9 @@ def train_apumd(
 
     user_input = _validate_apumd_params(FioDic().load(INPUT, {}))
     qnn_policy = _resolve_qnn_policy(user_input)
+    # An all-stage restart resumes the CNN, then starts a fresh QNN pass.
+    qnn_restart = restart if step == "s2" else None
+    run_step0 = qnn_restart is None and qnn_policy["qnn_use_step0"]
     mod = _resolve_mod(user_input.get("apumd", {}) or {})
     if mod == "qnn" and step == "s2":
         raise ValueError(
@@ -383,7 +388,7 @@ def train_apumd(
         apumd_cfg.set_ntype(len(jdata["model"]["type_map"]))
         apumd_cfg.save(config_qnn if qnn else config_cnn)
         FioDic().save(input_qnn if qnn else input_cnn, jdata)
-        if qnn and qnn_policy["qnn_use_step0"]:
+        if qnn and run_step0:
             FioDic().save(
                 input_step0,
                 _make_qnn_step0_input(jdata, _PATH_OUT, qnn_policy["qnn_step0_lr"]),
@@ -430,7 +435,7 @@ def train_apumd(
             latest_cnn = _on_primary(export_stage, jdata, False)
 
         if step in ("s2", "all") and qnn_steps > 0 and mod != "qnn":
-            if latest_cnn is None:
+            if latest_cnn is None and qnn_restart is None:
                 prefix = (user_input.get("training") or {}).get(
                     "save_ckpt", "model.ckpt"
                 )
@@ -440,7 +445,7 @@ def train_apumd(
             jdata_qnn = prepare_stage(True)
             # Start both passes from the same CNN checkpoint. Step zero's
             # diagnostics and checkpoint are separate from the real fine-tune.
-            if qnn_policy["qnn_use_step0"]:
+            if run_step0:
                 _run_pt_expt_training(
                     input_file=input_step0,
                     output=os.path.join(_PATH_OUT, "out_qnn_step0.json"),
@@ -453,7 +458,7 @@ def train_apumd(
                 input_file=input_qnn,
                 output=out_qnn,
                 init_model=latest_cnn,
-                restart=None,
+                restart=qnn_restart,
                 finetune=None,
                 skip_neighbor_stat=qnn_policy["qnn_skip_neighbor_stat"],
             )

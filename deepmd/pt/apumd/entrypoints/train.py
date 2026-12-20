@@ -5,11 +5,18 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import (
+    Callable,
+    Mapping,
+)
+from typing import (
+    Any,
+)
 
 import numpy as np
 import torch
 from deepmd.pt.entrypoints.main import (
+    _init_training_process_group,
     train as pt_train,
 )
 from deepmd.pt.train import (
@@ -659,7 +666,7 @@ def _wait_for_file(
 def _wait_for_json_field(
     path: str,
     keys: list[str],
-    expected_value,
+    expected_value: object,
     timeout: float = 120.0,
     poll: float = 0.5,
 ) -> None:
@@ -778,7 +785,6 @@ def _reinit_distributed() -> None:
 
     from torch.distributed import (
         destroy_process_group,
-        init_process_group,
         is_available,
         is_initialized,
     )
@@ -787,8 +793,38 @@ def _reinit_distributed() -> None:
         destroy_process_group()
     gc.collect()
     torch.cuda.empty_cache()
-    if os.environ.get("LOCAL_RANK") is not None:
-        init_process_group(backend="cuda:nccl,cpu:gloo")
+    _init_training_process_group()
+
+
+def _prepare_qnn_on_primary(
+    prepare: Callable[[], tuple[str | None, str]],
+) -> tuple[str | None, str]:
+    """Publish the selected checkpoint and map only after both inputs are ready."""
+    if os.environ.get("LOCAL_RANK") is None:
+        return prepare()
+
+    import torch.distributed as dist
+
+    # pt_train owns a separate process group for each pass. An existing
+    # train_qnn.json may be left over from a previous run, so a file-exists
+    # check cannot synchronize a restart.
+    owns_group = not dist.is_initialized()
+    if owns_group:
+        dist.init_process_group(backend="gloo")
+    try:
+        message: list[Any] = [None, None]
+        if dist.get_rank() == 0:
+            try:
+                message[0] = prepare()
+            except Exception as exc:
+                message[1] = f"{type(exc).__name__}: {exc}"
+        dist.broadcast_object_list(message, src=0)
+        if message[1] is not None:
+            raise RuntimeError(f"APUMD QNN preparation failed: {message[1]}")
+        return message[0]
+    finally:
+        if owns_group:
+            dist.destroy_process_group()
 
 
 def _run_finetune_phase(
@@ -883,7 +919,7 @@ def train_apumd(
     pretrained_cache_dir: str | None = None,
     offline: bool = False,
     force_load: bool = False,
-    **kwargs,
+    **kwargs: Any,
 ) -> None:
     r"""Train an APUMD model and export the device package.
 
@@ -1154,7 +1190,7 @@ def train_apumd(
                 init_model=None if finetune else init_model,
                 restart=restart,
                 finetune=finetune,
-                init_frz_model=None,
+                init_frz_model=init_frz_model,
                 model_branch="",
                 skip_neighbor_stat=skip_neighbor_stat,
                 force_load=force_load,
@@ -1242,6 +1278,9 @@ def train_apumd(
             else:
                 log.warning("Cannot locate PT checkpoint; skip freeze/mapt/wrap in s1.")
     if run_s2:
+        # With --step all, --restart belongs to the CNN pass only.
+        qnn_restart = restart if step == "s2" else None
+        run_step0 = qnn_restart is None and qnn_policy["qnn_use_step0"]
         path_qnn = path_out
         config_qnn = os.path.join(path_out, "config_qnn.npy")
         input_qnn = os.path.join(path_out, "train_qnn.json")
@@ -1249,7 +1288,8 @@ def train_apumd(
         out_qnn_step0 = os.path.join(path_out, "out_qnn_step0.json")
         out_qnn = os.path.join(path_out, "out_qnn.json")
 
-        if rank == 0:
+        def prepare_qnn() -> tuple[str | None, str]:
+            qnn_map = map_cnn
             if step == "s2" and not os.path.isfile(map_cnn):
                 if not os.path.isfile(weight_cnn):
                     raise FileNotFoundError(f"QNN initialization needs {weight_cnn}")
@@ -1266,14 +1306,17 @@ def train_apumd(
                 jdata["training"]["training_data"] = _orig.get("training", {}).get(
                     "training_data", {}
                 )
-            cnn_ckpt_prefix = jdata["training"]["save_ckpt"]
-            latest_cnn_ckpt, _, _ = _selected_checkpoint(out_cnn, cnn_ckpt_prefix)
-            if latest_cnn_ckpt is None:
-                log.warning(
-                    "Cannot find CNN checkpoint for QNN init_model; fallback to random init."
+            latest_cnn_ckpt = None
+            if qnn_restart is None:
+                latest_cnn_ckpt, _, _ = _selected_checkpoint(
+                    out_cnn, jdata["training"]["save_ckpt"]
                 )
-            else:
-                _check_init_model_compat(jdata["model"], latest_cnn_ckpt)
+                if latest_cnn_ckpt is None:
+                    log.warning(
+                        "Cannot find CNN checkpoint for the QNN compatibility check."
+                    )
+                else:
+                    _check_init_model_compat(jdata["model"], latest_cnn_ckpt)
             jdata = normalized_input_qnn(
                 jdata, path_qnn, config_cnn, weight_cnn, map_cnn, qnn_policy=qnn_policy
             )
@@ -1281,14 +1324,6 @@ def train_apumd(
             # ``out.json``; it is not part of the training schema and would
             # fail the strict validation of ``train_qnn.json``.
             jdata.pop("apumd_export", None)
-            FioDic().save(input_qnn, jdata)
-            if qnn_policy.get("qnn_use_step0", True):
-                jdata_step0 = _make_qnn_step0_input(
-                    jdata,
-                    path_qnn,
-                    qnn_step0_lr=float(qnn_policy.get("qnn_step0_lr", 0.0)),
-                )
-                FioDic().save(input_qnn_step0, jdata_step0)
             # Keep dmin TF-aligned: the QNN config inherits the CNN config, but
             # an older config.npy may still carry a stale value, so resolve it
             # again with the same TF priority before saving.
@@ -1313,35 +1348,40 @@ def train_apumd(
             apumd_cfg.save(config_qnn)
             # Re-generate map with corrected smin/smax when dmin changed.
             if _need_remap:
-                map_qnn = os.path.join(path_out, "map_qnn.npy")
+                qnn_map = os.path.join(path_out, "map_qnn.npy")
                 mapt(
                     apumd_config=config_qnn,
                     apumd_weight=weight_cnn,
-                    apumd_map=map_qnn,
+                    apumd_map=qnn_map,
                 )
-                map_cnn = map_qnn  # use corrected map for wrap
                 log.info("APUMD: map_qnn.npy regenerated with corrected config")
-            qnn_numb_steps = jdata["training"].get("numb_steps", 0)
-        else:
-            qnn_numb_steps = 0
+            # mapt reinitializes the shared configuration. Keep the QNN
+            # policy and publish the actual files used by the device packer.
+            jdata["apumd"].update(config_file=config_qnn, map_file=qnn_map)
+            if run_step0:
+                jdata_step0 = _make_qnn_step0_input(
+                    jdata,
+                    path_qnn,
+                    qnn_step0_lr=float(qnn_policy.get("qnn_step0_lr", 0.0)),
+                )
+                FioDic().save(input_qnn_step0, jdata_step0)
+            FioDic().save(input_qnn, jdata)
+            return latest_cnn_ckpt, qnn_map
 
+        qnn_init, qnn_map = _prepare_qnn_on_primary(prepare_qnn)
         if is_distributed and rank != 0:
             _wait_for_file(input_qnn)
-
-        if rank == 0:
-            pass  # qnn_numb_steps already set above
-        else:
-            _qnn_jdata = FioDic().load(input_qnn, {})
-            qnn_numb_steps = _qnn_jdata.get("training", {}).get("numb_steps", 0)
+            if run_step0:
+                _wait_for_file(input_qnn_step0)
 
         weight_qnn = os.path.join(path_out, "weight_qnn.npy")
         model_qnn = os.path.join(path_out, "model.pb")
         frz_model_qnn = os.path.join(path_out, "frozen_model_qnn.pth")
-        if qnn_numb_steps > 0:
-            if qnn_policy.get("qnn_use_step0", True):
+        if qnn_steps > 0:
+            if run_step0:
                 pt_train(
                     input_file=input_qnn_step0,
-                    init_model=None,
+                    init_model=qnn_init,
                     restart=None,
                     finetune=None,
                     init_frz_model=None,
@@ -1354,8 +1394,8 @@ def train_apumd(
                 )
             pt_train(
                 input_file=input_qnn,
-                init_model=None,
-                restart=None,
+                init_model=qnn_init,
+                restart=qnn_restart,
                 finetune=None,
                 init_frz_model=None,
                 model_branch="",
@@ -1390,7 +1430,7 @@ def train_apumd(
                             wrap(
                                 apumd_config=config_qnn,
                                 apumd_weight=weight_qnn,
-                                apumd_map=map_cnn,
+                                apumd_map=qnn_map,
                                 apumd_model=model_qnn,
                             )
                             _require_model_pb(model_qnn)
