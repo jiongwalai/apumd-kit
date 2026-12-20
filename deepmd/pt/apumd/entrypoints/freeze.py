@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Mapping,
         Sized,
     )
 
@@ -193,12 +194,25 @@ def check_weight_keys(dic: dict, strict: bool = False) -> list[str]:
     return missing
 
 
-def attach_bias_atom_e(state: dict[str, Any], dic: dict) -> None:
-    """Attach ``t_bias_atom_e``, preferring the real ``atomic_model.out_bias``.
+def _dp_state_from_zbl(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract the DP branch with the energy offset outside the switch."""
+    dp_state = {
+        k.replace("atomic_model.models.0.", "atomic_model."): v
+        for k, v in state.items()
+        if "atomic_model.models.0." in k
+        or k == "_extra_state"
+        or k.rsplit(".", 1)[-1] in ("min_nbor_dist", "_min_nbor_dist")
+    }
+    # The composite adds its own output statistics after mixing the two
+    # branches. At full DP weight both offsets contribute to the energy.
+    for key, bias in state.items():
+        if key.endswith("atomic_model.out_bias"):
+            dp_state[key] = dp_state[key] + bias if key in dp_state else bias
+    return dp_state
 
-    Falls back to the fitting net's ``fitting_attr.t_bias_atom_e`` when the
-    atomic-model buffer is absent.
-    """
+
+def attach_bias_atom_e(state: dict[str, Any], dic: dict) -> None:
+    """Combine the fitting and atomic offsets added by an energy model."""
     _out_bias_key = None
     for _sn in state.keys():
         if "atomic_model.out_bias" in _sn and "out_bias" in _sn:
@@ -211,6 +225,11 @@ def attach_bias_atom_e(state: dict[str, Any], dic: dict) -> None:
             _ob = _ob[0, :, 0]  # [ntypes]
         elif _ob.ndim == 2:
             _ob = _ob[:, 0]
+        # The fitting buffer is [ntypes, 1]. Flatten before adding so
+        # NumPy cannot broadcast two per-type vectors to a square matrix.
+        fitting = dic.get("fitting_attr.t_bias_atom_e")
+        if fitting is not None:
+            _ob = _ob + np.asarray(fitting).reshape(_ob.shape)
         dic["fitting_attr.t_bias_atom_e"] = _ob
         dic["t_bias_atom_e"] = _ob
     elif "fitting_attr.t_bias_atom_e" in dic:
@@ -364,6 +383,8 @@ def weight_dict_from_state(
     model: Any | None = None,
 ) -> dict[str, np.ndarray]:
     """Build the canonical APUMD weight dictionary from a model state."""
+    if any("atomic_model.models.0." in k for k in state):
+        state = _dp_state_from_zbl(state)
     dic: dict[str, np.ndarray] = {}
     for name, param in state.items():
         if not hasattr(param, "detach"):
