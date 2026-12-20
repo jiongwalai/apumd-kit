@@ -56,6 +56,28 @@ def test_mapping_resolves_weight_or_skipped_stat(mapping, stat, distance) -> Non
     assert apumd_cfg.dscp["smax"] == pytest.approx(r2s(distance, 0.5, 6.0))
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_build_map_uses_resolved_distance_for_u2s(mapping, monkeypatch, force) -> None:
+    apumd_cfg.weight["train_attr.min_nbor_dist"] = 0.0
+    apumd_cfg.dscp["rc_max"] = 8.0
+    if force:
+        apumd_cfg.dscp["smin"] = 0.0
+        mapping.force_srange = True
+
+    def empty_embedding(samples):
+        zeros = np.zeros((len(samples), apumd_cfg.dscp["M1"]))
+        return {"g": [zeros], "g_grad": [zeros], "g_grad_grad": [zeros]}
+
+    monkeypatch.setattr(mapping, "_run_s2g_batch", empty_embedding)
+    tables = mapping.build_map()
+    # At the first nonzero knot, r = sqrt(64/512) is below the 0.4 clamp.
+    assert tables["s"][0][1, 3] == pytest.approx(1 / 0.4)
+    assert tables["h"][0][1, 3] == pytest.approx(1 / 0.4**2)
+    if force:
+        saved = np.load(mapping.config_file, allow_pickle=True)[0]
+        assert saved["dscp"]["dmin"] == 0.5
+
+
 def test_resolved_dmin_exposes_table_overflow(mapping, monkeypatch) -> None:
     monkeypatch.delenv("APUMD_ALLOW_SRANGE_OVERFLOW", raising=False)
     apumd_cfg.weight["descrpt_attr.t_std"].fill(0.01)

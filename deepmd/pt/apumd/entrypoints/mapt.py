@@ -140,10 +140,11 @@ class MapTable:
         M = apumd_cfg.dscp["M1"]
         ndim = 1
 
-        dic_u2s, dic_u2s_ref = self.run_u2s()
+        # Resolving the switch range can also set the distance clamp for u->s.
         dic_s2g, dic_s2g_ref = self.run_s2g(
             with_reference=jdata_sys.get("debug", False)
         )
+        dic_u2s, dic_u2s_ref = self.run_u2s()
         dic_t2g = self.run_t2g()
         dic_std = self.build_davg_dstd()
 
@@ -607,6 +608,7 @@ class MapTable:
                 # mapt runs stay consistent with the new statistics.
                 c = np.load(self.config_file, allow_pickle=True)
                 ccfg = c[0]
+                ccfg["dscp"]["dmin"] = apumd_cfg.dscp["dmin"]
                 ccfg["dscp"]["smin"] = smin
                 ccfg["dscp"]["smax"] = smax
                 np.save(self.config_file, np.array([ccfg], dtype=object))
