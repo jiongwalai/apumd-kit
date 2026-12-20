@@ -159,9 +159,12 @@ def _run_pt_expt_training(
                     model[key].min_nbor_dist = distance
             elif neighbor_stat is not None:
                 model.min_nbor_dist = neighbor_stat
-            models = model.values() if hasattr(model, "values") else [model]
-            for sub in models:
-                install_apumd_hooks(sub)
+            # The Trainer already bound QNN tables and fitting before batching.
+            # Only the CNN switch is installed after statistics initialization.
+            if not config["apumd"].get("quantize_descriptor"):
+                models = model.values() if hasattr(model, "values") else [model]
+                for sub in models:
+                    install_apumd_hooks(sub)
             trainer.run()
 
     entrypoint = _Entrypoint()

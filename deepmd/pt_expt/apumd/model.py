@@ -26,6 +26,7 @@ from typing import (
 )
 
 from deepmd.pt.apumd.utils.config import (
+    ApumdConfig,
     apumd_cfg,
 )
 from deepmd.pt.apumd.utils.guard import (
@@ -40,6 +41,10 @@ from deepmd.utils.argcheck_apumd import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+    )
+
     import torch
 
 log = logging.getLogger(__name__)
@@ -221,7 +226,16 @@ def _qnn_layer_call(
     )
 
 
-def install_qnn_descriptors(model: Any) -> None:
+def install_qnn_training_hooks(models: Iterable[Any], apumd: dict) -> None:
+    """Bind the input's QNN settings even outside the staged training CLI."""
+    cfg = ApumdConfig(apumd)
+    if not cfg.map:
+        raise ValueError(f"APUMD QNN requires a nonempty map_file: {cfg.map_file}")
+    for model in models:
+        install_apumd_hooks(model, cfg=cfg)
+
+
+def install_qnn_descriptors(model: Any, *, cfg: ApumdConfig = apumd_cfg) -> None:
     """Pin the learned branch (including ZBL) to the quantized nlist lower."""
     from deepmd.pt.apumd.descriptor.se_atten import (
         snapshot_descriptor_tables,
@@ -233,24 +247,23 @@ def install_qnn_descriptors(model: Any) -> None:
     for module in model.modules():
         if isinstance(module, DescrptDPA1):
             if not getattr(module, "_apumd_quantize_descriptor", False):
-                module._apumd_tables = snapshot_descriptor_tables()
+                module._apumd_tables = snapshot_descriptor_tables(cfg)
                 module._apumd_quantize_descriptor = True
             module.disable_graph_lower()
-            if apumd_cfg.restore_descriptor:
+            if cfg.restore_descriptor:
                 module.requires_grad_(False)
 
 
-def install_apumd_hooks(model: Any) -> None:
+def install_apumd_hooks(model: Any, *, cfg: ApumdConfig = apumd_cfg) -> None:
     """Install the CNN switch or the model-local QNN descriptor and fitting."""
     from deepmd.pt_expt.apumd.descriptor import (
-        apumd_quantize_active,
         install_cnn_switch_shim,
     )
 
-    quantize_descriptor = apumd_quantize_active()
-    quantize_fitting = apumd_cfg.enable and apumd_cfg.quantize_fitting_net
+    quantize_descriptor = cfg.enable and cfg.quantize_descriptor
+    quantize_fitting = cfg.enable and cfg.quantize_fitting_net
     if quantize_descriptor:
-        install_qnn_descriptors(model)
+        install_qnn_descriptors(model, cfg=cfg)
     if quantize_fitting:
         from deepmd.pt_expt.utils.network import (
             FittingNet,
@@ -263,15 +276,15 @@ def install_apumd_hooks(model: Any) -> None:
                 # Bind each instance's call without replacing its parameters
                 # or changing the state-dict keys used by the CNN checkpoint.
                 for i, layer in enumerate(module.layers):
-                    first = i == 0 and apumd_cfg.version == 1
+                    first = i == 0 and cfg.version == 1
                     layer.call = partial(
                         _qnn_layer_call,
                         layer,
-                        ntavc=int(apumd_cfg.fitn["NTAVC"]) if first else 0,
-                        numb_fparam=apumd_cfg.numb_fparam if first else 0,
+                        ntavc=int(cfg.fitn["NTAVC"]) if first else 0,
+                        numb_fparam=cfg.numb_fparam if first else 0,
                         is_final=i == len(module.layers) - 1,
-                        nbit_data_fl=int(apumd_cfg.nbit["NBIT_FIT_DATA_FL"]),
-                        nbit_short_fl=int(apumd_cfg.nbit["NBIT_FIT_SHORT_FL"]),
+                        nbit_data_fl=int(cfg.nbit["NBIT_FIT_DATA_FL"]),
+                        nbit_short_fl=int(cfg.nbit["NBIT_FIT_SHORT_FL"]),
                     )
     if quantize_descriptor:
         return
