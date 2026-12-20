@@ -332,7 +332,10 @@ class FltApumd(Function):
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> torch.Tensor:
-        return _flt_torch(grad_output)
+        # Force and virial losses differentiate this gradient again. Keep
+        # truncation inside the autograd function so its bit views do not
+        # detach the coordinate derivatives from the fitting parameters.
+        return flt_apumd(grad_output)
 
 
 def flt_apumd(x: torch.Tensor) -> torch.Tensor:
