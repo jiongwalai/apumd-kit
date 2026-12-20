@@ -2068,6 +2068,16 @@ class Trainer(AbstractTrainer):
                 if do_case_embd and not resuming:
                     self.models[model_key].set_case_embd(case_embd_index[model_key])
         self.model = self.models if self.multi_task else self.models[DEFAULT_TASK_KEY]
+        # APUMD table lookups require a rectangular neighbor list. Install them
+        # before batch layout and mix:N epoch lengths are decided, not at run().
+        apumd = config.get("apumd") or {}
+        if apumd.get("enable") and apumd.get("quantize_descriptor"):
+            from deepmd.pt_expt.apumd.model import (
+                install_qnn_descriptors,
+            )
+
+            for model in self.models.values():
+                install_qnn_descriptors(model)
 
         # Loss ----------------------------------------------------------------
         self.losses: dict[str, EnergyLoss] = {}

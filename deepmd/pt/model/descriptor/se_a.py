@@ -70,9 +70,7 @@ from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
 )
 from deepmd.pt.apumd.descriptor.se_a import (
-    descrpt2r4_pt,
     filter_GR2D_pt,
-    filter_lower_R42GR_pt,
 )
 
 from .base_descriptor import (
@@ -490,7 +488,6 @@ class DescrptBlockSeA(DescriptorBlock):
     __constants__: ClassVar[list] = [
         "ndescrpt",
         "_apumd_enable",
-        "_apumd_quantize_descriptor",
     ]
 
     def __init__(
@@ -570,9 +567,10 @@ class DescrptBlockSeA(DescriptorBlock):
         self.filter_layers = filter_layers
         self.stats = None
         self._apumd_enable: bool = apumd_cfg.building_model
-        self._apumd_quantize_descriptor: bool = (
-            self._apumd_enable and apumd_cfg.quantize_descriptor
-        )
+        if self._apumd_enable and apumd_cfg.quantize_descriptor:
+            # The v1 QNN tables require the raw se_atten environment. The
+            # normalized se_e2_a matrix cannot be used as (r², x, y, z).
+            raise ValueError("APUMD QNN does not support se_e2_a. Use se_atten.")
         # set trainable
         self.trainable = trainable
         for param in self.parameters():
@@ -799,12 +797,6 @@ class DescrptBlockSeA(DescriptorBlock):
             protection=self.env_protection,
             training=self.training,
         )
-        if self._apumd_enable and self._apumd_quantize_descriptor:
-            dmatrix = descrpt2r4_pt(
-                dmatrix.reshape(-1, self.nnei * 4),
-                nlist.new_tensor([nloc, nloc, *self.sel]),
-            ).reshape(dmatrix.shape[0], dmatrix.shape[1], dmatrix.shape[2], 4)
-
         dmatrix = dmatrix.view(-1, self.nnei, 4)
         nfnl = dmatrix.shape[0]
         # pre-allocate a shape to pass jit
@@ -853,8 +845,6 @@ class DescrptBlockSeA(DescriptorBlock):
                     rr.contiguous(),
                     self.filter_neuron[-1],
                 )[0]
-            elif self._apumd_enable and self._apumd_quantize_descriptor:
-                gr = filter_lower_R42GR_pt(rr.reshape(rr.shape[0], -1), ii)
             else:
                 # nfnl x nt x ng
                 gg = ll.forward(ss)
