@@ -205,13 +205,11 @@ class ActivationFn(torch.nn.Module):
         elif self.activation.lower() == "tanh":
             return torch.tanh(x)
         elif self.activation.lower() == "tanh4":
-            # APUMD device activation: even quartic tangent, C2 at the origin
-            # and flat beyond |x| = 2, matching the frozen TF kernels.
-            sign = torch.sign(x)
+            # Keep the linear term signed so autograd sees tanh4'(0) = 1.
             xclp = torch.clamp(x, -2.0, 2.0)
             xabs = torch.abs(xclp)
-            return sign * (
-                (1.0 / 16.0) * xabs.pow(4) + (-1.0 / 4.0) * xabs.pow(3) + xabs
+            return xclp + torch.sign(xclp) * (
+                (1.0 / 16.0) * xabs.pow(4) - (1.0 / 4.0) * xabs.pow(3)
             )
         elif self.activation.lower() == "relu6":
             return F.relu6(x)
