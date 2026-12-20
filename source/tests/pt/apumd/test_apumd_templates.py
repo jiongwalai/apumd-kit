@@ -137,7 +137,11 @@ def test_legacy_pt_aliases_are_still_importable(name):
     if name.endswith("_ni256"):
         if is_config:
             reference["dscp"].update(sel=256, SEL=256, NI=256)
-            reference["ctrl"]["MAX_NNEI"] = 256
+            cfg = _CONFIG.ApumdConfig({})
+            preset, _ = cfg.set_jdata_by_version("1.1.2.0")
+            reference["ctrl"] = preset["ctrl"]
+            cfg.init_from_config(getattr(_DATA, name))
+            assert (cfg.sub_version, cfg.max_nnei, cfg.dscp["sel"]) == (2, 256, 256)
         else:
             reference["apumd"]["max_nnei"] = 256
             reference["model"]["descriptor"]["sel"] = 256
