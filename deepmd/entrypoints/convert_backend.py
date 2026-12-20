@@ -71,6 +71,8 @@ def convert_backend(
                 lower_input_kind,
                 out_backend.name,
             )
+        # Schema-neutral formats serialize the dictionary without a lowering hook.
+        data.pop("lower_input_kind", None)
         lower_input_kind = None
     if "lower_kind" in sig.parameters:
         hook_kwargs["lower_kind"] = (
