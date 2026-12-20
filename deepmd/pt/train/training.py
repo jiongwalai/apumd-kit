@@ -216,6 +216,10 @@ def validate_initialization_options(
 
 
 class Trainer:
+    # Checkpoint-only writers can run without the training configuration.
+    # Only an explicitly enabled APUMD trainer stores the completed count.
+    _apumd_training: bool = False
+
     def __init__(
         self,
         config: dict[str, Any],
