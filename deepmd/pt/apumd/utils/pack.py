@@ -25,6 +25,9 @@ from deepmd.pt.apumd.utils.encode import (
 from deepmd.pt.apumd.utils.fio import (
     FioTxt,
 )
+from deepmd.utils.apumd_pack import (
+    fparam_values,
+)
 
 log = logging.getLogger(__name__)
 
@@ -72,37 +75,6 @@ def wrap_dat_extend(d: list[str], key: str, nbit: dict) -> list[str]:
     return hs
 
 
-def _flatten_float(value) -> list[np.float64]:
-    """Flatten a weight entry into a list of float64 (TF casts to float64)."""
-    arr = np.reshape(np.asarray(value, dtype=np.float64), [-1])
-    return [np.float64(v) for v in arr]
-
-
-def _first(value) -> np.float64:
-    """``weight[...][0]`` of the TF code, tolerant of 0-d/1-element entries."""
-    arr = np.reshape(np.asarray(value, dtype=np.float64), [-1])
-    return np.float64(arr[0])
-
-
 def wrap_fparam(numb_fparam: int, net_size: int, weight: dict) -> list[str]:
-    """Encode the ``fparam`` extension segment (TF ``Wrap.wrap_fparam``).
-
-    ``numb_fparam == 0`` still emits the segment: ``d_avg = d_istd = 0`` and a
-    ``zeros([0, net_size])`` weight matrix, i.e. two IEEE-754 zeros.  The
-    device always finds the segment and never has to special case it.
-
-    For ``numb_fparam > 1`` TF takes element ``[0]`` of the stored statistics,
-    so the segment is ``2 + numb_fparam * net_size`` rows and *not*
-    ``2 * numb_fparam + numb_fparam * net_size``.  ``model.pb`` is compared
-    byte for byte against the TF one, so the same (lossy) rule applies here.
-    """
-    nf = int(numb_fparam or 0)
-    if nf > 0:
-        d_avg = _first(weight["fitting_attr.t_fparam_avg"])
-        d_istd = _first(weight["fitting_attr.t_fparam_istd"])
-        d_w = _flatten_float(weight["layer_0.fweight"])
-    else:
-        d_avg = np.float64(0.0)
-        d_istd = np.float64(0.0)
-        d_w = _flatten_float(np.zeros([nf, net_size]))
-    return Encode().flt2bin_ieee([d_avg, d_istd, *d_w])
+    """Encode the v1 frame extension, including two zero words when absent."""
+    return Encode().flt2bin_ieee(fparam_values(numb_fparam, net_size, weight))

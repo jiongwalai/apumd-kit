@@ -25,12 +25,16 @@ from deepmd.pt.apumd.utils.guard import (
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Sized,
+    )
+
     import torch
 
 log = logging.getLogger(__name__)
 
 
-def _nlayer(value, neuron, default_offset: int = 0) -> int:
+def _nlayer(value: int | str | None, neuron: Sized, default_offset: int = 0) -> int:
     """Resolve an ``nlayer_fea`` / ``nlayer_fit`` entry to an ``int``.
 
     The raw config templates carry the symbolic definitions ``"len(neuron)"``
@@ -48,6 +52,10 @@ def convert_pt_name_to_apumd(name: str) -> str | None:
     # Descriptor statistics
     if "bias_atom_e" in name:
         return "fitting_attr.t_bias_atom_e"
+    if norm.endswith(".fparam_avg"):
+        return "fitting_attr.t_fparam_avg"
+    if norm.endswith(".fparam_inv_std"):
+        return "fitting_attr.t_fparam_istd"
     if ("descriptor" in norm) and (norm.endswith(".mean") or norm.endswith(".davg")):
         return "descrpt_attr.t_avg"
     if ("descriptor" in norm) and (norm.endswith(".stddev") or norm.endswith(".dstd")):
@@ -141,6 +149,12 @@ def required_weight_keys(dic: dict | None = None) -> list[str]:
         keys += [f"filter_type_all.matrix_{ll}", f"filter_type_all.bias_{ll}"]
     if apumd_cfg.version >= 1:
         keys += ["type_embed_net.matrix_1", "type_embed_net.bias_1"]
+        if apumd_cfg.numb_fparam:
+            keys += [
+                "fitting_attr.t_fparam_avg",
+                "fitting_attr.t_fparam_istd",
+                "layer_0.fweight",
+            ]
         # The two side type embedding input only exists with type embedding.
         if dic is None or "type_embed_net.matrix_1" in dic:
             keys += [
@@ -179,7 +193,7 @@ def check_weight_keys(dic: dict, strict: bool = False) -> list[str]:
     return missing
 
 
-def attach_bias_atom_e(state, dic: dict) -> None:
+def attach_bias_atom_e(state: dict[str, Any], dic: dict) -> None:
     """Attach ``t_bias_atom_e``, preferring the real ``atomic_model.out_bias``.
 
     Falls back to the fitting net's ``fitting_attr.t_bias_atom_e`` when the
@@ -204,27 +218,34 @@ def attach_bias_atom_e(state, dic: dict) -> None:
 
 
 def apply_v1_tweight_compat(dic: dict) -> None:
-    """Split a concatenated PT ``layer_0.matrix`` into matrix + ``tweight``.
+    """Split the PT and PT-Expt fitting input into APUMD v1 weights.
 
-    V1 stores the first fitting layer's type-embedding branch separately as
-    ``layer_0.tweight`` (type_emb part) while PT keeps one concatenated
-    ``[descriptor_part | type_emb_part]`` matrix.
+    Both backends append frame parameters after the descriptor's type
+    embedding. Split from the end so frame rows never enter the type table.
     """
-    if (
-        apumd_cfg.version == 1
-        and "layer_0.tweight" not in dic
-        and "layer_0.matrix" in dic
-    ):
+    if apumd_cfg.version != 1 or "layer_0.matrix" not in dic:
+        return
+    mat = dic["layer_0.matrix"]
+    nf = 0
+    if "layer_0.fweight" not in dic:
+        nf = apumd_cfg.numb_fparam
+        if not nf and "fitting_attr.t_fparam_avg" in dic:
+            # A model can be exported directly without initializing the trainer.
+            nf = dic["fitting_attr.t_fparam_avg"].size
+    ntavc = 0
+    if "layer_0.tweight" not in dic:
         ntavc = int(apumd_cfg.fitn.get("NTAVC", 0))
         if ntavc == 0:
-            ntavc = int(apumd_cfg.dscp.get("tebd_dim", 0))
-            if ntavc == 0 and apumd_cfg.version == 1:
-                ntavc = 8
-        mat = dic["layer_0.matrix"]
-        if ntavc > 0 and mat.shape[0] > ntavc:
-            nd = mat.shape[0] - ntavc
-            dic["layer_0.tweight"] = mat[nd:, :].copy()
-            dic["layer_0.matrix"] = mat[:nd, :].copy()
+            ntavc = int(apumd_cfg.dscp.get("tebd_dim", 0)) or 8
+    nd = mat.shape[0] - ntavc - nf
+    if nf and nd <= 0:
+        raise ValueError("APUMD fitting matrix has too few rows for frame parameters")
+    if nd > 0 and (nf or ntavc):
+        if nf:
+            dic["layer_0.fweight"] = mat[nd + ntavc :, :].copy()
+        if ntavc:
+            dic["layer_0.tweight"] = mat[nd : nd + ntavc, :].copy()
+        dic["layer_0.matrix"] = mat[:nd, :].copy()
 
 
 def apply_v1_two_side_ebd_compat(dic: dict) -> None:
@@ -330,6 +351,7 @@ def _configure_export_from_model_params(model_params: dict[str, Any]) -> None:
     sub_version = apumd_sub_version(int(sel), fea_size, net_size)
     apumd_cfg.init_config_by_version(1, sub_version)
     apumd_cfg.enable = True
+    apumd_cfg.numb_fparam = int(fitting_net.get("numb_fparam", 0))
     apumd_cfg.init_from_deepmd_input(deepcopy(model_params))
     type_map = model_params.get("type_map") or []
     if type_map:
