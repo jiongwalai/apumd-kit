@@ -617,15 +617,16 @@ class MapTable:
 
         N = 8192
         N2 = 32
+        prec = N / N2
+        smin_ = np.floor(smin * prec - 1) / prec
+        s_hi = smin_ + N2
         log.info("the range of s is [%s, %s]", smin, smax)
-        if (smax - smin) > 32.0:
+        if smax > s_hi:
             # The s->G LUT below covers only [smin_, smin_ + 32]: neighbors
             # whose normalized s exceeds the table upper bound index outside
             # it, which on the device is an undefined read.  Quantify the
             # offending real-space distance and abort unless the operator
             # explicitly accepts the risk.
-            prec_ = N / N2
-            s_hi = np.floor(smin * prec_ - 1) / prec_ + 32.0
             davg, dstd = get_normalize(apumd_cfg.weight)
             dstd = np.asarray(dstd, dtype=np.float64)
             davg = np.asarray(davg, dtype=np.float64)
@@ -642,7 +643,7 @@ class MapTable:
             )
             msg = (
                 f"the s range [{smin:.4f}, {smax:.4f}] exceeds the s->G table "
-                f"coverage of 32.0: {r_msg} would index outside the LUT. "
+                f"upper bound {s_hi:.8f}: {r_msg} would index outside the LUT. "
                 "Retrain with a larger rcut_smth (the smoothing interval "
                 "[rcut_smth, rcut] widens the s statistics) or a smaller dmin "
                 "spread. Set APUMD_ALLOW_SRANGE_OVERFLOW=1 to build anyway "
@@ -652,9 +653,6 @@ class MapTable:
                 log.warning("%s", msg)
             else:
                 raise ValueError(msg)
-        prec = N / N2
-        smin_ = np.floor(smin * prec - 1) / prec
-
         s_np = (
             N2 * np.reshape(np.arange(0, N + 1) / N, [-1, 1]).astype(np.float64) + smin_
         )
