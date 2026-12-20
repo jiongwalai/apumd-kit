@@ -135,6 +135,7 @@ from deepmd.pt.utils.compile_compat import trace_pad_dim as _trace_pad_dim
 from deepmd.pt.utils.finetune import (
     _learned_part_path,
     _move_learned_key,
+    migrate_apumd_concat_to_strip,
 )
 from deepmd.pt.utils.spin_finetune import (
     compute_native_spin_input_stats,
@@ -2422,6 +2423,7 @@ class Trainer(AbstractTrainer):
                             model_with_new_type_stat=model_with_new_type_stat,
                         )
 
+                migration_params = {}
                 for model_key in self.model_keys:
                     finetune_rule = finetune_links[model_key]
                     _model_key_from = finetune_rule.get_model_branch()
@@ -2439,6 +2441,11 @@ class Trainer(AbstractTrainer):
                         "descriptor" in input_model_params
                         and "descriptor" in branch_pretrained_model_params
                     ):
+                        if input_model_params["descriptor"].get("apumd_enable"):
+                            migration_params[model_key] = (
+                                input_model_params,
+                                branch_pretrained_model_params,
+                            )
                         warn_configuration_mismatch_during_finetune(
                             input_model_params["descriptor"],
                             branch_pretrained_model_params["descriptor"],
@@ -2510,6 +2517,17 @@ class Trainer(AbstractTrainer):
                         use_random = key in task_keys or (
                             fresh_fitting and ".descriptor." not in key
                         )
+                        if not use_random and model_key in migration_params:
+                            migrated = migrate_apumd_concat_to_strip(
+                                key,
+                                pretrained_key,
+                                pretrained_state,
+                                target_state[key],
+                                *migration_params[model_key],
+                            )
+                            if migrated is not None:
+                                new_state[key] = migrated
+                                continue
                         if use_random or pretrained_key not in pretrained_state:
                             if ".long_range." in key:
                                 owner = key[: key.index(".long_range.")]
