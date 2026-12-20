@@ -20,7 +20,6 @@ Pipeline (mirrors the PT backend, same artifact names):
 from __future__ import annotations
 
 import copy
-import glob
 import logging
 import os
 import re
@@ -35,6 +34,7 @@ from typing import (
 import torch
 import torch.distributed as dist
 
+from deepmd.pt.apumd.utils.checkpoint import latest_checkpoint
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
 )
@@ -106,25 +106,8 @@ def _on_primary(action: Callable[..., Any], *args: Any) -> Any:
 
 
 def _latest_ckpt(save_ckpt_prefix: str) -> str | None:
-    """Return the latest pt_expt checkpoint under ``save_ckpt_prefix``.
-
-    pt_expt checkpoint store names are ``<prefix>-<step>.pt`` (plus optional
-    EMA copies); the highest step wins.
-    """
-    cands = []
-    for path in glob.glob(f"{glob.escape(save_ckpt_prefix)}-*.pt"):
-        m = re.search(r"-(\d+)\.pt$", path)
-        if m is not None and "ema" not in os.path.basename(path).lower():
-            cands.append((int(m.group(1)), path))
-    if cands:
-        return max(cands)[1]
-    # The trainer also publishes a ``<save_ckpt>.pt`` symlink to the final
-    # checkpoint; accept it when no step-suffixed candidate is visible (e.g.
-    # the periodic store lives in a different save_dir).
-    final_link = f"{save_ckpt_prefix}.pt"
-    if os.path.isfile(final_link):
-        return final_link
-    return None
+    """Resolve the trainer publication or the latest exact numbered prefix."""
+    return latest_checkpoint(save_ckpt_prefix)
 
 
 def _require_ckpt(prefix: str) -> str:
