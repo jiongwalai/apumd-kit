@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from __future__ import annotations
 
+import copy
 import os
 
 import numpy as np
 import torch
 
 from deepmd.pt.apumd.descriptor.se_a import (
+    DescriptorTables,
     build_davg_dstd_pt,
     check_switch_range_pt,
     filter_GR2D_pt,
@@ -46,8 +48,54 @@ def _dump_npz_once(tag: str, **arrays: torch.Tensor) -> None:
     _APUMD_DUMP_DONE_TAGS.add(tag)
 
 
+def snapshot_descriptor_tables() -> DescriptorTables:
+    """Bind the current QNN lookup data to a single descriptor instance."""
+    return DescriptorTables(
+        copy.deepcopy(apumd_cfg.dscp),
+        copy.deepcopy(apumd_cfg.nbit),
+        copy.deepcopy(apumd_cfg.map),
+    )
+
+
+def quantized_nlist(
+    nlist: torch.Tensor, extended_atype: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert edges to virtual atoms to padding before looking up distances."""
+    nf, nloc, _ = nlist.shape
+    neighbors = torch.gather(
+        extended_atype, 1, nlist.clamp_min(0).reshape(nf, -1)
+    ).reshape_as(nlist)
+    valid = (nlist >= 0) & (neighbors >= 0) & (extended_atype[:, :nloc, None] >= 0)
+    return nlist.masked_fill(~valid, -1), neighbors.masked_fill(~valid, -1)
+
+
+def mask_quantized_neighbors(
+    r4: torch.Tensor,
+    recovered_switch: torch.Tensor,
+    nlist: torch.Tensor,
+    extended_atype: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mask virtual atoms while retaining the device's radial padding term."""
+    valid = nlist >= 0
+    # TF and the APUMD tables normalize a missing slot's raw zero to
+    # -mean/std. Dropping that radial constant would change trained models.
+    radial = (extended_atype[:, : nlist.shape[1], None] >= 0).expand_as(nlist)
+    rows = r4.reshape(-1, 4)
+    masked = torch.cat(
+        (
+            rows[:, :1].masked_fill(~radial.reshape(-1, 1), 0),
+            rows[:, 1:].masked_fill(~valid.reshape(-1, 1), 0),
+        ),
+        dim=1,
+    )
+    return (
+        masked.reshape_as(r4),
+        recovered_switch.masked_fill(~valid.reshape_as(recovered_switch), 0),
+    )
+
+
 def descrpt2r4_pt(
-    inputs: torch.Tensor, atype: torch.Tensor
+    inputs: torch.Tensor, atype: torch.Tensor, *, tables: DescriptorTables | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map (r^2, x, y, z) to normalized R4 descriptor and switch k.
 
@@ -58,25 +106,26 @@ def descrpt2r4_pt(
     k : torch.Tensor
         Switch function values [nloc*NIDP, 1].
     """
-    nidp = apumd_cfg.dscp["NIDP"]
+    cfg = apumd_cfg if tables is None else tables
+    nidp = cfg.dscp["NIDP"]
     ndescrpt = nidp * 4
     x = inputs.reshape(-1, 4)
     u = flt_apumd(x[:, 0:1])
     rji = flt_apumd(x[:, 1:4])
     # 3-channel table: s, h, k (aligned with TF descrpt2shkr)
     table = np.concatenate(
-        [apumd_cfg.map["s"][0], apumd_cfg.map["h"][0], apumd_cfg.map["k"][0]],
+        [cfg.map["s"][0], cfg.map["h"][0], cfg.map["k"][0]],
         axis=1,
     )
     table_grad = np.concatenate(
         [
-            apumd_cfg.map["s_grad"][0],
-            apumd_cfg.map["h_grad"][0],
-            apumd_cfg.map["k_grad"][0],
+            cfg.map["s_grad"][0],
+            cfg.map["h_grad"][0],
+            cfg.map["k_grad"][0],
         ],
         axis=1,
     )
-    info = _flatten_cfg(apumd_cfg.map["cfg_u2s"])
+    info = _flatten_cfg(cfg.map["cfg_u2s"])
     shk = map_flt_apumd(
         u,
         torch.tensor(table, dtype=u.dtype, device=u.device),
@@ -91,12 +140,8 @@ def descrpt2r4_pt(
     # then a single flt_apumd truncation.  The previous PT code used
     # davg_opp/dstd_inv with mul_flt_apumd and extra intermediate flt_apumd
     # calls, introducing additional truncation that diverged from TF/FPGA.
-    dstd_inv = torch.tensor(
-        apumd_cfg.map["dstd_inv"], dtype=s_raw.dtype, device=s_raw.device
-    )
-    davg_opp = torch.tensor(
-        apumd_cfg.map["davg_opp"], dtype=s_raw.dtype, device=s_raw.device
-    )
+    dstd_inv = torch.tensor(cfg.map["dstd_inv"], dtype=s_raw.dtype, device=s_raw.device)
+    davg_opp = torch.tensor(cfg.map["davg_opp"], dtype=s_raw.dtype, device=s_raw.device)
     atype_expand = atype.reshape(-1, 1).long()
     std_inv = dstd_inv.index_select(0, atype_expand.reshape(-1)).reshape(-1, 4)
     avg_opp = davg_opp.index_select(0, atype_expand.reshape(-1)).reshape(-1, 4)
@@ -136,24 +181,25 @@ def filter_lower_R42GR_pt(
     atype: torch.Tensor,
     nei_type_vec: torch.Tensor,
     recovered_switch: torch.Tensor,
-):
+    *,
+    tables: DescriptorTables | None = None,
+) -> torch.Tensor:
     """Compute G*R with TF-aligned formula: G = Gs + Gs * (Gt * k)."""
+    cfg = apumd_cfg if tables is None else tables
     shape_i = inputs_i.shape
-    m1 = apumd_cfg.dscp["M1"]
-    ntype = apumd_cfg.dscp["ntype"]
-    nidp = apumd_cfg.dscp["NIDP"]
+    m1 = cfg.dscp["M1"]
+    ntype = cfg.dscp["ntype"]
+    nidp = cfg.dscp["NIDP"]
     x = flt_apumd(inputs_i.reshape(-1, 4))
     x1, x2 = copy_flt_apumd(x)
     s = x1[:, 0:1]
-    table = torch.tensor(apumd_cfg.map["g"][0], dtype=s.dtype, device=s.device)
-    table_grad = torch.tensor(
-        apumd_cfg.map["g_grad"][0], dtype=s.dtype, device=s.device
-    )
+    table = torch.tensor(cfg.map["g"][0], dtype=s.dtype, device=s.device)
+    table_grad = torch.tensor(cfg.map["g_grad"][0], dtype=s.dtype, device=s.device)
     info = torch.tensor(
-        _flatten_cfg(apumd_cfg.map["cfg_s2g"]), dtype=s.dtype, device=s.device
+        _flatten_cfg(cfg.map["cfg_s2g"]), dtype=s.dtype, device=s.device
     )
     gs = flt_apumd(map_flt_apumd(s, table, table_grad, info)).reshape(-1, m1)
-    two_embd = torch.tensor(apumd_cfg.map["gt"], dtype=s.dtype, device=s.device)
+    two_embd = torch.tensor(cfg.map["gt"], dtype=s.dtype, device=s.device)
     atype_expand = atype.reshape(-1, 1)
     idx_i = atype_expand * (ntype + 1)
     nei_type_safe = torch.where(
@@ -191,4 +237,7 @@ __all__ = [
     "descrpt2r4_pt",
     "filter_GR2D_pt",
     "filter_lower_R42GR_pt",
+    "mask_quantized_neighbors",
+    "quantized_nlist",
+    "snapshot_descriptor_tables",
 ]

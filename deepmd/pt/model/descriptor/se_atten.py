@@ -24,6 +24,9 @@ from deepmd.pt.apumd.descriptor.se_atten import (
     descrpt2r4_pt,
     filter_GR2D_pt,
     filter_lower_R42GR_pt,
+    mask_quantized_neighbors,
+    quantized_nlist,
+    snapshot_descriptor_tables,
 )
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
@@ -459,6 +462,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
         self._apumd_enable: bool = bool(apumd_enable) or training_apumd
         self._apumd_quantize_descriptor: bool = (
             training_apumd and apumd_cfg.quantize_descriptor
+        )
+        self._apumd_tables = (
+            snapshot_descriptor_tables() if self._apumd_quantize_descriptor else None
         )
         self._apumd_force_two_side_strip = bool(apumd_two_side_strip) or (
             training_apumd
@@ -1169,8 +1175,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        """QNN quantize_descriptor path (uses apumd_cfg tables, not JIT-scriptable)."""
-        atype = extended_atype[:, :nloc]
+        """Evaluate a QNN descriptor with the tables bound at construction."""
+        atype = extended_atype[:, :nloc].clamp_min(0)
+        nlist, nei_type = quantized_nlist(nlist, extended_atype)
         dmatrix, diff, sw = prod_env_mat_apumd_quantize_pt(
             extended_coord,
             nlist,
@@ -1179,22 +1186,20 @@ class DescrptBlockSeAtten(DescriptorBlock):
             self.rcut_smth,
             protection=self.env_protection,
         )
-        dmatrix_q, recovered_switch = descrpt2r4_pt(dmatrix, atype)
-        dmatrix_q = dmatrix_q.view(-1, self.nnei, 4)
-        nlist_safe = torch.where(nlist == -1, 0, nlist)
-        nei_type = torch.gather(
-            extended_atype,
-            dim=1,
-            index=nlist_safe.reshape(nb, nloc * nnei),
-        ).reshape(nb, nloc, nnei)
-        nei_type = torch.where(nlist == -1, self.ntypes, nei_type)
+        dmatrix_q, recovered_switch = descrpt2r4_pt(
+            dmatrix, atype, tables=self._apumd_tables
+        )
+        dmatrix_q, recovered_switch = mask_quantized_neighbors(
+            dmatrix_q, recovered_switch, nlist, extended_atype
+        )
         gr = filter_lower_R42GR_pt(
             dmatrix_q.reshape(-1, self.nnei * 4),
             atype.reshape(-1),
             nei_type.reshape(-1, self.nnei),
             recovered_switch,
+            tables=self._apumd_tables,
         )
-        result, qmat = filter_GR2D_pt(gr)
+        result, qmat = filter_GR2D_pt(gr, tables=self._apumd_tables)
         return (
             result.view(nframes, nloc, -1),
             None,
