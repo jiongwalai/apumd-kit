@@ -69,6 +69,7 @@ from deepmd.pt.model.descriptor.sezm_nn import (
     strip_lora_from_extra_state,
 )
 from deepmd.pt.model.model import (
+    DPZBLModel,
     get_model,
     get_zbl_model,
 )
@@ -147,6 +148,7 @@ from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
 )
 from deepmd.pt.apumd.utils.guard import (
+    APUMD_FITTING_ACTIVATION,
     config_diff,
     config_snapshot,
     validate_apumd_model,
@@ -199,6 +201,20 @@ from deepmd.utils.stat_file import (
 log = logging.getLogger(__name__)
 
 
+def validate_initialization_options(
+    init_model: str | None,
+    restart_model: str | None,
+    finetune_model: str | None,
+    init_frz_model: str | None,
+) -> None:
+    """A trainer can read initial state from exactly one source at most."""
+    options = (init_model, restart_model, finetune_model, init_frz_model)
+    if sum(option is not None for option in options) > 1:
+        raise ValueError(
+            "--init-model, --restart, --finetune and --init-frz-model are mutually exclusive"
+        )
+
+
 class Trainer:
     def __init__(
         self,
@@ -219,6 +235,9 @@ class Trainer:
         Args:
         - config: The Dict-like configuration with training options.
         """
+        validate_initialization_options(
+            init_model, restart_model, finetune_model, init_frz_model
+        )
         if init_model is not None:
             resume_model = init_model
         elif restart_model is not None:
@@ -245,15 +264,19 @@ class Trainer:
         apumd_cfg.enable = False
         apumd_cfg.init_from_jdata(apumd_param)
         if apumd_cfg.enable:
-            _model_for_apumd = (
-                model_params["model_dict"][
-                    next(iter(model_params["model_dict"].keys()))
-                ]
-                if "model_dict" in model_params
-                else model_params
-            )
-            # B4: the device pack only supports the v1 se_atten CNN.
-            validate_apumd_model(_model_for_apumd, allow_fitting_tanh=True)
+            # Persist the effective build settings even when callers bypass
+            # train-apumd. A new process rebuilds from model_params alone.
+            models = model_params.get("model_dict", {"Default": model_params})
+            for model_config in models.values():
+                validate_apumd_model(model_config, allow_fitting_tanh=True)
+                descriptor = model_config["descriptor"]
+                descriptor["apumd_enable"] = True
+                if descriptor.get("tebd_input_mode") == "strip":
+                    descriptor["apumd_two_side_strip"] = True
+                model_config.setdefault("fitting_net", {})["activation_function"] = (
+                    APUMD_FITTING_ACTIVATION
+                )
+            _model_for_apumd = next(iter(models.values()))
             _loaded_config = config_snapshot(getattr(apumd_cfg, "config", None))
             apumd_cfg.init_from_deepmd_input(_model_for_apumd)
             apumd_cfg.disp_message()
@@ -504,17 +527,7 @@ class Trainer:
             )
         # SeZM specific process for DeNS training
         prepare_model_for_loss(self.model, loss_params_for_model)
-        if apumd_cfg.enable and (
-            apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
-        ):
-            if self.multi_task:
-                for _mk in self.model_keys:
-                    _m = self.model[_mk]
-                    apply_qnn_restore_policy(_m.get_descriptor(), _m.get_fitting_net())
-            else:
-                apply_qnn_restore_policy(
-                    self.model.get_descriptor(), self.model.get_fitting_net()
-                )
+        self._apply_qnn_policy(load_weights=True)
 
         # Loss
         if not self.multi_task:
@@ -750,6 +763,24 @@ class Trainer:
             self._training_batch_attempts = 1
         self._discarded_training_batches = 0
 
+        # Seed the atom bias after computing statistics. An explicit checkpoint
+        # takes precedence over this initial value, just as for the weights.
+        if apumd_cfg.enable and apumd_cfg.weight is not None:
+            t_bias = apumd_cfg.weight.get("t_bias_atom_e")
+            if t_bias is not None:
+                target = (
+                    self.model[self.model_keys[0]] if self.multi_task else self.model
+                )
+                # The exporter reads this same energy channel. Adding the
+                # baseline to the fitting output as well would count it twice.
+                bias = target.get_out_bias()[0, :, 0]
+                with torch.no_grad():
+                    bias.copy_(
+                        torch.as_tensor(
+                            t_bias, dtype=bias.dtype, device=bias.device
+                        ).reshape_as(bias)
+                    )
+
         # JIT
         if JIT:
             self.model = torch.jit.script(self.model)
@@ -785,7 +816,9 @@ class Trainer:
                 else 0
             )
             if self.rank == 0:
-                if force_load:
+                # Fine-tuning loads the source architecture first. Its missing
+                # buffers must come from that architecture, before migration.
+                if force_load and finetune_model is None:
                     input_keys = list(state_dict.keys())
                     target_keys = list(self.wrapper.state_dict().keys())
                     missing_keys = [
@@ -811,6 +844,7 @@ class Trainer:
                 # update model params in the pretrained model
                 if finetune_model is not None:
                     new_state_dict = {}
+                    reinitialized_keys = []
                     target_state_dict = self.wrapper.state_dict()
                     # pretrained_model
                     pretrained_model_params = state_dict["_extra_state"]["model_params"]
@@ -933,14 +967,17 @@ class Trainer:
                             if migrated_value is not None:
                                 _new_state_dict[item_key] = migrated_value
                                 continue
+                            # Standard checkpoints omit the ZBL model wrapper.
+                            if (
+                                new_key not in _origin_state_dict
+                                and ".models.0." in new_key
+                            ):
+                                new_key = new_key.replace(".models.0.", ".")
                             if (
                                 not use_random_initialization
                                 and new_key not in _origin_state_dict
                             ):
-                                # for ZBL models finetuning from standard models
-                                if ".models.0." in new_key:
-                                    new_key = new_key.replace(".models.0.", ".")
-                                elif ".models.1." in new_key:
+                                if ".models.1." in new_key:
                                     use_random_initialization = True
                                 elif new_key.endswith(
                                     (".contact_clamp.edges", ".contact_clamp.contacts")
@@ -949,6 +986,9 @@ class Trainer:
                                     # unbridged source records its contacts
                                     # and data edges from the covalent start.
                                     use_random_initialization = True
+                                elif force_load:
+                                    use_random_initialization = True
+                                    reinitialized_keys.append(item_key)
                                 else:
                                     raise KeyError(
                                         f"Key {new_key} not found in pretrained model."
@@ -973,6 +1013,12 @@ class Trainer:
                             new_state_dict,
                             state_dict,
                             target_state_dict,
+                        )
+                    if reinitialized_keys:
+                        log.warning(
+                            "Force load kept the initial values for target keys "
+                            "missing from the pretrained model: %s",
+                            reinitialized_keys,
                         )
                     state_dict = new_state_dict
                     state_dict["_extra_state"] = self.wrapper.state_dict()[
@@ -1036,31 +1082,8 @@ class Trainer:
                 log.warning(
                     f"Checkpoint loaded non-strictly. Missing keys: {missing}, Unexpected keys: {unexpected}"
                 )
-        if apumd_cfg.enable and (
-            apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
-        ):
-            if self.multi_task:
-                for _mk in self.model_keys:
-                    _m = self.model[_mk]
-                    apply_qnn_restore_policy(_m.get_descriptor(), _m.get_fitting_net())
-            else:
-                apply_qnn_restore_policy(
-                    self.model.get_descriptor(), self.model.get_fitting_net()
-                )
-        if apumd_cfg.enable and apumd_cfg.weight is not None:
-            t_bias = apumd_cfg.weight.get("t_bias_atom_e", None)
-            if t_bias is not None:
-                _target = (
-                    self.model
-                    if not self.multi_task
-                    else self.model[self.model_keys[0]]
-                )
-                fitting = _target.get_fitting_net()
-                if hasattr(fitting, "bias_atom_e"):
-                    t_bias_t = torch.tensor(t_bias, dtype=fitting.bias_atom_e.dtype)
-                    if t_bias_t.shape != fitting.bias_atom_e.shape:
-                        t_bias_t = t_bias_t.reshape(fitting.bias_atom_e.shape)
-                    fitting.bias_atom_e.data.copy_(t_bias_t)
+        if has_initial_state:
+            self._apply_qnn_policy(load_weights=False)
 
         # Multi-task share params
         if shared_links is not None:
@@ -1273,6 +1296,24 @@ class Trainer:
         # Log model parameter count
         if is_node_main_process(self.rank):
             self._log_parameter_count()
+
+    def _apply_qnn_policy(self, *, load_weights: bool) -> None:
+        if not apumd_cfg.enable or not (
+            apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
+        ):
+            return
+        for key in self.model_keys:
+            model = self.model[key] if self.multi_task else self.model
+            # ZBL combines the learned DP branch with a fixed pair table.
+            # Only the DP branch owns the descriptor and fitting network.
+            learned = model.atomic_model
+            if isinstance(model, DPZBLModel):
+                learned = learned.models[0]
+            apply_qnn_restore_policy(
+                learned.descriptor,
+                learned.fitting_net,
+                load_weights=load_weights,
+            )
 
     def _run_stat_on_chief(
         self,

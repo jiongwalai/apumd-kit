@@ -78,6 +78,23 @@ def _latest_ckpt_file(save_ckpt_prefix: str) -> str | None:
     return max(cands, key=lambda p: (_ckpt_step_from_name(p), os.path.getmtime(p)))
 
 
+def _dp_state_from_zbl(state: Mapping) -> dict:
+    """Extract the DP branch with the energy offset outside the switch."""
+    dp_state = {
+        k.replace("atomic_model.models.0.", "atomic_model."): v
+        for k, v in state.items()
+        if "atomic_model.models.0." in k
+        or k == "_extra_state"
+        or k.rsplit(".", 1)[-1] in ("min_nbor_dist", "_min_nbor_dist")
+    }
+    # The composite adds its own output statistics after mixing the two
+    # branches. At full DP weight both offsets contribute to the energy.
+    for key, bias in state.items():
+        if key.endswith("atomic_model.out_bias"):
+            dp_state[key] = dp_state[key] + bias if key in dp_state else bias
+    return dp_state
+
+
 def _save_weight_from_ckpt(
     model_config_json: str, ckpt_file: str, weight_file: str
 ) -> bool:
@@ -99,11 +116,7 @@ def _save_weight_from_ckpt(
     is_zbl = any("atomic_model.models.0." in k for k in state)
     model_cfg = copy.deepcopy(cfg["model"])
     if is_zbl:
-        state = {
-            k.replace("atomic_model.models.0.", "atomic_model."): v
-            for k, v in state.items()
-            if "atomic_model.models.0." in k or k in ("_extra_state", "_min_nbor_dist")
-        }
+        state = _dp_state_from_zbl(state)
         for zkey in ZBL_MODEL_KEYS:
             model_cfg.pop(zkey, None)
     with apumd_cfg.model_build():
@@ -898,6 +911,9 @@ def train_apumd(
       never produces ``config_qnn.npy``.
     * ``all`` (default) = ``s1`` and, when QNN has steps, ``s2``.
     """
+    pt_training.validate_initialization_options(
+        init_model, restart, finetune, init_frz_model
+    )
     if step not in ("all", "s1", "s2"):
         raise ValueError(f"Unknown --step {step!r}; expected one of all/s1/s2.")
     if export not in (None, "all", "pt"):
@@ -1156,7 +1172,7 @@ def train_apumd(
                 finetune=finetune,
                 init_frz_model=None,
                 model_branch="",
-                skip_neighbor_stat=False,
+                skip_neighbor_stat=skip_neighbor_stat,
                 force_load=force_load,
                 output=out_cnn,
             )
@@ -1215,19 +1231,14 @@ def train_apumd(
                     log.warning("APUMD: failed to freeze model: %s", e)
                 if _save_weight_from_ckpt(out_cnn, selected_ckpt, weight_cnn):
                     _update_config_from_weights(config_cnn, weight_cnn)
-                    if export == "pt":
-                        # B6: --export pt stops after the frozen graph and
-                        # weight.npy. Full-periodic-table models (ntype beyond
-                        # the device ntype_max) have no device package anyway.
-                        log.info(
-                            "APUMD: --export pt; skip mapt/wrap (software export only)"
-                        )
-                    else:
+                    # A software-only QNN still needs the CNN lookup tables.
+                    if export != "pt" or run_s2:
                         mapt(
                             apumd_config=config_cnn,
                             apumd_weight=weight_cnn,
                             apumd_map=map_cnn,
                         )
+                    if export != "pt":
                         # B5/B8: the device package is produced on the main path so
                         # that a zero step QNN cannot be the only reason model.pb
                         # exists.
@@ -1255,6 +1266,14 @@ def train_apumd(
         out_qnn = os.path.join(path_out, "out_qnn.json")
 
         if rank == 0:
+            if step == "s2" and not os.path.isfile(map_cnn):
+                if not os.path.isfile(weight_cnn):
+                    raise FileNotFoundError(f"QNN initialization needs {weight_cnn}")
+                mapt(
+                    apumd_config=config_cnn,
+                    apumd_weight=weight_cnn,
+                    apumd_map=map_cnn,
+                )
             _cnn_out_json = out_cnn  # apumd/out.json
             _input_for_qnn = _cnn_out_json if os.path.isfile(_cnn_out_json) else INPUT
             jdata = normalized_input(_input_for_qnn, path_cnn, config_cnn)

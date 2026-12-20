@@ -9,11 +9,12 @@ activation is unchanged.
 from __future__ import annotations
 
 import logging
+from typing import (
+    TYPE_CHECKING,
+)
 
 import torch
 import torch.nn as nn
-
-log = logging.getLogger(__name__)
 
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
@@ -25,10 +26,16 @@ from deepmd.pt.apumd.utils.network import (
     tanh4_flt_apumd,
 )
 
+if TYPE_CHECKING:
+    import numpy as np
+
+log = logging.getLogger(__name__)
+
 __all__ = [
     "ApumdFittingLayer",
     "apply_qnn_restore_policy",
     "apumd_fitting_forward",
+    "apumd_fitting_layer_forward",
     "forward_fitting_net_apumd",
     "one_layer_apumd",
 ]
@@ -184,7 +191,12 @@ def _restore_descriptor_weights_from_apumd(descriptor_module: nn.Module) -> None
         get_type_embedding_weight,
     )
 
-    def _try_set(layer, w_np, b_np, idt_np=None):
+    def _try_set(
+        layer: nn.Module,
+        w_np: np.ndarray | None,
+        b_np: np.ndarray | None,
+        idt_np: np.ndarray | None = None,
+    ) -> None:
         if w_np is not None and hasattr(layer, "matrix"):
             w_t = torch.tensor(
                 w_np, dtype=layer.matrix.dtype, device=layer.matrix.device
@@ -272,14 +284,15 @@ def _restore_fitting_weights_from_apumd(fitting_module: nn.Module) -> None:
 
     from deepmd.pt.apumd.utils.weight import get_type_weight
 
-    nlayer_fit = int(apumd_cfg.fitn.get("nlayer_fit", 4))
     for net_idx, net in enumerate(networks):
         net_layers = getattr(net, "layers", None)
         if net_layers is None:
             continue
         type_i = 0 if apumd_cfg.version == 1 else net_idx
         for ll_idx, layer in enumerate(net_layers):
-            w_np, b_np, idt_np = get_fitnet_weight(weight, type_i, ll_idx, nlayer_fit)
+            w_np, b_np, idt_np = get_fitnet_weight(
+                weight, type_i, ll_idx, len(net_layers)
+            )
             if w_np is not None and hasattr(layer, "matrix"):
                 w_t = torch.tensor(
                     w_np, dtype=layer.matrix.dtype, device=layer.matrix.device
@@ -300,6 +313,17 @@ def _restore_fitting_weights_from_apumd(fitting_module: nn.Module) -> None:
             # V1 first fitting layer: restore tweight (type-embedding branch)
             if ll_idx == 0 and apumd_cfg.version == 1:
                 tw_np = get_type_weight(weight, 0)
+                nf = fitting_module.numb_fparam
+                if nf and "layer_0.fweight" in weight:
+                    frame = layer.matrix[-nf:]
+                    with torch.no_grad():
+                        frame.copy_(
+                            torch.as_tensor(
+                                weight["layer_0.fweight"],
+                                dtype=frame.dtype,
+                                device=frame.device,
+                            )
+                        )
                 if tw_np is not None and hasattr(layer, "matrix"):
                     tw_t = torch.tensor(
                         tw_np, dtype=layer.matrix.dtype, device=layer.matrix.device
@@ -307,31 +331,112 @@ def _restore_fitting_weights_from_apumd(fitting_module: nn.Module) -> None:
                     if hasattr(layer, "tweight") and layer.tweight is not None:
                         if tw_t.shape == layer.tweight.shape:
                             layer.tweight.data.copy_(tw_t)
-                    elif layer.matrix.shape[0] > tw_t.shape[0]:
-                        nd = layer.matrix.shape[0] - tw_t.shape[0]
-                        layer.matrix.data[nd:, :] = tw_t
+                    elif layer.matrix.shape[0] > tw_t.shape[0] + nf:
+                        end = layer.matrix.shape[0] - nf
+                        with torch.no_grad():
+                            layer.matrix[end - tw_t.shape[0] : end, :].copy_(tw_t)
     log.info("APUMD: restored fitting network weights from apumd_cfg.weight")
 
 
 def apply_qnn_restore_policy(
-    descriptor_module: nn.Module, fitting_module: nn.Module
+    descriptor_module: nn.Module,
+    fitting_module: nn.Module,
+    *,
+    load_weights: bool = True,
 ) -> None:
-    """Apply QNN restore trainability policy and load weights from apumd_cfg.weight.
+    """Set QNN trainability and optionally initialize from the CNN tables.
 
-    - restore_descriptor=True: freeze descriptor parameters, load descriptor weights
-    - restore_fitting_net=True: load fitting weights from apumd_cfg.weight, keep trainable
+    After loading a checkpoint, pass ``load_weights=False`` to preserve its
+    parameters. The checkpoint does not encode the QNN trainability policy.
     """
-    if apumd_cfg.enable and (
-        apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net
-    ):
+    if not apumd_cfg.enable:
+        return
+    if load_weights and (apumd_cfg.restore_descriptor or apumd_cfg.restore_fitting_net):
         _restore_descriptor_weights_from_apumd(descriptor_module)
-    if apumd_cfg.enable and apumd_cfg.restore_descriptor:
+    if apumd_cfg.restore_descriptor:
         for p in descriptor_module.parameters():
             p.requires_grad = False
-    if apumd_cfg.enable and apumd_cfg.restore_fitting_net:
-        _restore_fitting_weights_from_apumd(fitting_module)
+    if apumd_cfg.restore_fitting_net:
+        if load_weights:
+            _restore_fitting_weights_from_apumd(fitting_module)
         for p in fitting_module.parameters():
             p.requires_grad = True
+
+
+def apumd_fitting_layer_forward(
+    x: torch.Tensor,
+    matrix: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    ntavc: int,
+    numb_fparam: int,
+    tweight: torch.Tensor | None,
+    is_final: bool,
+    has_act: bool,
+    quantize_fitting: bool,
+    nbit_data_fl: int,
+    nbit_short_fl: int,
+    idt: torch.Tensor | None,
+    resnet: bool,
+) -> torch.Tensor:
+    """Apply a fitting layer to PT or PT-Expt tensors without changing their owners.
+
+    V1 inputs are ordered as descriptor, type embedding, frame parameters.
+    The last two products are rounded separately before adding the bias.
+    """
+    use_tweight = ntavc > 0
+    tw: torch.Tensor | None = None
+    nd = x.shape[-1] - ntavc - numb_fparam
+    x_main = x[..., :nd] if ntavc or numb_fparam else x
+    w_main = matrix[:nd, :] if ntavc or numb_fparam else matrix
+    if use_tweight:
+        x_tebd = x[..., nd : nd + ntavc]
+        if tweight is not None:
+            tw = tweight
+        elif matrix.shape[0] >= nd + ntavc:
+            tw = matrix[nd : nd + ntavc, :]
+    if numb_fparam:
+        frame = torch.matmul(x[..., -numb_fparam:], matrix[-numb_fparam:, :])
+    if quantize_fitting:
+        wq = quantize_apumd(w_main, 1, nbit_data_fl, nbit_data_fl, -1)
+        bq = (
+            quantize_apumd(bias, 1, nbit_data_fl, nbit_data_fl, -1)
+            if bias is not None
+            else None
+        )
+        xq = quantize_apumd(x_main, 1, nbit_data_fl, nbit_data_fl, -1)
+        norm_mode = 0 if is_final else 1
+        y = matmul_fitnet_apumd(xq, wq, nbit_data_fl, nbit_short_fl, norm_mode)
+        y = quantize_apumd(y, 1, nbit_data_fl, nbit_data_fl - 2, -1)
+        if use_tweight and tw is not None:
+            wx2 = torch.matmul(x_tebd, tw)
+            wx2 = quantize_apumd(wx2, 1, nbit_data_fl, nbit_data_fl, -1)
+            y = y + wx2
+        if numb_fparam:
+            y = y + quantize_apumd(frame, 1, nbit_data_fl, nbit_data_fl, -1)
+        if bq is not None:
+            y = quantize_apumd(y + bq, 1, nbit_data_fl, nbit_data_fl, -1)
+        if has_act:
+            y = tanh4_flt_apumd(y)
+        y = quantize_apumd(y, 1, nbit_data_fl, nbit_data_fl, -1)
+    else:
+        y = torch.matmul(x_main, w_main)
+        if use_tweight and tw is not None:
+            y = y + torch.matmul(x_tebd, tw)
+        if numb_fparam:
+            y = y + frame
+        if bias is not None:
+            y = y + bias
+        if has_act:
+            y = tanh4(y)
+    if idt is not None:
+        y = y * idt
+    if resnet:
+        if x.shape[-1] == y.shape[-1]:
+            y = y + x
+        elif 2 * x.shape[-1] == y.shape[-1]:
+            y = y + torch.concat([x, x], dim=-1)
+    return y
 
 
 def apumd_fitting_forward(
@@ -343,6 +448,7 @@ def apumd_fitting_forward(
     quantize_fitting: bool,
     nbit_data_fl: int,
     nbit_short_fl: int,
+    numb_fparam: int = 0,
 ) -> torch.Tensor:
     """APUMD fitting forward aligned with TF ``one_layer_apumd`` (CNN: tanh4; QNN: quantize).
 
@@ -366,61 +472,27 @@ def apumd_fitting_forward(
             and (act_name is not None)
             and (str(act_name).lower() not in ("none", "linear"))
         )
-        use_tweight = version == 1 and li == 0 and ntavc > 0
-        tw: torch.Tensor | None = None
-        if use_tweight:
-            nd = x_in.shape[-1] - ntavc
-            x_main = x_in[..., :nd]
-            x_tebd = x_in[..., nd:]
-            if hasattr(layer, "tweight") and (getattr(layer, "tweight") is not None):
-                tw = layer.tweight
-            elif layer.matrix.shape[0] >= nd + ntavc:
-                tw = layer.matrix[nd : nd + ntavc, :]
-            w_main = (
-                layer.matrix[:nd, :] if layer.matrix.shape[0] >= nd else layer.matrix
-            )
-        else:
-            x_main = x_in
-            w_main = layer.matrix
-        if qnn:
-            wq = quantize_apumd(w_main, 1, nbit_data_fl, nbit_data_fl, -1)
-            bq = (
-                quantize_apumd(layer.bias, 1, nbit_data_fl, nbit_data_fl, -1)
-                if layer.bias is not None
-                else None
-            )
-            xq = quantize_apumd(x_main, 1, nbit_data_fl, nbit_data_fl, -1)
-            norm_mode = 0 if is_final else 1
-            y = matmul_fitnet_apumd(xq, wq, nbit_data_fl, nbit_short_fl, norm_mode)
-            y = quantize_apumd(y, 1, nbit_data_fl, nbit_data_fl - 2, -1)
-            if use_tweight and tw is not None:
-                wx2 = torch.matmul(x_tebd, tw)
-                wx2 = quantize_apumd(wx2, 1, nbit_data_fl, nbit_data_fl, -1)
-                y = y + wx2
-            if bq is not None:
-                y = quantize_apumd(y + bq, 1, nbit_data_fl, nbit_data_fl, -1)
-            if has_act:
-                y = tanh4_flt_apumd(y)
-            y = quantize_apumd(y, 1, nbit_data_fl, nbit_data_fl, -1)
-        else:
-            y = torch.matmul(x_main, w_main)
-            if use_tweight and tw is not None:
-                y = y + torch.matmul(x_tebd, tw)
-            if layer.bias is not None:
-                y = y + layer.bias
-            if has_act:
-                y = tanh4(y)
-        if getattr(layer, "idt", None) is not None:
-            y = y * layer.idt
-        if getattr(layer, "resnet", False):
-            if x_in.shape[-1] == y.shape[-1]:
-                y = y + x_in
-            elif 2 * x_in.shape[-1] == y.shape[-1]:
-                y = y + torch.concat([x_in, x_in], dim=-1)
+        y = apumd_fitting_layer_forward(
+            x_in,
+            layer.matrix,
+            layer.bias,
+            ntavc=ntavc if version == 1 and li == 0 else 0,
+            numb_fparam=numb_fparam if version == 1 and li == 0 else 0,
+            tweight=getattr(layer, "tweight", None),
+            is_final=is_final,
+            has_act=has_act,
+            quantize_fitting=qnn,
+            nbit_data_fl=nbit_data_fl,
+            nbit_short_fl=nbit_short_fl,
+            idt=getattr(layer, "idt", None),
+            resnet=getattr(layer, "resnet", False),
+        )
     return y
 
 
-def forward_fitting_net_apumd(net, x, atype=None):  # type: ignore[no-untyped-def]
+def forward_fitting_net_apumd(
+    net: nn.Module, x: torch.Tensor, atype: torch.Tensor | None = None
+) -> torch.Tensor:
     """Run fitting network with APUMD policy (reads live ``apumd_cfg``).
 
     Wrapper around :func:`apumd_fitting_forward` for tests and scripts. Weight restore
@@ -432,6 +504,7 @@ def forward_fitting_net_apumd(net, x, atype=None):  # type: ignore[no-untyped-de
         x,
         version=int(cfg.version),
         ntavc=int(cfg.fitn.get("NTAVC", 0)),
+        numb_fparam=int(cfg.numb_fparam),
         quantize_fitting=bool(cfg.enable and cfg.quantize_fitting_net),
         nbit_data_fl=int(cfg.nbit.get("NBIT_FIT_DATA_FL", 23)),
         nbit_short_fl=int(cfg.nbit.get("NBIT_FIT_SHORT_FL", 19)),

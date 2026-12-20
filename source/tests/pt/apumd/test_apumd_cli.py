@@ -25,6 +25,10 @@ def test_train_apumd_step_option_defaults_to_all():
     args = parse_args(["train-apumd", "input.json"])
     assert args.command == "train-apumd"
     assert args.step == "all"
+    assert not args.skip_neighbor_stat
+    assert parse_args(
+        ["--pt", "train-apumd", "input.json", "--skip-neighbor-stat"]
+    ).skip_neighbor_stat
 
 
 @pytest.mark.parametrize("stage", ["all", "s1", "s2"])
@@ -92,6 +96,8 @@ def test_pt_only_options_rejected_for_tf_backend():
         dp_main(["--tf", "train-apumd", "input.json", "--offline"])
     with pytest.raises(ValueError, match="PyTorch"):
         dp_main(["--tf", "train-apumd", "input.json", "--export", "pt"])
+    with pytest.raises(ValueError, match="--step s2"):
+        dp_main(["--tf", "train-apumd", "input.json", "--step", "s2"])
 
 
 def test_train_apumd_rejects_unknown_step():
