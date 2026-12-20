@@ -183,6 +183,9 @@ def test_convert_backend_preserves_graph_for_schema_neutral_output(
 
     assert captured["data"]["lower_input_kind"] == "graph"
 
+    convert_backend(INPUT="model.input", OUTPUT="model.output", lower_kind="auto")
+    assert captured["data"] == {"path": "model.input"}
+
 
 @pytest.mark.parametrize("lower_input_kind", ["graph", "dpa_canonical", "edge_vec"])
 def test_convert_backend_auto_lower_kind_forwards_auto(
