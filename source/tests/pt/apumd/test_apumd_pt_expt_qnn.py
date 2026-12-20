@@ -259,11 +259,13 @@ def test_cpu_session_owns_only_the_group_it_creates(
     monkeypatch.setattr(
         train.dist, "destroy_process_group", lambda: events.append("destroy")
     )
-    with (
-        pytest.raises(ValueError, match="training failed"),
-        train._training_session("input.json", {}),
-    ):
-        raise ValueError("training failed")
+
+    def broken_session() -> None:
+        with train._training_session("input.json", {}):
+            raise ValueError("training failed")
+
+    with pytest.raises(ValueError, match="training failed"):
+        broken_session()
     assert events == ["gloo", "destroy"]
     monkeypatch.setattr(train.dist, "is_gloo_available", lambda: False)
     with (

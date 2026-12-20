@@ -100,13 +100,13 @@ def derive_apumd_model(
     if rcut_smth is None:
         rcut_smth = 0.5
         log.warning("APUMD: 'apumd.rcut_smth' not given, using 0.5")
-    if type_map is None:
+    if not type_map:
         type_map = user_model.get("type_map") or []
     if not type_map:
         log.warning("APUMD: no type_map given (apumd.type_map/model.type_map)")
     validate_apumd_target_type_map(type_map)
 
-    check_user_model(user_model)
+    check_user_model(user_model, target_type_map=type_map)
     zbl_keys = {k: user_model.pop(k) for k in ZBL_MODEL_KEYS if k in user_model}
     ignored = sorted(key for key in user_model if key != "type_map")
     if ignored:

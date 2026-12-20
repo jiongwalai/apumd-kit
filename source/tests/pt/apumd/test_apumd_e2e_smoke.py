@@ -315,6 +315,9 @@ def test_train_apumd_export_pt_runs_qnn_with_cnn_tables(tmp_path, monkeypatch):
     out = tmp_path / "apumd"
     assert (out / "map.npy").stat().st_size > 0
     assert (out / "frozen_model_qnn.pth").stat().st_size > 0
+    software = json.loads((out / "frozen_model_qnn.pth.json").read_text())
+    assert software["training_stage"] == "qnn"
+    assert software["execution"] == "dense" and software["quantized"] is False
     assert not (out / "model.pb").exists()
     cnn = np.load(out / "weight.npy", allow_pickle=True)[0]
     qnn = np.load(out / "weight_qnn.npy", allow_pickle=True)[0]

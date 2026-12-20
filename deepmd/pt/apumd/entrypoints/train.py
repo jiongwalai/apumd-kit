@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
-import glob
 import json
 import logging
 import os
 import re
 from collections.abc import (
     Callable,
-    Mapping,
 )
 from typing import (
     Any,
@@ -15,16 +13,7 @@ from typing import (
 
 import numpy as np
 import torch
-from deepmd.pt.entrypoints.main import (
-    _init_training_process_group,
-    train as pt_train,
-)
-from deepmd.pt.train import (
-    training as pt_training,
-)
-from deepmd.pt.train.wrapper import (
-    ModelWrapper,
-)
+
 from deepmd.pt.apumd.entrypoints.freeze import (
     _dp_state_from_zbl,
     save_weight_pt,
@@ -35,6 +24,7 @@ from deepmd.pt.apumd.entrypoints.mapt import (
 from deepmd.pt.apumd.entrypoints.wrap import (
     wrap,
 )
+from deepmd.pt.apumd.utils.checkpoint import latest_checkpoint
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
 )
@@ -44,12 +34,6 @@ from deepmd.pt.apumd.utils.dmin import (
 from deepmd.pt.apumd.utils.fio import (
     FioDic,
 )
-from deepmd.pt.utils.finetune_state import (
-    load_finetune_state,
-)
-from deepmd.utils.argcheck_apumd import (
-    validate_apumd_target_type_map,
-)
 from deepmd.pt.apumd.utils.guard import (
     ZBL_MODEL_KEYS,
     check_apumd_block,
@@ -57,33 +41,32 @@ from deepmd.pt.apumd.utils.guard import (
     finalize_apumd_model,
     validate_apumd_model,
 )
+from deepmd.pt.train import (
+    training as pt_training,
+)
+from deepmd.pt.train.wrapper import (
+    ModelWrapper,
+)
+from deepmd.pt.utils.finetune_state import (
+    load_finetune_state,
+)
+from deepmd.utils.argcheck_apumd import (
+    validate_apumd_target_type_map,
+)
 
 log = logging.getLogger(__name__)
 
 
-_CKPT_STEP_RE = re.compile(r"-(\d+)\.pt$")
+def pt_train(*args: Any, **kwargs: Any) -> Any:
+    """Defer CLI imports until dispatch has completed."""
+    from deepmd.pt.entrypoints.main import train
 
-
-def _ckpt_step_from_name(path: str) -> int:
-    """Step encoded in a checkpoint filename, ``-1`` when it carries none."""
-    m = _CKPT_STEP_RE.search(os.path.basename(path))
-    return int(m.group(1)) if m else -1
+    return train(*args, **kwargs)
 
 
 def _latest_ckpt_file(save_ckpt_prefix: str) -> str | None:
-    """Newest checkpoint written for ``save_ckpt_prefix``.
-
-    The highest step wins, with mtime only breaking ties: ``save_dir`` / EMA
-    copies and restored files can be touched *after* a later step was written,
-    and ordering by mtime alone then hands the export chain the wrong weights
-    (blueprint D12 / B6.2).
-    """
-    cands = sorted(glob.glob(save_ckpt_prefix + "-*.pt"))
-    if not cands:
-        cands = sorted(glob.glob(save_ckpt_prefix + "*.pt"))
-    if not cands:
-        return None
-    return max(cands, key=lambda p: (_ckpt_step_from_name(p), os.path.getmtime(p)))
+    """Resolve the trainer publication, then legacy PT checkpoint names."""
+    return latest_checkpoint(save_ckpt_prefix, legacy=True)
 
 
 def _save_weight_from_ckpt(
@@ -150,7 +133,8 @@ def _validate_apumd_finetune(path: str | None) -> str | None:
 
 def _weight_kind(ckpt_file: str) -> str:
     """Classify a checkpoint as ``live`` or ``ema`` weights (B6.2)."""
-    return "ema" if "ema" in os.path.basename(ckpt_file).lower() else "live"
+    ema = re.search(r"(?:^|[._-])ema(?:[._-]|$)", os.path.basename(ckpt_file), re.I)
+    return "ema" if ema else "live"
 
 
 def _write_export_state(
@@ -474,14 +458,14 @@ def normalized_input(input_file: str, path_cnn: str, config_cnn: str) -> dict:
     if rcut_smth is None:
         rcut_smth = 0.5
         log.warning("APUMD: 'apumd.rcut_smth' not given, using 0.5")
-    if type_map is None:
+    if not type_map:
         # ``type_map`` is the only user model entry that is still honoured.
         type_map = user_model.get("type_map") or []
     if not type_map:
         log.warning("APUMD: no type_map given (apumd.type_map/model.type_map)")
     validate_apumd_target_type_map(type_map)
 
-    check_user_model(user_model)
+    check_user_model(user_model, target_type_map=type_map)
     # ZBL (plan §14.3-Z1): keep ``model.type=standard`` and merge the short
     # -range table keys into the derived model so ``get_model`` dispatches to
     # ``get_zbl_model`` (standard + use_srtab branch).  The DP sub-model is
@@ -789,10 +773,13 @@ def _reinit_distributed() -> None:
         is_initialized,
     )
 
+    from deepmd.pt.entrypoints.main import _init_training_process_group
+
     if is_available() and is_initialized():
         destroy_process_group()
     gc.collect()
     torch.cuda.empty_cache()
+
     _init_training_process_group()
 
 
@@ -899,10 +886,9 @@ def _validate_apumd_params(user_input: dict) -> dict:
     apumd = user_input.get("apumd") or {}
     if apumd:
         check_apumd_block(apumd)
-        check_user_model(user_input.get("model") or {})
-    validate_apumd_target_type_map(
-        apumd.get("type_map") if isinstance(apumd, Mapping) else None
-    )
+        check_user_model(
+            user_input.get("model") or {}, target_type_map=apumd.get("type_map")
+        )
     return user_input
 
 
@@ -939,7 +925,7 @@ def train_apumd(
     if export not in (None, "all", "pt"):
         raise NotImplementedError(
             f"--export {export!r} is not available in the PT backend; "
-            "use 'all' or 'pt' (device packages are always produced by PT wrap)."
+            "use 'all' for the device package or 'pt' for dense TorchScript."
         )
     finetune = _validate_apumd_finetune(finetune)
     if finetune:
@@ -1416,14 +1402,28 @@ def train_apumd(
                         from deepmd.pt.entrypoints.main import freeze as pt_freeze
 
                         pt_freeze(model=selected_ckpt, output=frz_model_qnn)
-                        log.info("APUMD: QNN frozen model saved to %s", frz_model_qnn)
+                        log.warning(
+                            "APUMD: %s is a dense TorchScript export of QNN-stage weights. "
+                            "For quantized inference use the device package model.pb.",
+                            frz_model_qnn,
+                        )
+                        FioDic().save(
+                            f"{frz_model_qnn}.json",
+                            {
+                                "training_stage": "qnn",
+                                "execution": "dense",
+                                "quantized": False,
+                                "checkpoint": os.path.basename(selected_ckpt),
+                            },
+                        )
                     except Exception as e:
-                        log.warning("APUMD: failed to freeze QNN model: %s", e)
+                        if export == "pt":
+                            raise
+                        log.warning("APUMD: dense TorchScript export failed: %s", e)
                     if _save_weight_from_ckpt(out_qnn, selected_ckpt, weight_qnn):
                         if export == "pt":
                             log.info(
-                                "APUMD: --export pt; skip QNN wrap (software "
-                                "export only)"
+                                "APUMD: --export pt selects dense TorchScript only. The QNN device package requires --export all."
                             )
                         else:
                             # QNN weights overwrite the CNN device package path.
