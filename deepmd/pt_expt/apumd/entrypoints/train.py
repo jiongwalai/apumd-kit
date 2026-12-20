@@ -271,6 +271,12 @@ def _export_weight(
     out_json: str | None,
 ) -> bool:
     """Build a fresh model, load the checkpoint, and export the weight dict."""
+    from deepmd.pt.apumd.entrypoints.freeze import (
+        _dp_state_from_zbl,
+    )
+    from deepmd.pt.apumd.utils.guard import (
+        ZBL_MODEL_KEYS,
+    )
     from deepmd.pt_expt.apumd.freeze import (
         save_weight_pt_expt,
     )
@@ -289,12 +295,8 @@ def _export_weight(
     is_zbl = any("atomic_model.models.0." in k for k in state)
     cfg = copy.deepcopy(model_cfg)
     if is_zbl:
-        state = {
-            k.replace("atomic_model.models.0.", "atomic_model."): v
-            for k, v in state.items()
-            if "atomic_model.models.0." in k or k in ("_extra_state", "_min_nbor_dist")
-        }
-        for zkey in ("use_srtab", "smin_alpha", "sw_rmin", "sw_rmax"):
+        state = _dp_state_from_zbl(state)
+        for zkey in ZBL_MODEL_KEYS:
             cfg.pop(zkey, None)
     model = build_model(cfg)
     missing_unexpected = model.load_state_dict(state, strict=False)

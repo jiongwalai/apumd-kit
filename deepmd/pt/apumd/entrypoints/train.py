@@ -19,6 +19,7 @@ from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
 from deepmd.pt.apumd.entrypoints.freeze import (
+    _dp_state_from_zbl,
     save_weight_pt,
 )
 from deepmd.pt.apumd.entrypoints.mapt import (
@@ -76,23 +77,6 @@ def _latest_ckpt_file(save_ckpt_prefix: str) -> str | None:
     if not cands:
         return None
     return max(cands, key=lambda p: (_ckpt_step_from_name(p), os.path.getmtime(p)))
-
-
-def _dp_state_from_zbl(state: Mapping) -> dict:
-    """Extract the DP branch with the energy offset outside the switch."""
-    dp_state = {
-        k.replace("atomic_model.models.0.", "atomic_model."): v
-        for k, v in state.items()
-        if "atomic_model.models.0." in k
-        or k == "_extra_state"
-        or k.rsplit(".", 1)[-1] in ("min_nbor_dist", "_min_nbor_dist")
-    }
-    # The composite adds its own output statistics after mixing the two
-    # branches. At full DP weight both offsets contribute to the energy.
-    for key, bias in state.items():
-        if key.endswith("atomic_model.out_bias"):
-            dp_state[key] = dp_state[key] + bias if key in dp_state else bias
-    return dp_state
 
 
 def _save_weight_from_ckpt(
