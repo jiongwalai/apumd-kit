@@ -85,12 +85,12 @@ def qr(x: tf.Tensor, nbit: int) -> tf.Tensor:
 
 def tanh4(x: tf.Tensor) -> tf.Tensor:
     with tf.name_scope("tanh4"):
-        sign = tf.sign(x)
         xclp = tf.clip_by_value(x, -2, 2)
         xabs = tf.abs(xclp)
-        y1 = (1.0 / 16.0) * tf.pow(xabs, 4) + (-1.0 / 4.0) * tf.pow(xabs, 3) + xabs
-        y2 = y1 * sign
-        return y2
+        # The signed linear term retains its unit derivative at the origin.
+        return xclp + tf.sign(xclp) * (
+            (1.0 / 16.0) * tf.pow(xabs, 4) - (1.0 / 4.0) * tf.pow(xabs, 3)
+        )
 
 
 def one_layer_wb(

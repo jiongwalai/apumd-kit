@@ -119,6 +119,17 @@ def compress(
         else:
             log.info("stage 0: compute the min_nbor_dist")
             jdata = j_loader(training_script)
+            if "apumd" in jdata and "model" not in jdata:
+                from deepmd.tf.apumd.entrypoints.train import (
+                    derive_apumd_model,
+                )
+                from deepmd.tf.apumd.utils.config import (
+                    ApumdConfig,
+                )
+
+                # Use the training architecture without changing the active
+                # trainer or replacing the caller's data and output paths.
+                derive_apumd_model(jdata, training_script, "none", ApumdConfig({}))
             jdata = update_deepmd_input_for_compression(jdata)
 
             type_map = jdata["model"].get("type_map", None)
