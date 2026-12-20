@@ -8,9 +8,14 @@ checkpoint layouts of the PyTorch trainer.
 import importlib.util
 import tempfile
 import unittest
+from collections.abc import (
+    Iterator,
+)
 from pathlib import (
     Path,
 )
+
+import pytest
 
 from deepmd.dpmodel.train import (
     CheckpointStore,
@@ -20,11 +25,12 @@ from deepmd.dpmodel.train import (
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 if HAS_TORCH:
-    # ``source/tests/pt/__init__.py`` pins the default device to a cuda index
-    # that does not exist; these tests build plain cpu tensors.
     import torch
 
-    torch.set_default_device("cpu")
+    @pytest.fixture(autouse=True)
+    def _cpu_device() -> Iterator[None]:
+        with torch.device("cpu"):
+            yield
 
 
 class TestCheckpointLayout(unittest.TestCase):

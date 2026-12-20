@@ -157,6 +157,7 @@ def test_validate_apumd_params_does_not_clamp():
 def test_tf_normalization_validates_model_type_map_and_forces_enable(
     tmp_path: Path,
 ):
+    pytest.importorskip("tensorflow")
     from deepmd.tf.apumd.entrypoints.train import (
         normalized_input as tf_normalized_input,
     )
