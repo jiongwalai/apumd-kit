@@ -26,6 +26,9 @@ from deepmd.tf.env import (
     FITTING_NET_PATTERN,
     tf,
 )
+from deepmd.tf.apumd.entrypoints.freeze import (
+    save_weight as save_weight_apumd,
+)
 from deepmd.tf.nvnmd.entrypoints.freeze import (
     save_weight,
 )
@@ -300,6 +303,7 @@ def freeze(
     output: str,
     node_names: str | None = None,
     nvnmd_weight: str | None = None,
+    apumd_weight: str | None = None,
     **kwargs: Any,
 ) -> None:
     """Freeze the graph in supplied folder.
@@ -313,6 +317,8 @@ def freeze(
     node_names : Optional[str], optional
         names of nodes to output, by default None
     nvnmd_weight : Optional[str], optional
+    apumd_weight : Optional[str], optional
+        apumd weight file
         nvnmd weight file
     **kwargs
         other arguments
@@ -377,6 +383,8 @@ def freeze(
             modifier_type = None
         if nvnmd_weight is not None:
             save_weight(sess, nvnmd_weight)  # nvnmd
+        if apumd_weight is not None:
+            save_weight_apumd(sess, apumd_weight)  # apumd
         freeze_graph(
             sess,
             input_graph_def,

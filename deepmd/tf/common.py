@@ -253,6 +253,13 @@ def get_activation_func(
     assert activation_fn is not None
     if activation_fn.lower().startswith("silut"):
         ACTIVATION_FN_DICT[activation_fn.lower()] = get_silut(activation_fn.lower())
+    if activation_fn.lower() == "tanh4":
+        # APUMD device packs fit a quantized tanh4 polynomial activation
+        # (same convention as nvnmd); keep it reachable for the TF APUMD
+        # fitting net without pulling nvnmd at module import time.
+        from deepmd.tf.nvnmd.utils.network import tanh4
+
+        ACTIVATION_FN_DICT["tanh4"] = tanh4
     if activation_fn.lower() not in ACTIVATION_FN_DICT:
         raise RuntimeError(f"{activation_fn} is not a valid activation function")
     return ACTIVATION_FN_DICT[activation_fn.lower()]

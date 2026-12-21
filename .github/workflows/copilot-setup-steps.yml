@@ -52,7 +52,12 @@ jobs:
         run: uv pip install --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu
 
       - name: Build Python package
-        run: uv pip install -e .[cpu,test,torch]
+        # Resolve the extras against the same runtimes used to build the operators.
+        run: |
+          TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
+          PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
+          export TENSORFLOW_ROOT PYTORCH_ROOT
+          uv pip install --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu -e '.[cpu,test,torch]'
 
       - name: Install prek tools
         run: uv tool install prek

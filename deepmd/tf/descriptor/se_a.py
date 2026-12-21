@@ -33,6 +33,17 @@ from deepmd.tf.nvnmd.descriptor.se_a import (
     filter_GR2D,
     filter_lower_R42GR,
 )
+from deepmd.tf.apumd.descriptor.se_a import (
+    build_davg_dstd as build_davg_dstd_apumd,
+    build_op_descriptor as build_op_descriptor_apumd,
+    check_switch_range as check_switch_range_apumd,
+    descrpt2r4 as descrpt2r4_apumd,
+    filter_GR2D as filter_GR2D_apumd,
+    filter_lower_R42GR as filter_lower_R42GR_apumd,
+)
+from deepmd.tf.apumd.utils.config import (
+    get_model_config,
+)
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
 )
@@ -617,8 +628,13 @@ class DescrptSeA(DescrptSe):
         descriptor
             The output descriptor
         """
+        apumd_cfg = get_model_config()
         davg = self.davg
         dstd = self.dstd
+        if apumd_cfg.enable:
+            if apumd_cfg.restore_descriptor:
+                davg, dstd = build_davg_dstd_apumd()
+            check_switch_range_apumd(davg, dstd)
         if nvnmd_cfg.enable:
             if nvnmd_cfg.restore_descriptor:
                 davg, dstd = build_davg_dstd()
@@ -663,7 +679,9 @@ class DescrptSeA(DescrptSe):
         self.atype = atype
 
         op_descriptor = (
-            build_op_descriptor() if nvnmd_cfg.enable else op_module.prod_env_mat_a
+            (build_op_descriptor_apumd() if apumd_cfg.enable else build_op_descriptor())
+            if (apumd_cfg.enable or nvnmd_cfg.enable)
+            else op_module.prod_env_mat_a
         )
         self.descrpt, self.descrpt_deriv, self.rij, self.nlist = op_descriptor(
             coord,
@@ -793,6 +811,7 @@ class DescrptSeA(DescrptSe):
         suffix: str = "",
         trainable: bool = True,
     ) -> tuple[tf.Tensor, tf.Tensor]:
+        apumd_cfg = get_model_config()
         if input_dict is not None:
             type_embedding = input_dict.get("type_embedding")
             if type_embedding is not None:
@@ -839,6 +858,8 @@ class DescrptSeA(DescrptSe):
             inputs_i = inputs
             inputs_i = tf.reshape(inputs_i, [-1, self.ndescrpt])
             type_i = -1
+            if apumd_cfg.enable and apumd_cfg.quantize_descriptor:
+                inputs_i = descrpt2r4_apumd(inputs_i, natoms)
             if nvnmd_cfg.enable and nvnmd_cfg.quantize_descriptor:
                 inputs_i = descrpt2r4(inputs_i, natoms)
             self.atype_nloc = tf.reshape(
@@ -1004,6 +1025,7 @@ class DescrptSeA(DescrptSe):
         suffix: str = "",
     ) -> tf.Tensor:
         """Input env matrix, returns R.G."""
+        apumd_cfg = get_model_config()
         outputs_size = [1, *self.filter_neuron]
         # cut-out inputs
         # with natom x (nei_type_i x 4)
@@ -1096,7 +1118,29 @@ class DescrptSeA(DescrptSe):
                         "compression of type embedded descriptor is not supported when tebd_input_mode is not set to 'strip'"
                     )
         # natom x 4 x outputs_size
-        if nvnmd_cfg.enable:
+        if apumd_cfg.enable:
+            oo = filter_lower_R42GR_apumd(
+                type_i,
+                type_input,
+                inputs_i,
+                is_exclude,
+                activation_fn,
+                bavg,
+                stddev,
+                trainable,
+                suffix,
+                self.seed,
+                self.seed_shift,
+                self.uniform_seed,
+                self.filter_neuron,
+                self.filter_precision,
+                self.filter_resnet_dt,
+                self.embedding_net_variables,
+            )
+            if (not self.uniform_seed) and (self.seed is not None):
+                self.seed += self.seed_shift
+            return oo
+        elif nvnmd_cfg.enable:
             oo = filter_lower_R42GR(
                 type_i,
                 type_input,
@@ -1219,6 +1263,7 @@ class DescrptSeA(DescrptSe):
         reuse: bool | None = None,
         trainable: bool = True,
     ) -> tf.Tensor:
+        apumd_cfg = get_model_config()
         nframes = tf.shape(tf.reshape(inputs, [-1, natoms[0], self.ndescrpt]))[0]
         # natom x (nei x 4)
         shape = inputs.get_shape().as_list()
@@ -1288,6 +1333,8 @@ class DescrptSeA(DescrptSe):
                     bavg=bavg,
                     trainable=trainable,
                 )
+            if apumd_cfg.enable:
+                return filter_GR2D_apumd(xyz_scatter_1)
             if nvnmd_cfg.enable:
                 return filter_GR2D(xyz_scatter_1)
             # natom x nei x outputs_size

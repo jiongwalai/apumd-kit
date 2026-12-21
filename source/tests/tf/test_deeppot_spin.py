@@ -6,12 +6,19 @@ import numpy as np
 
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
+    tf,
 )
 from deepmd.tf.infer import (
     DeepPot,
 )
+from deepmd.tf.model.ener import (
+    EnerModel,
+)
 from deepmd.tf.utils.convert import (
     convert_pbtxt_to_pb,
+)
+from deepmd.tf.utils.spin import (
+    Spin,
 )
 
 from .common import (
@@ -22,6 +29,33 @@ if GLOBAL_NP_FLOAT_PRECISION == np.float32:
     default_places = 4
 else:
     default_places = 10
+
+
+class TestSpinGhostForces(unittest.TestCase):
+    def test_ghost_force_mapping(self) -> None:
+        """Preserve real and magnetic force offsets when a ghost type is absent."""
+        model = EnerModel.__new__(EnerModel)
+        model.spin = Spin(use_spin=[True, False], spin_norm=[2.0], virtual_len=[0.5])
+        model.ntypes = 3
+        # Type 2 is the virtual site of type 0. Its force is added to the
+        # real force and scaled by virtual_len / spin_norm for the spin.
+        local = [8, 10, 12, 4, 5, 6, 1.75, 2, 2.25]
+        for ghosts, expected in [
+            ([0, 2], [23, 25, 27, 3.25, 3.5, 3.75]),
+            ([1], [10, 11, 12]),
+            ([0, 1, 2], [26, 28, 30, 13, 14, 15, 4, 4.25, 4.5]),
+        ]:
+            with (
+                self.subTest(ghosts=ghosts),
+                tf.Graph().as_default(),
+                tf.Session() as sess,
+            ):
+                nall = 3 + len(ghosts)
+                force = tf.constant(np.arange(1.0, 3 * nall + 1).reshape(1, -1))
+                natoms = tf.constant([3, nall, 1, 1, 1])
+                atype = tf.constant([[0, 1, 2, *ghosts]])
+                out = model.natoms_not_match(force, natoms, atype)
+                np.testing.assert_array_equal(sess.run(out), [local + expected])
 
 
 class TestDeepPotAPBC(unittest.TestCase):
@@ -207,10 +241,10 @@ class TestDeepPotAPBC(unittest.TestCase):
         nframes = 1
         natoms = len(self.atype)
         self.assertEqual(ee.shape, (nframes, 1))
-        self.assertEqual(ff.shape, (nframes, 6, 3))
+        self.assertEqual(ff.shape, (nframes, natoms, 3))
         self.assertEqual(vv.shape, (nframes, 9))
         self.assertEqual(ae.shape, (nframes, 4, 1))
-        self.assertEqual(av.shape, (nframes, 6, 9))
+        self.assertEqual(av.shape, (nframes, natoms, 9))
         # check values
         force = ff.reshape([1, -1])
         force_r = np.split(force, indices_or_sections=[12, 18], axis=1)[0]
