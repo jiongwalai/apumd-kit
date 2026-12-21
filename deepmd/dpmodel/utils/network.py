@@ -395,6 +395,19 @@ def get_activation_fn(activation_function: str) -> Callable[[np.ndarray], np.nda
             )
 
         return fn
+    elif activation_function == "tanh4":
+        # Keep the linear term signed so autodiff sees tanh4'(0) = 1.
+        def fn(x):  # noqa: ANN001, ANN202
+            xp = array_api_compat.array_namespace(x)
+            xclp = xp.minimum(
+                xp.maximum(x, xp.full_like(x, -2.0)), xp.full_like(x, 2.0)
+            )
+            xabs = xp.abs(xclp)
+            return xclp + xp.sign(xclp) * (
+                (1.0 / 16.0) * xabs**4 - (1.0 / 4.0) * xabs**3
+            )
+
+        return fn
     elif activation_function == "softplus":
 
         def fn(x):  # noqa: ANN001, ANN202

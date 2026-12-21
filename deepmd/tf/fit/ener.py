@@ -46,6 +46,12 @@ from deepmd.tf.loss.loss import (
 from deepmd.tf.nvnmd.fit.ener import (
     one_layer_nvnmd,
 )
+from deepmd.tf.apumd.fit.ener import (
+    one_layer_apumd,
+)
+from deepmd.tf.apumd.utils.config import (
+    get_model_config,
+)
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
 )
@@ -401,6 +407,7 @@ class EnerFitting(Fitting):
         reuse: bool | None = None,
     ) -> tf.Tensor:
         # cut-out inputs
+        apumd_cfg = get_model_config()
         inputs_i = tf.slice(inputs, [0, start_index, 0], [-1, natoms, -1])
         inputs_i = tf.reshape(inputs_i, [-1, self.dim_descrpt])
         layer = inputs_i
@@ -419,7 +426,9 @@ class EnerFitting(Fitting):
             ext_aparam = tf.cast(ext_aparam, self.fitting_precision)
             layer = tf.concat([layer, ext_aparam], axis=1)
 
-        if nvnmd_cfg.enable:
+        if apumd_cfg.enable:
+            one_layer = one_layer_apumd
+        elif nvnmd_cfg.enable:
             one_layer = one_layer_nvnmd
         else:
             one_layer = one_layer_deepmd
@@ -520,6 +529,7 @@ class EnerFitting(Fitting):
         ener
             The system energy
         """
+        apumd_cfg = get_model_config()
         if input_dict is None:
             input_dict = {}
         bias_atom_e = self.bias_atom_e
@@ -556,6 +566,10 @@ class EnerFitting(Fitting):
                     self.bias_atom_e[type_i] = self.bias_atom_e[type_i]
             self.bias_atom_e = self.bias_atom_e[:ntypes_atom]
 
+        if apumd_cfg.enable:
+            # fix the bug: CNN and QNN have different t_bias_atom_e.
+            if "t_bias_atom_e" in apumd_cfg.weight.keys():
+                self.bias_atom_e = apumd_cfg.weight["t_bias_atom_e"]
         if nvnmd_cfg.enable:
             # fix the bug: CNN and QNN have different t_bias_atom_e.
             if "t_bias_atom_e" in nvnmd_cfg.weight.keys():
@@ -664,6 +678,12 @@ class EnerFitting(Fitting):
             and (nvnmd_cfg.version == 1)
         ):
             type_embedding = nvnmd_cfg.map["t_ebd"]
+        if (
+            apumd_cfg.enable
+            and apumd_cfg.quantize_descriptor
+            and apumd_cfg.restore_descriptor
+        ):
+            type_embedding = apumd_cfg.map["t_ebd"]
         if type_embedding is not None:
             # keep old behavior
             self.mixed_types = True

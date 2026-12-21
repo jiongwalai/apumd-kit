@@ -11,6 +11,7 @@ from . import (
     descriptor,
     fit,
     loss,
+    apumd,
     nvnmd,
     utils,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "DeepPotential",
     "DipoleChargeModifier",
     "__version__",
+    "apumd",
     "cluster",
     "descriptor",
     "fit",

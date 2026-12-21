@@ -12,8 +12,15 @@ from .LKF import (
     LKFOptimizer,
 )
 
+
+# Short aliases matching the ``optimizer.type`` tags used in the input script.
+AdaMuon = AdaMuonOptimizer
+HybridMuon = HybridMuonOptimizer
+
 __all__ = [
+    "AdaMuon",
     "AdaMuonOptimizer",
+    "HybridMuon",
     "HybridMuonOptimizer",
     "KFOptimizerWrapper",
     "LKFOptimizer",

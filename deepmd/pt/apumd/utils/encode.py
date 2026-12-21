@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+import struct
 
 import numpy as np
 
@@ -77,6 +78,16 @@ class Encode:
     def flt2bin(self, data, nbit_expo, nbit_frac):
         data = np.reshape(np.array(data), [-1])
         return [self.flt2bin_one(d, nbit_expo, nbit_frac) for d in data]
+
+    def flt2bin_one_ieee(self, num):
+        r"""Encode a float as IEEE-754 single precision (32 bit) binary string."""
+        return "".join(
+            bin(c).replace("0b", "").rjust(8, "0") for c in struct.pack("!f", num)
+        )
+
+    def flt2bin_ieee(self, data):
+        r"""Encode floats as IEEE-754 binary strings (TF ``flt2bin_ieee``)."""
+        return [self.flt2bin_one_ieee(d) for d in data]
 
     def byte2hex(self, bs, nbyte):
         nl = len(bs) // nbyte

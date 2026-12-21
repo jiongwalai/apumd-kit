@@ -929,6 +929,20 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             skip_neighbor_stat=FLAGS.skip_neighbor_stat,
             output=FLAGS.output,
         )
+    elif FLAGS.command == "train-apumd":
+        from deepmd.pt_expt.apumd.entrypoints.train import (
+            train_apumd,
+        )
+
+        train_apumd(
+            INPUT=FLAGS.INPUT,
+            step=getattr(FLAGS, "step", "all"),
+            init_model=FLAGS.init_model,
+            restart=FLAGS.restart,
+            finetune=getattr(FLAGS, "finetune", None),
+            skip_neighbor_stat=getattr(FLAGS, "skip_neighbor_stat", False),
+            export=getattr(FLAGS, "export", None),
+        )
     elif FLAGS.command == "freeze":
         if Path(FLAGS.checkpoint_folder).is_dir():
             checkpoint_path = Path(FLAGS.checkpoint_folder)

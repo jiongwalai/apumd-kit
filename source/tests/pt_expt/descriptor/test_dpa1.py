@@ -15,6 +15,9 @@ from torch.fx.experimental.proxy_tensor import (
 )
 
 from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DPDescrptDPA1
+from deepmd.dpmodel.utils.neighbor_graph import (
+    NeighborGraph,
+)
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
     _env_mat,
@@ -172,6 +175,85 @@ def test_fused_env_prologue_clamps_virtual_center_statistics() -> None:
         torch.zeros((1, 1), dtype=torch.long, device=device),
     )
     torch.testing.assert_close(actual, expected)
+
+
+def test_apumd_two_side_strip_survives_serialize_and_compression() -> None:
+    descriptor = DescrptDPA1(
+        rcut=6.0,
+        rcut_smth=0.5,
+        sel=[2, 2],
+        ntypes=2,
+        neuron=[8, 16, 32],
+        axis_neuron=4,
+        tebd_dim=8,
+        tebd_input_mode="strip",
+        type_one_side=True,
+        attn_layer=0,
+        apumd_enable=True,
+        apumd_two_side_strip=True,
+        seed=GLOBAL_SEED,
+    )
+    serialized = descriptor.serialize()
+    assert serialized["apumd_enable"] is True
+    assert serialized["apumd_two_side_strip"] is True
+
+    restored = DescrptDPA1.deserialize(serialized)
+    assert restored.se_atten.tebd_dim_input == 16
+
+    descriptor.enable_compression(0.5)
+    assert descriptor.type_embd_data.shape[0] == 9
+
+
+@pytest.mark.parametrize("device", [env.DEVICE, torch.device("cpu")])
+def test_apumd_two_side_strip_compressed_forward_matches_dense(
+    device: torch.device,
+) -> None:
+    descriptor = DescrptDPA1(
+        rcut=6.0,
+        rcut_smth=0.5,
+        sel=[4],
+        ntypes=2,
+        neuron=[8, 16, 32],
+        axis_neuron=4,
+        tebd_dim=8,
+        tebd_input_mode="strip",
+        type_one_side=True,
+        attn_layer=0,
+        apumd_enable=True,
+        apumd_two_side_strip=True,
+        seed=GLOBAL_SEED,
+    ).to(device)
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.3, 0.2], [0.2, 1.2, 0.4]]],
+        dtype=torch.float64,
+        device=device,
+    )
+    atype = torch.tensor([[0, 1, 1]], dtype=torch.long, device=device)
+    nlist = torch.tensor(
+        [[[1, 2, -1, -1], [0, 2, -1, -1]]],
+        dtype=torch.long,
+        device=device,
+    )
+    dense = descriptor(coord, atype, nlist)[0]
+    src = torch.tensor([1, 2, 0, 2], dtype=torch.long, device=device)
+    dst = torch.tensor([0, 0, 1, 1], dtype=torch.long, device=device)
+    graph = NeighborGraph(
+        n_node=torch.tensor([3], dtype=torch.long, device=device),
+        edge_index=torch.stack([src, dst]),
+        edge_vec=coord[0, src] - coord[0, dst],
+        edge_mask=torch.ones(src.shape[0], dtype=torch.bool, device=device),
+    )
+    graph_dense = descriptor.call_graph(
+        graph,
+        atype[0],
+        type_embedding=descriptor.type_embedding.call(),
+    )[0].reshape(1, 3, -1)[:, :2]
+    torch.testing.assert_close(graph_dense, dense, atol=1e-12, rtol=1e-12)
+
+    descriptor.enable_compression(0.1)
+    compressed = descriptor(coord, atype, nlist)[0]
+
+    torch.testing.assert_close(compressed, dense, atol=1e-4, rtol=1e-4)
 
 
 class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
@@ -360,12 +442,27 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
         atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
         nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
+        weights = torch.linspace(
+            0.1,
+            1.3,
+            dd0.get_dim_out(),
+            dtype=dtype,
+            device=self.device,
+        )
 
         # uncompressed forward
-        rd0, _, _, _, _ = dd0(coord_ext, atype_ext, nlist)
+        coord_dense = coord_ext.clone().requires_grad_(True)
+        rd0, _, _, _, _ = dd0(coord_dense, atype_ext, nlist)
+        grad0 = torch.autograd.grad(
+            (rd0 * weights).sum(),
+            coord_dense,
+            create_graph=False,
+            retain_graph=True,
+        )[0]
         # enable compression and forward again
         dd0.enable_compression(0.5)
         dd0.train()
+        coord_compressed = coord_ext.clone().requires_grad_(True)
         with (
             patch(
                 "deepmd.pt_expt.descriptor.dpa1.triton_infer_level",
@@ -373,14 +470,70 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             ),
             patch("deepmd.pt_expt.descriptor.dpa1._env_mat_triton") as env_mat_triton,
         ):
-            rd1, _, _, _, _ = dd0(coord_ext, atype_ext, nlist)
+            rd1, _, _, _, _ = dd0(coord_compressed, atype_ext, nlist)
         env_mat_triton.assert_not_called()
+        grad1 = torch.autograd.grad(
+            (rd1 * weights).sum(),
+            coord_compressed,
+            create_graph=False,
+            retain_graph=True,
+        )[0]
 
         assert rd0.shape == rd1.shape
         np.testing.assert_allclose(
             rd0.detach().cpu().numpy(),
             rd1.detach().cpu().numpy(),
             atol=atol,
+        )
+        np.testing.assert_allclose(
+            grad0.detach().cpu().numpy(),
+            grad1.detach().cpu().numpy(),
+            rtol=1e-5 if prec == "float32" else 1e-7,
+            atol=4e-5 if prec == "float32" else 1e-8,
+        )
+
+        dd0 = dd0.to("cpu")
+        coord_export = coord_ext.cpu()
+        atype_export = atype_ext.cpu()
+        nlist_export = nlist.cpu()
+        weights_export = weights.cpu()
+
+        def compressed_value_gradient(coord, atype, neighbor_list):
+            coord = coord.detach().requires_grad_(True)
+            value = dd0(coord, atype, neighbor_list)[0]
+            gradient = torch.autograd.grad(
+                (value * weights_export).sum(),
+                coord,
+                create_graph=False,
+                retain_graph=True,
+            )[0]
+            return value, gradient
+
+        traced = make_fx(
+            compressed_value_gradient,
+            tracing_mode="symbolic",
+            _allow_non_fake_inputs=True,
+        )(coord_export, atype_export, nlist_export)
+        exported = torch.export.export(
+            traced,
+            (coord_export, atype_export, nlist_export),
+            strict=False,
+        ).module()
+        rd_exported, grad_exported = exported(
+            coord_export,
+            atype_export,
+            nlist_export,
+        )
+        np.testing.assert_allclose(
+            rd0.detach().cpu().numpy(),
+            rd_exported.detach().cpu().numpy(),
+            atol=atol,
+        )
+        np.testing.assert_allclose(
+            grad0.detach().cpu().numpy(),
+            grad_exported.detach().cpu().numpy(),
+            rtol=1e-5 if prec == "float32" else 1e-7,
+            atol=4e-5 if prec == "float32" else 1e-8,
         )
 
     @pytest.mark.parametrize("prec", ["float64"])  # precision

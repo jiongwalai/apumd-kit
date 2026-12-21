@@ -104,6 +104,22 @@ def test_console_scopes_before_distributed_initialization(
 
 
 @pytest.mark.usefixtures("isolated_logging")
+def test_logging_preserves_paths_and_format_arguments(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """All handlers must see the original message and path."""
+    log_path = tmp_path / "train.log"
+    set_log_handles(logging.INFO, log_path)
+    logger = logging.getLogger("deepmd.train")
+    path = "deepmd/models/DeePMD.pb"
+    logger.info("DEEPMD model at %s", path)
+    for output in (capsys.readouterr().err, log_path.read_text()):
+        assert "DEEPMD INFO" in output
+        assert f"DEEPMD model at {path}" in output
+
+
+@pytest.mark.usefixtures("isolated_logging")
 def test_single_process_logging_keeps_its_format_and_filename(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

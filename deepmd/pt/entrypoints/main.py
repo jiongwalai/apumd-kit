@@ -142,6 +142,55 @@ def _update_changed_model_tensors(
             target_state_dict[key] = source_value
 
 
+def export_apumd_weight_from_checkpoint(
+    checkpoint: str,
+    weight_file: str,
+    head: str | None = None,
+) -> None:
+    """Export APUMD weight from a PyTorch checkpoint.
+
+    Parameters
+    ----------
+    checkpoint : str
+        Path to the checkpoint file (.pt).
+    weight_file : str
+        Path to the output weight file (.npy).
+    """
+    from deepmd.pt.apumd.entrypoints.freeze import (
+        save_weight_pt_from_state,
+    )
+    from deepmd.utils.pt_checkpoint import (
+        select_checkpoint_head,
+    )
+
+    state_dict = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if "model" in state_dict:
+        state_dict = state_dict["model"]
+    extra_state = state_dict.get("_extra_state") or {}
+    model_params = extra_state.get("model_params")
+    if not isinstance(model_params, dict):
+        raise ValueError(
+            f"{checkpoint} is not a valid APUMD checkpoint: "
+            "missing _extra_state.model_params."
+        )
+    if "model_dict" in model_params:
+        model_keys = list(model_params["model_dict"])
+        if head is None:
+            if len(model_keys) != 1:
+                raise ValueError(
+                    "A multi-task checkpoint requires --head for APUMD weight export."
+                )
+            head = model_keys[0]
+        state_dict = select_checkpoint_head(state_dict, head)
+        model_params = state_dict["_extra_state"]["model_params"]
+    save_weight_pt_from_state(
+        state_dict,
+        weight_file,
+        model_params=model_params,
+    )
+    log.info(f"Saved APUMD weight to {weight_file}")
+
+
 def get_trainer(
     config: dict[str, Any],
     init_model: str | None = None,
@@ -294,6 +343,13 @@ class SummaryPrinter(BaseSummaryPrinter):
         return None
 
 
+def _init_training_process_group() -> None:
+    """Initialize torchrun once, including CPU-only builds without NCCL."""
+    if os.environ.get("LOCAL_RANK") is not None and not dist.is_initialized():
+        backend = "gloo" if DEVICE.type == "cpu" else "cuda:nccl,cpu:gloo"
+        dist.init_process_group(backend=backend)
+
+
 def train(
     input_file: str,
     init_model: str | None,
@@ -390,9 +446,7 @@ def train(
     with open(output, "w") as fp:
         json.dump(config, fp, indent=4)
 
-    # Initialize DDP
-    if os.environ.get("LOCAL_RANK") is not None:
-        dist.init_process_group(backend="cuda:nccl,cpu:gloo")
+    _init_training_process_group()
 
     trainer = get_trainer(
         config,
@@ -631,6 +685,52 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             force_load=FLAGS.force_load,
             output=FLAGS.output,
         )
+    elif FLAGS.command == "attach-finetune-state":
+        from deepmd.pt.utils.finetune_state import (
+            attach_finetune_state,
+        )
+
+        attach_finetune_state(FLAGS.ckpt, FLAGS.model, FLAGS.output)
+    elif FLAGS.command == "train-apumd":
+        from deepmd.pt.apumd.entrypoints.train import (
+            train_apumd,
+        )
+
+        train_apumd(
+            INPUT=FLAGS.INPUT,
+            init_model=FLAGS.init_model,
+            restart=FLAGS.restart,
+            init_frz_model=getattr(FLAGS, "init_frz_model", None),
+            step=getattr(FLAGS, "step", "all"),
+            skip_neighbor_stat=getattr(FLAGS, "skip_neighbor_stat", False),
+            finetune=getattr(FLAGS, "finetune", None),
+            export=getattr(FLAGS, "export", None),
+            pretrained_cache_dir=getattr(FLAGS, "pretrained_cache_dir", None),
+            offline=getattr(FLAGS, "offline", False),
+            force_load=getattr(FLAGS, "force_load", False),
+        )
+    elif FLAGS.command == "mapt":
+        from deepmd.pt.apumd.entrypoints.mapt import (
+            mapt,
+        )
+
+        mapt(
+            apumd_config=FLAGS.apumd_config,
+            apumd_weight=FLAGS.apumd_weight,
+            apumd_map=FLAGS.apumd_map,
+            force_srange=bool(getattr(FLAGS, "force_srange", False)),
+        )
+    elif FLAGS.command == "wrap":
+        from deepmd.pt.apumd.entrypoints.wrap import (
+            wrap,
+        )
+
+        wrap(
+            apumd_config=FLAGS.apumd_config,
+            apumd_weight=FLAGS.apumd_weight,
+            apumd_map=FLAGS.apumd_map,
+            apumd_model=FLAGS.apumd_model,
+        )
     elif FLAGS.command == "freeze":
         if Path(FLAGS.checkpoint_folder).is_dir():
             checkpoint_path = Path(FLAGS.checkpoint_folder)
@@ -642,6 +742,12 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
         # produce ``.pt2`` (AOTInductor), every other backend produces
         # the legacy ``.pth`` (TorchScript).
         freeze(model=FLAGS.model, output=FLAGS.output, head=FLAGS.head)
+        if hasattr(FLAGS, "apumd_weight") and FLAGS.apumd_weight:
+            export_apumd_weight_from_checkpoint(
+                FLAGS.model,
+                FLAGS.apumd_weight,
+                head=FLAGS.head,
+            )
     elif FLAGS.command == "change-bias":
         change_bias(
             input_file=FLAGS.INPUT,
@@ -654,6 +760,10 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             output=FLAGS.output,
         )
     elif FLAGS.command == "compress":
+        # Model compression for the PyTorch backend (the entry module ships
+        # with the fork; only this dispatch branch was missing).  The
+        # compressed model runs on GPU through the torch tabulate path - no
+        # custom CUDA kernel is involved.
         FLAGS.input = str(Path(FLAGS.input).with_suffix(".pth"))
         FLAGS.output = str(Path(FLAGS.output).with_suffix(".pth"))
         enable_compression(

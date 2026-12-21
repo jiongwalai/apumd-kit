@@ -4,9 +4,6 @@ import logging
 from deepmd.tf.env import (
     tf,
 )
-from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
-)
 
 log = logging.getLogger(__name__)
 
@@ -110,7 +107,6 @@ def get_fitnet_weight(weights: dict, spe_i: int, layer_l: int, nlayer: int = 10)
     nlayer : int
         number of layers
     """
-
     if layer_l == nlayer - 1:
         key = "final_layer.matrix"
         weight = get_weight(weights, key)
@@ -142,6 +138,7 @@ def get_type_weight(weights: dict, layer_l: int):
     key = f"layer_{layer_l}.tweight"
     weight = get_weight(weights, key)
     return weight
+
 
 def get_fparam_weight(weights: dict, layer_l: int):
     r"""Get weight and bias of fitting network.

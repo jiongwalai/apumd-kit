@@ -2,20 +2,20 @@
 import logging
 
 import numpy as np
-
+from deepmd.tf.apumd.utils.weight import (
+    get_constant_initializer,
+)
 from deepmd.tf.env import (
     GLOBAL_TF_FLOAT_PRECISION,
     op_module,
     tf,
 )
-from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
-)
-from deepmd.tf.apumd.utils.weight import (
-    get_constant_initializer,
-)
 from deepmd.tf.utils.network import (
     variable_summaries,
+)
+
+from deepmd.tf.apumd.utils.config import (
+    get_device_config,
 )
 
 log = logging.getLogger(__name__)
@@ -51,9 +51,7 @@ def matmul3_qq(a, b, nbit):
     a = tf.reshape(a, [-1, sh_a[1], 1, sh_a[2]])
     b = tf.reshape(tf.transpose(b, [0, 2, 1]), [-1, 1, sh_b[2], sh_b[1]])
     y = a * b
-    if nbit == -1:
-        y = y
-    else:
+    if nbit != -1:
         y = qf(y, nbit)
     y = tf.reduce_sum(y, axis=3)
     return y
@@ -89,6 +87,7 @@ def one_layer_wb(
     uniform_seed,
     name,
 ):
+    apumd_cfg = get_device_config()
     if apumd_cfg.restore_fitting_net:
         # initializer
         w_initializer = get_constant_initializer(apumd_cfg.weight, "matrix")
@@ -135,6 +134,7 @@ def one_layer_t(
     uniform_seed,
     name,
 ):
+    apumd_cfg = get_device_config()
     NTAVC = apumd_cfg.fitn["NTAVC"]
     if apumd_cfg.restore_fitting_net:
         t_initializer = get_constant_initializer(apumd_cfg.weight, "tweight")
@@ -157,6 +157,7 @@ def one_layer_t(
     variable_summaries(t, "matrix")
     return t
 
+
 def one_layer_f(
     shape,
     outputs_size,
@@ -169,6 +170,7 @@ def one_layer_f(
     uniform_seed,
     name,
 ):
+    apumd_cfg = get_device_config()
     nf = apumd_cfg.numb_fparam
     if nf == 0:
         # Older checkpoints omit the zero-row frame-parameter matrix.
@@ -217,6 +219,7 @@ def one_layer(
     Its weight and bias can be initialed with random or constant value.
     """
     # USE FOR NEW FITTINGNET
+    apumd_cfg = get_device_config()
     is_layer = "layer_0" in name
     with tf.variable_scope(name, reuse=reuse):
         if is_layer:
@@ -224,7 +227,7 @@ def one_layer(
             NTAVC = apumd_cfg.fitn["NTAVC"]
             nf = apumd_cfg.numb_fparam
             nd = inputs.get_shape().as_list()[1] - NTAVC - nf
-            inputs3 = tf.slice(inputs, [0, nd+NTAVC], [-1, nf])
+            inputs3 = tf.slice(inputs, [0, nd + NTAVC], [-1, nf])
             inputs2 = tf.slice(inputs, [0, nd], [-1, NTAVC])
             inputs = tf.slice(inputs, [0, 0], [-1, nd])
         # w & b
@@ -332,7 +335,12 @@ def one_layer(
                 y = tf.ensure_shape(y, [None, outputs_size])
         else:
             if is_layer:
-                hidden = tf.matmul(inputs, w) + tf.matmul(inputs2, t) + tf.matmul(inputs3,f) + b
+                hidden = (
+                    tf.matmul(inputs, w)
+                    + tf.matmul(inputs2, t)
+                    + tf.matmul(inputs3, f)
+                    + b
+                )
             else:
                 hidden = tf.matmul(inputs, w) + b
             # set activation function as tanh4
