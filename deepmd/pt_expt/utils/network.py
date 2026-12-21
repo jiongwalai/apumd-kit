@@ -190,6 +190,13 @@ def _torch_activation(x: torch.Tensor, name: str) -> torch.Tensor:
     name = name.lower()
     if name == "tanh":
         return torch.tanh(x)
+    elif name == "tanh4":
+        # Keep the linear term signed so autograd sees tanh4'(0) = 1.
+        xclp = torch.clamp(x, -2.0, 2.0)
+        xabs = torch.abs(xclp)
+        return xclp + torch.sign(xclp) * (
+            (1.0 / 16.0) * xabs.pow(4) - (1.0 / 4.0) * xabs.pow(3)
+        )
     elif name == "relu":
         return torch.relu(x)
     elif name in ("gelu", "gelu_tf"):

@@ -18,6 +18,18 @@ from deepmd.pt.model.descriptor.descriptor import (
 )
 from deepmd.pt.model.descriptor.env_mat import (
     prod_env_mat,
+    prod_env_mat_apumd_quantize_pt,
+)
+from deepmd.pt.apumd.descriptor.se_atten import (
+    descrpt2r4_pt,
+    filter_GR2D_pt,
+    filter_lower_R42GR_pt,
+    mask_quantized_neighbors,
+    quantized_nlist,
+    snapshot_descriptor_tables,
+)
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
 )
 from deepmd.pt.model.network.layernorm import (
     LayerNorm,
@@ -280,6 +292,8 @@ class DescrptBlockSeAtten(DescriptorBlock):
         type: str | None = None,
         trainable: bool = True,
         lmax: int = 1,
+        apumd_enable: bool = False,
+        apumd_two_side_strip: bool = False,
     ) -> None:
         r"""Construct an embedding net of type `se_atten`.
 
@@ -437,7 +451,51 @@ class DescrptBlockSeAtten(DescriptorBlock):
         stddev = torch.ones(wanted_shape, dtype=self.prec, device=env.DEVICE)
         self.register_buffer("mean", mean)
         self.register_buffer("stddev", stddev)
-        self.tebd_dim_input = self.tebd_dim if self.type_one_side else self.tebd_dim * 2
+        # The APUMD-flavored build is persisted in the descriptor config
+        # (``apumd_enable``/``apumd_two_side_strip`` written by
+        # ``finalize_apumd_model``): fresh processes (DeepEval, pt compress,
+        # standalone mapt) rebuild from the saved model_params where the
+        # module-level ``apumd_cfg`` is disabled, and the rebuilt shapes must
+        # match the trained weights (gr2d_idx [m1*m2] vs [0], tebd_dim_input
+        # 16 vs 8). Only training may also request the legacy build defaults.
+        training_apumd = apumd_cfg.building_model
+        self._apumd_enable: bool = bool(apumd_enable) or training_apumd
+        self._apumd_quantize_descriptor: bool = (
+            training_apumd and apumd_cfg.quantize_descriptor
+        )
+        self._apumd_tables = (
+            snapshot_descriptor_tables() if self._apumd_quantize_descriptor else None
+        )
+        self._apumd_force_two_side_strip = bool(apumd_two_side_strip) or (
+            training_apumd
+            and apumd_cfg.version == 1
+            and self.tebd_input_mode in ["strip"]
+        )
+        # Pre-compute GR2D index for APUMD (M1xM1 full matmul + index_select)
+        if self._apumd_enable:
+            m1 = self.filter_neuron[-1]
+            m2 = self.axis_neuron
+            idx = []
+            for ii in range(m1):
+                for jj in range(ii, ii + m2):
+                    idx.append(ii * m1 + jj % m1)
+            self.register_buffer(
+                "_apumd_gr2d_idx",
+                torch.tensor(idx, dtype=torch.long, device=env.DEVICE),
+                persistent=False,
+            )
+        else:
+            self.register_buffer(
+                "_apumd_gr2d_idx",
+                torch.zeros(0, dtype=torch.long, device=env.DEVICE),
+                persistent=False,
+            )
+        if self._apumd_force_two_side_strip:
+            self.tebd_dim_input = self.tebd_dim * 2
+        else:
+            self.tebd_dim_input = (
+                self.tebd_dim if self.type_one_side else self.tebd_dim * 2
+            )
         if self.tebd_input_mode in ["concat"]:
             self.embd_input_dim = 1 + self.tebd_dim_input
         else:
@@ -505,6 +563,17 @@ class DescrptBlockSeAtten(DescriptorBlock):
             and self.attn_layer == 0
             and self.filter_layers.networks[0].layers[-1].activate_name in ACT_CODES
         )
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        """Discard legacy APUMD indices derived from the network dimensions."""
+        state_dict.pop(prefix + "_apumd_gr2d_idx", None)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
@@ -637,7 +706,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
         exclude_types: list[tuple[int, int]] = [],
     ) -> None:
         self.exclude_types = exclude_types
-        self.is_sorted = len(self.exclude_types) == 0
+        # Pair exclusions do not prove that the input nlist has a contiguous
+        # padding suffix, which the GPU tabulation fast path requires.
+        self.is_sorted = False
         self.emask = PairExcludeMask(self.ntypes, exclude_types=exclude_types)
 
     def enable_compression(
@@ -687,7 +758,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
             full_embd = type_embedding_net.get_full_embedding(env.DEVICE)
             nt, t_dim = full_embd.shape
 
-            if self.type_one_side:
+            if self.type_one_side and not self._apumd_force_two_side_strip:
                 # One-side: only neighbor types, much simpler!
                 # Precompute for all (ntypes+1) neighbor types
                 embd_tensor = self.filter_layers_strip.networks[0](full_embd).detach()
@@ -772,6 +843,16 @@ class DescrptBlockSeAtten(DescriptorBlock):
         atype_for_env = atype.clamp_min(0)
         nb = nframes
         nall = extended_coord.view(nb, -1, 3).shape[1]
+        if self._apumd_enable and self._apumd_quantize_descriptor:
+            return self._forward_apumd_quantize_descriptor(
+                extended_coord,
+                nlist,
+                extended_atype,
+                nframes,
+                nloc,
+                nnei,
+                nb,
+            )
         dmatrix, diff, sw = prod_env_mat(
             extended_coord,
             nlist,
@@ -793,6 +874,26 @@ class DescrptBlockSeAtten(DescriptorBlock):
         nt = extended_atype_embd.shape[-1]
         # beyond the cutoff sw should be 0.0
         sw = sw.masked_fill(~nlist_mask, 0.0)
+        # APUMD: replace standard sw with recovered_switch k(s) to match
+        # TF APUMD CNN training and FPGA hardware behavior.
+        # TF computes: recovered_r = s_raw * std + avg;
+        #              uu = 1 - rcut_smth * recovered_r; k = -uu^3 + 1
+        if self._apumd_enable and self.smooth:
+            dmatrix_4 = dmatrix.view(-1, self.nnei, 4)
+            s_raw = dmatrix_4[:, :, 0]
+            t_avg = self.mean.reshape(self.ntypes, -1, 4)
+            t_std = self.stddev.reshape(self.ntypes, -1, 4)
+            avg_s = t_avg[:, 0, 0]
+            std_s = t_std[:, 0, 0]
+            atype_flat = atype_for_env.reshape(-1)
+            avg_lookup = avg_s[atype_flat].reshape(-1, 1)
+            std_lookup = std_s[atype_flat].reshape(-1, 1)
+            recovered_r = s_raw * std_lookup + avg_lookup
+            uu = 1.0 - self.rcut_smth * recovered_r
+            k_switch = -uu * uu * uu + 1.0
+            k_switch = torch.clamp(k_switch, 0.0, 1.0)
+            sw = k_switch.reshape(nframes, nloc, nnei)
+            sw = sw.masked_fill(~nlist_mask, 0.0)
         # (nb x nloc) x nnei
         exclude_mask = exclude_mask.view(nb * nloc, nnei)
         # nfnl x nnei x 4
@@ -801,6 +902,19 @@ class DescrptBlockSeAtten(DescriptorBlock):
         # nfnl x nnei x 4
         rr = dmatrix
         rr = rr * exclude_mask[:, :, None]
+        if self._apumd_enable:
+            # A vacant slot still contributes -mean/std at a real center.
+            # Converted TF models account for the entire slot separately.
+            valid = nlist_mask.view(-1, self.nnei, 1)
+            real = (atype >= 0).reshape(-1, 1, 1)
+            radial = valid & real if getattr(self, "_apumd_pad_slots", False) else real
+            rr = torch.cat(
+                (
+                    rr[..., :1].masked_fill(~radial, 0.0),
+                    rr[..., 1:].masked_fill(~(valid & real), 0.0),
+                ),
+                dim=-1,
+            )
         ss = rr[:, :, :1]
         diff_flat = diff.view(nfnl, nnei, 3)
         nlist_mask_flat = nlist_mask.view(nfnl, nnei)
@@ -908,7 +1022,10 @@ class DescrptBlockSeAtten(DescriptorBlock):
                 torch.full_like(nei_type, ntypes_with_padding - 1),
             )
             # Per-edge row index into the (padded) type-pair embedding table.
-            if self.type_one_side:
+            _use_one_side = self.type_one_side and not getattr(
+                self, "_apumd_force_two_side_strip", False
+            )
+            if _use_one_side:
                 if self.tebd_compress:
                     tt_full = self.type_embd_data
                 else:
@@ -1029,9 +1146,18 @@ class DescrptBlockSeAtten(DescriptorBlock):
                 moment,
             )
             moment_axis = moment_axis * degree_weights.view(1, -1, 1)
-        result = torch.matmul(
-            moment_t, moment_axis
-        )  # shape is [nframes*nloc, self.filter_neuron[-1], self.axis_neuron]
+        if self._apumd_enable:
+            m1 = self.filter_neuron[-1]
+            m2 = self.axis_neuron
+            full = torch.matmul(moment_t, moment)
+            full_flat = full.reshape(-1, m1 * m1)
+            result = full_flat.index_select(
+                1, self._apumd_gr2d_idx.to(full_flat.device)
+            ).reshape(-1, m1, m2)
+        else:
+            result = torch.matmul(
+                moment_t, moment_axis
+            )  # shape is [nframes*nloc, self.filter_neuron[-1], self.axis_neuron]
 
         return (
             result.view(nframes, nloc, self.filter_neuron[-1] * self.axis_neuron),
@@ -1040,6 +1166,60 @@ class DescrptBlockSeAtten(DescriptorBlock):
             else None,
             dmatrix.view(nframes, nloc, self.nnei, 4)[..., 1:],
             rot_mat.view(nframes, nloc, self.filter_neuron[-1], 3),
+            sw,
+        )
+
+    @torch.jit.unused
+    def _forward_apumd_quantize_descriptor(
+        self,
+        extended_coord: torch.Tensor,
+        nlist: torch.Tensor,
+        extended_atype: torch.Tensor,
+        nframes: int,
+        nloc: int,
+        nnei: int,
+        nb: int,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Evaluate a QNN descriptor with the tables bound at construction."""
+        atype = extended_atype[:, :nloc].clamp_min(0)
+        nlist, nei_type = quantized_nlist(nlist, extended_atype)
+        pair_mask = self.emask(nlist, extended_atype).bool()
+        # Avoid any coordinate dependency through the quantized backward.
+        # Keep the original mask below to distinguish exclusions from padding.
+        dmatrix, diff, sw = prod_env_mat_apumd_quantize_pt(
+            extended_coord,
+            nlist.masked_fill(~pair_mask, -1),
+            atype,
+            self.rcut,
+            self.rcut_smth,
+            protection=self.env_protection,
+        )
+        dmatrix_q, recovered_switch = descrpt2r4_pt(
+            dmatrix, atype, tables=self._apumd_tables
+        )
+        sw = sw.masked_fill(~pair_mask.unsqueeze(-1), 0.0)
+        dmatrix_q, recovered_switch = mask_quantized_neighbors(
+            dmatrix_q, recovered_switch, nlist, extended_atype, pair_mask
+        )
+        gr = filter_lower_R42GR_pt(
+            dmatrix_q.reshape(-1, self.nnei * 4),
+            atype.reshape(-1),
+            nei_type.reshape(-1, self.nnei),
+            recovered_switch,
+            tables=self._apumd_tables,
+        )
+        result, qmat = filter_GR2D_pt(gr, tables=self._apumd_tables)
+        return (
+            result.view(nframes, nloc, -1),
+            None,
+            dmatrix_q.view(nframes, nloc, self.nnei, 4)[..., 1:],
+            qmat.view(nframes, nloc, qmat.shape[1], 3),
             sw,
         )
 

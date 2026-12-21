@@ -86,6 +86,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# apumd
+from deepmd.tf.apumd.utils.config import (
+    ApumdConfig,
+)
+
 # nvnmd
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
@@ -104,8 +109,8 @@ def _is_subdir(path: str, directory: str) -> bool:
 class DPTrainer:
     def __init__(self, jdata: dict, run_opt: Any, is_compress: bool = False) -> None:
         self.run_opt = run_opt
-        self._init_param(jdata)
         self.is_compress = is_compress
+        self._init_param(jdata)
 
     def _init_param(self, jdata: dict) -> None:
         # model config
@@ -119,8 +124,22 @@ class DPTrainer:
             nvnmd_cfg.disp_message()
             nvnmd_cfg.save()
 
-        # init model
-        self.model = Model(**model_param)
+        # apumd
+        self.apumd_param = jdata.get("apumd") or {}
+        self.apumd_config = ApumdConfig(
+            self.apumd_param if self.apumd_param.get("enable") else {}
+        )
+        if self.apumd_config.enable:
+            # Descriptor construction also saves through this instance.
+            self.apumd_config.persist = not self.is_compress
+            self.apumd_config.init_from_deepmd_input(model_param)
+            self.apumd_config.disp_message()
+            self.apumd_config.save()
+
+        # Model initialization and graph construction may be interleaved
+        # with other trainers and with standalone map or wrap commands.
+        with self.apumd_config.model_build():
+            self.model = Model(**model_param)
         self.fitting = self.model.get_fitting()
 
         def get_lr_and_coef(
@@ -259,7 +278,8 @@ class DPTrainer:
 
             # neighbor_stat is moved to train.py as duplicated
         else:
-            self.model.enable_compression()
+            with self.apumd_config.model_build():
+                self.model.enable_compression()
 
         if self.is_compress or self.model_type == "compressed_model":
             tf.constant("compressed_model", name="model_type", dtype=tf.string)
@@ -270,7 +290,8 @@ class DPTrainer:
             self.model.enable_mixed_precision(self.mixed_prec)
 
         self._build_lr()
-        self._build_network(data, suffix)
+        with self.apumd_config.model_build():
+            self._build_network(data, suffix)
         self._build_training()
 
     def _build_lr(self) -> None:

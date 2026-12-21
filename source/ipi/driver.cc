@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -51,6 +56,43 @@ char* trimwhitespace(char* str) {
   return str;
 }
 
+namespace {
+// A local user can supply an absolute or relative path. Never read a script
+// under elevated credentials, from a device, or through a blocking FIFO.
+bool read_input_script(const char* path, json& config) {
+  if (getuid() != geteuid() || getgid() != getegid()) {
+    return false;
+  }
+  std::unique_ptr<char, decltype(&std::free)> resolved(realpath(path, nullptr),
+                                                       &std::free);
+  struct stat expected;
+  if (!resolved || stat(resolved.get(), &expected) != 0 ||
+      !S_ISREG(expected.st_mode)) {
+    return false;
+  }
+  const int fd = open(resolved.get(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
+                                          O_NONBLOCK | O_NOCTTY);
+  if (fd < 0) {
+    return false;
+  }
+  std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(fdopen(fd, "r"),
+                                                       &std::fclose);
+  if (!file) {
+    close(fd);
+    return false;
+  }
+  // Reject replacement between path resolution and open. Parse from this
+  // descriptor so that the validated file is never reopened by name.
+  struct stat actual;
+  if (fstat(fd, &actual) != 0 || !S_ISREG(actual.st_mode) ||
+      expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino) {
+    return false;
+  }
+  config = json::parse(file.get(), nullptr, false);
+  return !std::ferror(file.get()) && config.is_object();
+}
+}  // namespace
+
 int main(int argc, char* argv[]) {
   if (argc == 1) {
     std::cerr << "usage " << std::endl;
@@ -58,22 +100,30 @@ int main(int argc, char* argv[]) {
     return 0;
   }
 
-  std::ifstream fp(argv[1]);
   json jdata;
-  fp >> jdata;
-  std::cout << "# using data base" << std::endl;
-  std::cout << std::setw(4) << jdata << std::endl;
-
   int socket;
-  int inet = 1;
-  if (jdata["use_unix"]) {
-    inet = 0;
+  int inet;
+  int port;
+  std::string host_str;
+  std::string graph_file;
+  std::string coord_file;
+  bool b_verb;
+  try {
+    if (!read_input_script(argv[1], jdata)) {
+      std::cerr << "dp_ipi: invalid input script" << std::endl;
+      return 1;
+    }
+    inet = jdata.at("use_unix").get<bool>() ? 0 : 1;
+    port = jdata.at("port").get<int>();
+    host_str = jdata.at("host").get<std::string>();
+    graph_file = jdata.at("graph_file").get<std::string>();
+    coord_file = jdata.at("coord_file").get<std::string>();
+    b_verb = jdata.at("verbose").get<bool>();
+  } catch (const json::exception&) {
+    std::cerr << "dp_ipi: invalid input script" << std::endl;
+    return 1;
   }
-  int port = jdata["port"];
-  std::string host_str = jdata["host"];
   const char* host = host_str.c_str();
-  std::string graph_file = jdata["graph_file"];
-  std::string coord_file = jdata["coord_file"];
   std::map<std::string, int> name_type_map;
   try {
     name_type_map = jdata.at("atom_type").get<std::map<std::string, int>>();
@@ -82,7 +132,8 @@ int main(int argc, char* argv[]) {
               << std::endl;
     return 1;
   }
-  bool b_verb = jdata["verbose"];
+  std::cout << "# using data base" << std::endl;
+  std::cout << std::setw(4) << jdata << std::endl;
 
   std::vector<std::string> atom_name;
   {
@@ -96,9 +147,7 @@ int main(int argc, char* argv[]) {
   try {
     cvt.reset(new Convert<double>(atom_name, name_type_map));
   } catch (const std::exception& error) {
-    // Report configuration errors before model loading while keeping the
-    // command-line file access in main, where static analysis recognizes the
-    // existing CLI boundary.
+    // Report configuration errors before model loading.
     std::cerr << "dp_ipi: " << error.what() << std::endl;
     return 1;
   }

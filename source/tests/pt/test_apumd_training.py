@@ -5,17 +5,29 @@ import json
 from collections import (
     OrderedDict,
 )
-from pathlib import (
-    Path,
-)
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+from deepmd.pt.apumd.entrypoints.freeze import (
+    save_weight_pt,
+)
+from deepmd.pt.apumd.entrypoints.train import (
+    _make_qnn_step0_input,
+    _resolve_qnn_policy,
+    normalized_input,
+    normalized_input_qnn,
+)
+
+from deepmd.pt.apumd.entrypoints.mapt import (
+    MapTable,
+)
+from deepmd.pt.apumd.entrypoints.wrap import (
+    Wrap,
+)
 
 pytestmark = pytest.mark.usefixtures("apumd_runtime")
-
-REF_DIR = Path(__file__).resolve().parent / "apumd" / "ref"
 
 
 class _DummyModel:
@@ -27,17 +39,8 @@ class _DummyModel:
 
 
 def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
-    from deepmd.pt.apumd.entrypoints.freeze import (
-        save_weight_pt,
-    )
-    from deepmd.pt.apumd.entrypoints.mapt import (
-        MapTable,
-    )
-    from deepmd.pt.apumd.entrypoints.wrap import (
-        Wrap,
-    )
-
-    ref_weight = np.load(REF_DIR / "weight_v1_cnn.npy", allow_pickle=True)[0]
+    ref_dir = Path(__file__).resolve().parent / "apumd" / "ref"
+    ref_weight = np.load(ref_dir / "weight_v1_cnn.npy", allow_pickle=True)[0]
     state = OrderedDict()
     for key, val in ref_weight.items():
         if isinstance(val, np.ndarray):
@@ -48,7 +51,7 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
     out_map = tmp_path / "map_pt.npy"
     out_model = tmp_path / "model.pb"
     # Wrapping writes hardware settings back to the input configuration.
-    ref_config = REF_DIR / "config_v1_cnn.npy"
+    ref_config = ref_dir / "config_v1_cnn.npy"
     original_config = ref_config.read_bytes()
     config_path = tmp_path / ref_config.name
     config_path.write_bytes(original_config)
@@ -79,23 +82,27 @@ def test_roundtrip_freeze_to_mapt_and_wrap(tmp_path: Path):
         ({"qnn_start_lr": 1e-7, "qnn_stop_lr": 1e-9}, 1e-7, 1e-9),
     ],
 )
-def test_normalized_input_qnn_lr_and_type_one_side(
+def test_normalized_input_from_apumd_block_only(
     tmp_path: Path, overrides: dict | None, start_lr: float, stop_lr: float
 ) -> None:
-    from deepmd.pt.apumd.entrypoints.train import (
-        _resolve_qnn_policy,
-        normalized_input,
-        normalized_input_qnn,
-    )
-
     input_json = tmp_path / "train.json"
+    # The model is derived from the apumd block; model.* is ignored (B3).
     jdata = {
+        "apumd": {
+            "version": 1,
+            "max_nnei": 128,
+            "fea_size": 32,
+            "net_size": 128,
+            "rcut": 6.0,
+            "rcut_smth": 0.5,
+            "type_map": ["O", "H"],
+        },
         "model": {
             "descriptor": {
-                "type": "se_a",
+                "type": "se_atten",
                 "sel": [60, 60],
-                "rcut": 6.0,
-                "rcut_smth": 0.5,
+                "rcut": 9.0,
+                "rcut_smth": 1.0,
                 "neuron": [8, 16, 32],
                 "axis_neuron": 4,
                 "type_one_side": True,
@@ -114,7 +121,6 @@ def test_normalized_input_qnn_lr_and_type_one_side(
             "save_ckpt": "model.ckpt",
             "numb_steps": 10,
         },
-        "apumd": {"enable": True, "type_one_side": True},
     }
     policy = None
     if overrides is not None:
@@ -125,7 +131,12 @@ def test_normalized_input_qnn_lr_and_type_one_side(
     cnn = normalized_input(
         str(input_json), str(tmp_path / "cnn"), str(tmp_path / "cnn/config.npy")
     )
-    assert cnn["model"]["descriptor"]["type_one_side"] is True
+    dscp = cnn["model"]["descriptor"]
+    assert dscp["type"] == "se_atten"
+    assert dscp["type_one_side"] is True
+    assert dscp["sel"] == 128
+    assert dscp["rcut"] == 6.0
+    assert cnn["model"]["fitting_net"]["activation_function"] == "tanh4"
 
     qnn = normalized_input_qnn(
         cnn,
@@ -144,9 +155,6 @@ def test_normalized_input_qnn_lr_and_type_one_side(
 
 
 def test_make_qnn_step0_input(tmp_path: Path):
-    from deepmd.pt.apumd.entrypoints.train import (
-        _make_qnn_step0_input,
-    )
 
     j = {
         "learning_rate": {

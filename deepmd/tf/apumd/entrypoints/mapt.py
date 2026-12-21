@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import logging
 import os
-from typing import (
-    Optional,
-)
 
 import numpy as np
 
@@ -41,8 +39,11 @@ log = logging.getLogger(__name__)
 def _concat_sess_results(chunks):
     """Concatenate chunked TensorFlow results along the sample dimension."""
     first = chunks[0]
-    if isinstance(first, (list, tuple)):
-        return type(first)(_concat_sess_results([chunk[ii] for chunk in chunks]) for ii in range(len(first)))
+    if isinstance(first, list | tuple):
+        return type(first)(
+            _concat_sess_results([chunk[ii] for chunk in chunks])
+            for ii in range(len(first))
+        )
     return np.concatenate(chunks, axis=0)
 
 
@@ -92,7 +93,7 @@ class MapTable:
         self.weight_file = weight_file
         self.map_file = map_file
 
-        jdata = jdata_deepmd_input_tmp["apumd"]
+        jdata = copy.deepcopy(jdata_deepmd_input_tmp["apumd"])
         jdata["config_file"] = config_file
         jdata["weight_file"] = weight_file
         jdata["enable"] = True
@@ -110,7 +111,6 @@ class MapTable:
         if self.Gs_Gt_mode == 2:
             self.shift_Gs = 0
             self.shift_Gt = 0
-        #
         M = apumd_cfg.dscp["M1"]
         ndim = 1
         # calculate grid point
@@ -188,7 +188,6 @@ class MapTable:
         self.map.update(dic_map2)
         self.map.update(dic_map3)
         self.map.update(dic_map4)
-        #
         FioDic().save(self.map_file, self.map)
         log.info("APUMD: finish building mapping table")
         return self.map
@@ -203,7 +202,6 @@ class MapTable:
                 dats = []
                 for ii in range(len(val)):
                     val_i = val[ii]
-                    nr = np.shape(val_i)[0]
                     nc = np.shape(val_i)[1] // 4
                     dat_i = np.zeros([n, nc], dtype=GLOBAL_NP_FLOAT_PRECISION)
                     for kk in range(n):
@@ -236,7 +234,6 @@ class MapTable:
         t_table_info = tf.placeholder(tf.float64, [None], "t_table_info")
         t_y = op_module.map_flt_nvnmd(t_x, t_table, t_table_grad, t_table_info)
         sess = get_sess()
-        #
         n = len(x)
         dic_val = {}
         for key in dic_map.keys():
@@ -289,7 +286,6 @@ class MapTable:
                 y_i = ys
                 grad_i = grads
                 grad_grad_i = grad_grads
-            #
             coef_i = []
             coef_grad_i = []
             for jj in range(Nc):
@@ -333,7 +329,6 @@ class MapTable:
             y1 = y1[:Nd]
             dy0 = dy0[:Nd]
             dy1 = dy1[:Nd]
-            #
             a = (dx * dy1 - 2 * y1 + dx * dy0 + 2 * y0) / dx**3
             b = (3 * y1 - dx * dy1 - 2 * dx * dy0 - 3 * y0) / dx**2
             c = dy0
@@ -380,7 +375,6 @@ class MapTable:
         if dmin > 1e-6:
             min_dist = dmin
         min_dist = 0.5 if (min_dist > 0.5) else (min_dist - 0.1)
-        #
         r = tf.sqrt(r2)
         r_ = tf.clip_by_value(r, rmin, rmax)
         r__ = tf.clip_by_value(r, min_dist, rmax)
@@ -401,7 +395,6 @@ class MapTable:
     def build_u2s_grad(self):
         r"""Build gradient of s with respect to u (r^2)."""
         ndim = 1
-        #
         dic_ph = {}
         dic_ph["u"] = tf.placeholder(tf.float64, [None, 1], "t_u")
         dic_ph["s"], dic_ph["h"], dic_ph["k"] = self.build_u2s(dic_ph["u"])
@@ -438,13 +431,13 @@ class MapTable:
             np.arange(0, N + 1, dtype=GLOBAL_NP_FLOAT_PRECISION) / N, [-1, 1]
         )
         res_lst = run_sess(sess, vals, feed_dict={dic_ph["u"]: u})
-        res_dic = dict(zip(keys, res_lst))
+        res_dic = dict(zip(keys, res_lst, strict=False))
 
         u2 = N2 * np.reshape(
             np.arange(0, N * 16 + 1, dtype=np.float64) / (N * 16), [-1, 1]
         )
         res_lst2 = run_sess(sess, vals, feed_dict={dic_ph["u"]: u2})
-        res_dic2 = dict(zip(keys, res_lst2))  # reference for commpare
+        res_dic2 = dict(zip(keys, res_lst2, strict=False))  # reference for commpare
 
         # change value
         for tt in range(ndim):
@@ -457,7 +450,6 @@ class MapTable:
             res_dic["k"][tt][0] = 0
             res_dic["k_grad"][tt][0] = 0
             res_dic["k_grad_grad"][tt][0] = 0
-            #
             res_dic2["s"][tt][0] = -avg[tt, 0] / std[tt, 0]
             res_dic2["s_grad"][tt][0] = 0
             res_dic2["s_grad_grad"][tt][0] = 0
@@ -467,7 +459,6 @@ class MapTable:
             res_dic2["k"][tt][0] = 0
             res_dic2["k_grad"][tt][0] = 0
             res_dic2["k_grad_grad"][tt][0] = 0
-            #
             res_dic["s"][tt][0] = 0
             res_dic2["s"][tt][0] = 0
 
@@ -480,7 +471,6 @@ class MapTable:
         G is embedding net output.
         """
         ntype = 1
-        #
         xyz_scatters = []
         for tt2 in range(ntype):
             wbs = [get_filter_weight(apumd_cfg.weight, tt2, ll) for ll in range(1, 5)]
@@ -491,10 +481,8 @@ class MapTable:
     def build_s2g_grad(self):
         r"""Build gradient of G with respect to s."""
         M1 = apumd_cfg.dscp["M1"]
-        #
         ndim = 1
         shift = self.shift_Gs
-        #
         dic_ph = {}
         dic_ph["s"] = tf.placeholder(tf.float64, [None, 1], "t_s")
         dic_ph["g"] = [g + shift for g in self.build_s2g(dic_ph["s"])]
@@ -528,7 +516,6 @@ class MapTable:
         prec = N / N2
         # the lower limit of switch function
         smin_ = np.floor(smin * prec - 1) / prec
-        #
         keys = list(dic_ph.keys())
         vals = list(dic_ph.values())
 
@@ -540,7 +527,7 @@ class MapTable:
             + smin_
         )
         res_lst = run_sess(sess, vals, feed_dict={dic_ph["s"]: s})
-        res_dic = dict(zip(keys, res_lst))
+        res_dic = dict(zip(keys, res_lst, strict=False))
 
         s2 = (
             N2
@@ -554,9 +541,11 @@ class MapTable:
         for start in range(0, len(s2), chunk_size):
             stop = min(start + chunk_size, len(s2))
             # log.info("s2g mapping batch %d:%d/%d", start, stop, len(s2))
-            res_chunks.append(run_sess(sess, vals, feed_dict={dic_ph["s"]: s2[start:stop]}))
+            res_chunks.append(
+                run_sess(sess, vals, feed_dict={dic_ph["s"]: s2[start:stop]})
+            )
         res_lst2 = _concat_sess_results(res_chunks)
-        res_dic2 = dict(zip(keys, res_lst2))
+        res_dic2 = dict(zip(keys, res_lst2, strict=False))
 
         sess.close()
         return res_dic, res_dic2
@@ -614,12 +603,10 @@ class MapTable:
         tf.reset_default_graph()
         dic_ph = self.build_t2g()
         sess = get_sess()
-        #
         keys = list(dic_ph.keys())
         vals = list(dic_ph.values())
-        #
         res_lst = run_sess(sess, vals, feed_dict={})
-        res_dic = dict(zip(keys, res_lst))
+        res_dic = dict(zip(keys, res_lst, strict=False))
 
         sess.close()
         return res_dic
@@ -655,7 +642,6 @@ class MapTable:
     def build_davg_dstd(self):
         ntype = apumd_cfg.dscp["ntype"]
         davg, dstd = get_normalize(apumd_cfg.weight)
-        #
         res_dic = {}
         res_dic["davg_opp"] = np.array([-davg[tt, 0:4] for tt in range(ntype)])
         res_dic["dstd_inv"] = np.array([1.0 / dstd[tt, 0:4] for tt in range(ntype)])
@@ -664,9 +650,9 @@ class MapTable:
 
 def mapt(
     *,
-    apumd_config: Optional[str] = "apumd/config.npy",
-    apumd_weight: Optional[str] = "apumd/weight.npy",
-    apumd_map: Optional[str] = "apumd/map.npy",
+    apumd_config: str | None = "apumd/config.npy",
+    apumd_weight: str | None = "apumd/weight.npy",
+    apumd_map: str | None = "apumd/map.npy",
     **kwargs,
 ) -> None:
     # build mapping table
