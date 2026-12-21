@@ -82,6 +82,7 @@ class DOSLoss(Loss):
         dos_reshape = tf.reshape(dos, [-1, self.numb_dos])
         dos_hat_reshape = tf.reshape(dos_hat, [-1, self.numb_dos])
         diff_dos = dos_hat_reshape - dos_reshape
+        l2_dos_loss = l2_cdf_loss = None
         if self.has_dos:
             l2_dos_loss = tf.reduce_mean(tf.square(diff_dos), name="l2_dos_" + suffix)
         if self.has_cdf:
@@ -93,6 +94,7 @@ class DOSLoss(Loss):
         atom_dos_reshape = tf.reshape(atom_dos, [-1, self.numb_dos])
         atom_dos_hat_reshape = tf.reshape(atom_dos_hat, [-1, self.numb_dos])
         diff_atom_dos = atom_dos_hat_reshape - atom_dos_reshape
+        l2_atom_dos_loss = l2_atom_cdf_loss = None
         if self.has_ados:
             l2_atom_dos_loss = tf.reduce_mean(
                 tf.square(diff_atom_dos), name="l2_ados_" + suffix
@@ -146,18 +148,18 @@ class DOSLoss(Loss):
 
         l2_loss = 0
         more_loss = {}
-        if self.has_dos:
+        if l2_dos_loss is not None:
             l2_loss += atom_norm_ener * (pref_dos * l2_dos_loss)
             more_loss["l2_dos_loss"] = self.display_if_exist(l2_dos_loss, find_dos)
-        if self.has_cdf:
+        if l2_cdf_loss is not None:
             l2_loss += atom_norm_ener * (pref_cdf * l2_cdf_loss)
             more_loss["l2_cdf_loss"] = self.display_if_exist(l2_cdf_loss, find_dos)
-        if self.has_ados:
+        if l2_atom_dos_loss is not None:
             l2_loss += global_cvt_2_ener_float(pref_ados * l2_atom_dos_loss)
             more_loss["l2_atom_dos_loss"] = self.display_if_exist(
                 l2_atom_dos_loss, find_atom_dos
             )
-        if self.has_acdf:
+        if l2_atom_cdf_loss is not None:
             l2_loss += global_cvt_2_ener_float(pref_acdf * l2_atom_cdf_loss)
             more_loss["l2_atom_cdf_loss"] = self.display_if_exist(
                 l2_atom_cdf_loss, find_atom_dos
@@ -165,25 +167,25 @@ class DOSLoss(Loss):
 
         # only used when tensorboard was set as true
         self.l2_loss_summary = tf.summary.scalar("l2_loss_" + suffix, tf.sqrt(l2_loss))
-        if self.has_dos:
+        if l2_dos_loss is not None:
             self.l2_loss_dos_summary = tf.summary.scalar(
                 "l2_dos_loss_" + suffix,
                 global_cvt_2_tf_float(tf.sqrt(l2_dos_loss))
                 / global_cvt_2_tf_float(natoms[0]),
             )
-        if self.has_cdf:
+        if l2_cdf_loss is not None:
             self.l2_loss_cdf_summary = tf.summary.scalar(
                 "l2_cdf_loss_" + suffix,
                 global_cvt_2_tf_float(tf.sqrt(l2_cdf_loss))
                 / global_cvt_2_tf_float(natoms[0]),
             )
-        if self.has_ados:
+        if l2_atom_dos_loss is not None:
             self.l2_loss_ados_summary = tf.summary.scalar(
                 "l2_atom_dos_loss_" + suffix,
                 global_cvt_2_tf_float(tf.sqrt(l2_atom_dos_loss))
                 / global_cvt_2_tf_float(natoms[0]),
             )
-        if self.has_acdf:
+        if l2_atom_cdf_loss is not None:
             self.l2_loss_acdf_summary = tf.summary.scalar(
                 "l2_atom_cdf_loss_" + suffix,
                 global_cvt_2_tf_float(tf.sqrt(l2_atom_cdf_loss))
