@@ -269,6 +269,13 @@ class DescrptSeA(DescrptSe):
         self.embedding_net_variables = None
         self.mixed_prec = None
         self.place_holders = {}
+        self._build_stat_graph()
+        self.original_sel = None
+        # Whether type embedding is used
+        self.use_tebd: bool = False
+
+    def _build_stat_graph(self) -> None:
+        """Create the statistics graph and its session for this descriptor."""
         self.nei_type = np.repeat(
             np.arange(self.ntypes),  # pylint: disable=no-explicit-dtype
             self.sel_a,
@@ -323,9 +330,6 @@ class DescrptSeA(DescrptSe):
                 )
                 self.stat_descrpt *= tf.reshape(mask, tf.shape(self.stat_descrpt))
         self.sub_sess = tf.Session(graph=sub_graph, config=default_tf_session_config)
-        self.original_sel = None
-        # Whether type embedding is used
-        self.use_tebd: bool = False
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""

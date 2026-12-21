@@ -74,9 +74,10 @@ class DipoleChargeModifier(DeepDipole, BaseModifier):
         """Constructor."""
         # the dipole model is loaded with prefix 'dipole_charge'
         self.modifier_prefix = "dipole_charge"
-        # init dipole model
-        DeepDipole.__init__(
-            self, model_name, load_prefix=self.modifier_prefix, default_tf_graph=True
+        # The dipole evaluator owns the graph. Initializing DeepPot separately
+        # through BaseModifier would load a second, incompatible evaluator.
+        super().__init__(
+            model_name, load_prefix=self.modifier_prefix, default_tf_graph=True
         )
         self.model_name = model_name
         self.model_charge_map = model_charge_map

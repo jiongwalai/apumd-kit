@@ -6,19 +6,12 @@ from typing import (
 
 import numpy as np
 
-from deepmd.tf.common import (
-    get_activation_func,
-    get_precision,
-)
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
     GLOBAL_TF_FLOAT_PRECISION,
     default_tf_session_config,
     op_module,
     tf,
-)
-from deepmd.tf.utils.network import (
-    embedding_net_rand_seed_shift,
 )
 from deepmd.utils.data_system import (
     DeepmdDataSystem,
@@ -131,48 +124,28 @@ class DescrptSeAMask(DescrptSeA):
         **kwargs: Any,
     ) -> None:
         """Constructor."""
-        self.sel_a = sel
-        self.total_atom_num = np.cumsum(self.sel_a)[-1]
-        self.ntypes = len(self.sel_a)
-        self.filter_neuron = neuron
-        self.n_axis_neuron = axis_neuron
-        self.filter_resnet_dt = resnet_dt
-        self.seed = seed
-        self.uniform_seed = uniform_seed
-        self.seed_shift = embedding_net_rand_seed_shift(self.filter_neuron)
-        self.trainable = trainable
-        self.compress_activation_fn = get_activation_func(activation_function)
-        self.filter_activation_fn = get_activation_func(activation_function)
-        self.filter_precision = get_precision(precision)
-        self.exclude_types = set()
-        for tt in exclude_types:
-            assert len(tt) == 2
-            self.exclude_types.add((tt[0], tt[1]))
-            self.exclude_types.add((tt[1], tt[0]))
-        self.set_davg_zero = False
-        self.type_one_side = type_one_side
-        # descrpt config. Not used in se_a_mask
-        self.sel_r = [0 for ii in range(len(self.sel_a))]
-        self.ntypes = len(self.sel_a)
-        assert self.ntypes == len(self.sel_r)
-        self.rcut_a = -1
-        # numb of neighbors and numb of descriptors
-        self.nnei_a = np.cumsum(self.sel_a)[-1]
-        self.nnei = self.nnei_a
-        # to be compat with old option of `stripped_type_embedding`
-        stripped_type_embedding = tebd_input_mode == "strip"
-        self.stripped_type_embedding = stripped_type_embedding
+        # The mask operator does not use distance cutoffs.
+        super().__init__(
+            rcut=-1.0,
+            rcut_smth=-1.0,
+            sel=sel,
+            neuron=neuron,
+            axis_neuron=axis_neuron,
+            resnet_dt=resnet_dt,
+            trainable=trainable,
+            seed=seed,
+            type_one_side=type_one_side,
+            exclude_types=exclude_types,
+            activation_function=activation_function,
+            precision=precision,
+            uniform_seed=uniform_seed,
+            tebd_input_mode=tebd_input_mode,
+        )
 
-        self.ndescrpt_a = self.nnei_a * 4
-        self.ndescrpt = self.ndescrpt_a
-        self.useBN = False
-        self.dstd = None
-        self.davg = None
-        self.rcut = -1.0  # Not used in se_a_mask
-        self.compress = False
-        self.embedding_net_variables = None
-        self.mixed_prec = None
-        self.place_holders = {}
+    def _build_stat_graph(self) -> None:
+        """Use the mask operator instead of the periodic environment matrix."""
+        self.total_atom_num = self.nnei_a
+        self.rcut = self.rcut_r
         nei_type = np.array([])
         for ii in range(self.ntypes):
             nei_type = np.append(
@@ -217,7 +190,6 @@ class DescrptSeAMask(DescrptSeA):
                 self.place_holders["default_mesh"],
             )
         self.sub_sess = tf.Session(graph=sub_graph, config=default_tf_session_config)
-        self.original_sel = None
 
     def get_rcut(self) -> float:
         """Returns the cutoff radius."""
