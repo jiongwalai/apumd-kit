@@ -91,13 +91,15 @@ def one_layer(
                 "idt", [outputs_size], precision, idt_initializer, trainable=trainable
             )
             variable_summaries(idt, "idt")
+        else:
+            idt = None
         if activation_fn is not None:
             if useBN:
                 None
                 # hidden_bn = self._batch_norm(hidden, name=name+'_normalization', reuse=reuse)
                 # return activation_fn(hidden_bn)
             else:
-                if use_timestep:
+                if idt is not None:
                     if mixed_prec is not None and not final_layer:
                         idt = tf.cast(idt, get_precision(mixed_prec["compute_prec"]))
                     hidden = tf.reshape(activation_fn(hidden), [-1, outputs_size]) * idt

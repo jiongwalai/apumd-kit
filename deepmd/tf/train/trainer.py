@@ -531,6 +531,7 @@ class DPTrainer:
             )
             tb_valid_writer = tf.summary.FileWriter(self.tensorboard_log_dir + "/test")
         else:
+            summary_merged_op = None
             tb_train_writer = None
             tb_valid_writer = None
         if self.enable_profiler:
@@ -581,7 +582,7 @@ class DPTrainer:
             train_feed_dict = self.get_feed_dict(train_batch, is_training=True)
             # use tensorboard to visualize the training of deepmd-kit
             # it will takes some extra execution time to generate the tensorboard data
-            if self.tensorboard and (cur_batch % self.tensorboard_freq == 0):
+            if summary_merged_op is not None and cur_batch % self.tensorboard_freq == 0:
                 summary, _, next_train_batch_list = run_sess(
                     self.sess,
                     [summary_merged_op, batch_train_op, next_train_batch_op],
