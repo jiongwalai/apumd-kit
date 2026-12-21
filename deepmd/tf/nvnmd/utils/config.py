@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+from copy import (
+    deepcopy,
+)
 
 import numpy as np
 
@@ -45,15 +48,16 @@ class NvnmdConfig:
         self.version = 0
         self.enable = False
         self.map = {}
-        self.config = jdata_config_v0.copy()
+        self.config = deepcopy(jdata_config_v0)
         self.save_path = "nvnmd/config.npy"
         self.weight = {}
         self.init_from_jdata(jdata)
 
     def init_from_jdata(self, jdata: dict = {}) -> None:
         r"""Initialize this class with `jdata` loaded from input script."""
-        if jdata == {}:
-            return None
+        if not jdata:
+            self.enable = False
+            return
 
         self.version = jdata["version"]
         self.max_nnei = jdata["max_nnei"]
@@ -127,27 +131,29 @@ class NvnmdConfig:
         self.config["nbit"] = self.init_nbit(self.config["nbit"], self.config)
         self.init_value()
 
-    def init_config_by_version(self, version: str, max_nnei: int) -> None:
+    def init_config_by_version(self, version: int, max_nnei: int) -> None:
         r"""Initialize version-dependent parameters."""
+        if version not in (0, 1):
+            raise ValueError(f"Unsupported NVNMD version {version}")
         self.version = version
         self.max_nnei = max_nnei
         log.debug(f"#Set nvnmd version as {self.version} ")
         if self.version == 0:
             if self.max_nnei == 128:
-                self.jdata_deepmd_input = jdata_deepmd_input_v0_ni128.copy()
-                self.config = jdata_config_v0_ni128.copy()
+                self.jdata_deepmd_input = deepcopy(jdata_deepmd_input_v0_ni128)
+                self.config = deepcopy(jdata_config_v0_ni128)
             elif self.max_nnei == 256:
-                self.jdata_deepmd_input = jdata_deepmd_input_v0_ni256.copy()
-                self.config = jdata_config_v0_ni256.copy()
+                self.jdata_deepmd_input = deepcopy(jdata_deepmd_input_v0_ni256)
+                self.config = deepcopy(jdata_config_v0_ni256)
             else:
                 log.error("The max_nnei only can be set as 128|256 for version 0")
         if self.version == 1:
             if self.max_nnei == 128:
-                self.jdata_deepmd_input = jdata_deepmd_input_v1_ni128.copy()
-                self.config = jdata_config_v1_ni128.copy()
+                self.jdata_deepmd_input = deepcopy(jdata_deepmd_input_v1_ni128)
+                self.config = deepcopy(jdata_config_v1_ni128)
             elif self.max_nnei == 256:
-                self.jdata_deepmd_input = jdata_deepmd_input_v1_ni256.copy()
-                self.config = jdata_config_v1_ni256.copy()
+                self.jdata_deepmd_input = deepcopy(jdata_deepmd_input_v1_ni256)
+                self.config = deepcopy(jdata_config_v1_ni256)
             else:
                 log.error("The max_nnei only can be set as 128|256 for version 1")
 
@@ -179,7 +185,7 @@ class NvnmdConfig:
             for s in jdata["sel"]:
                 if s > self.max_nnei:
                     log.error("The sel cannot be greater than the max_nnei")
-                    exit(1)
+                    raise SystemExit(1)
             jdata["NNODE_FEAS"] = [1] + jdata["neuron"]
             jdata["nlayer_fea"] = len(jdata["neuron"])
             jdata["same_net"] = 1 if jdata["type_one_side"] else 0
@@ -197,7 +203,7 @@ class NvnmdConfig:
             jdata["SEL"] = jdata["sel"]
             if jdata["sel"] > self.max_nnei:
                 log.error("The sel cannot be greater than the max_nnei")
-                exit(1)
+                raise SystemExit(1)
             jdata["NNODE_FEAS"] = [1] + jdata["neuron"]
             jdata["nlayer_fea"] = len(jdata["neuron"])
             jdata["same_net"] = 1 if jdata["type_one_side"] else 0
@@ -250,7 +256,6 @@ class NvnmdConfig:
 
     def init_nbit(self, jdata: dict, jdata_parent: dict = {}) -> dict:
         r"""Initialize members about quantification precision."""
-        Na = jdata_parent["size"]["Na"]
         NaX = jdata_parent["size"]["NaX"]
         ntype_max = jdata_parent["dscp"]["ntype_max"]
         NSEL = jdata_parent["ctrl"]["NSEL"]

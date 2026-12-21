@@ -114,9 +114,8 @@ void DeepTensorTF::run_model(
     const std::vector<std::pair<std::string, Tensor>>& input_tensors,
     const AtomMap& atommap,
     const std::vector<int>& sel_fwd,
-    const int nghost) {
+    const int /*nghost*/) {
   unsigned nloc = atommap.get_type().size();
-  unsigned nall = nloc + nghost;
   if (nloc == 0) {
     // return empty
     d_tensor_.clear();
@@ -196,10 +195,13 @@ void DeepTensorTF::run_model(
   unsigned nall = nloc + nghost;
   unsigned nsel = nloc - std::count(sel_fwd.begin(), sel_fwd.end(), -1);
   if (nloc == 0) {
-    // return empty
-    dglobal_tensor_.clear();
-    dforce_.clear();
-    dvirial_.clear();
+    // The outer scatter still visits every retained ghost. Only the
+    // selected local tensor has no entries on this rank.
+    dglobal_tensor_.assign(odim, 0.0);
+    dforce_.assign(static_cast<size_t>(odim) * nall * 3, 0.0);
+    dvirial_.assign(static_cast<size_t>(odim) * 9, 0.0);
+    datom_tensor_.clear();
+    datom_virial_.assign(static_cast<size_t>(odim) * nall * 9, 0.0);
     return;
   }
 
@@ -385,7 +387,7 @@ void DeepTensorTF::compute(std::vector<VALUETYPE>& dtensor_,
                           nghost, ntypes, 1, 0, nall);
   // internal nlist
   NeighborListData nlist_data;
-  nlist_data.copy_from_nlist(lmp_list);
+  nlist_data.copy_from_nlist(lmp_list, nall - nghost);
   nlist_data.shuffle_exclude_empty(fwd_map);
   InputNlist nlist;
   nlist_data.make_inlist(nlist);
@@ -432,12 +434,12 @@ void DeepTensorTF::compute(std::vector<VALUETYPE>& dglobal_tensor_,
   compute_inner(dglobal_tensor_, dforce, dvirial_, datom_tensor_, datom_virial,
                 dcoord, datype, dbox);
   // bkw map
-  dforce_.resize(odim * fwd_map.size() * 3);
+  dforce_.assign(odim * fwd_map.size() * 3, 0.0);
   for (int kk = 0; kk < odim; ++kk) {
     select_map<VALUETYPE>(dforce_.begin() + kk * fwd_map.size() * 3,
                           dforce.begin() + kk * bkw_map.size() * 3, bkw_map, 3);
   }
-  datom_virial_.resize(odim * fwd_map.size() * 9);
+  datom_virial_.assign(odim * fwd_map.size() * 9, 0.0);
   for (int kk = 0; kk < odim; ++kk) {
     select_map<VALUETYPE>(datom_virial_.begin() + kk * fwd_map.size() * 9,
                           datom_virial.begin() + kk * bkw_map.size() * 9,
@@ -484,19 +486,19 @@ void DeepTensorTF::compute(std::vector<VALUETYPE>& dglobal_tensor_,
                           nghost, ntypes, 1, 0, nall);
   // internal nlist
   NeighborListData nlist_data;
-  nlist_data.copy_from_nlist(lmp_list);
+  nlist_data.copy_from_nlist(lmp_list, nall - nghost);
   nlist_data.shuffle_exclude_empty(fwd_map);
   InputNlist nlist;
   nlist_data.make_inlist(nlist);
   compute_inner(dglobal_tensor_, dforce, dvirial_, datom_tensor_, datom_virial,
                 dcoord, datype, dbox, nghost_real, nlist);
   // bkw map
-  dforce_.resize(odim * fwd_map.size() * 3);
+  dforce_.assign(odim * fwd_map.size() * 3, 0.0);
   for (int kk = 0; kk < odim; ++kk) {
     select_map<VALUETYPE>(dforce_.begin() + kk * fwd_map.size() * 3,
                           dforce.begin() + kk * bkw_map.size() * 3, bkw_map, 3);
   }
-  datom_virial_.resize(odim * fwd_map.size() * 9);
+  datom_virial_.assign(odim * fwd_map.size() * 9, 0.0);
   for (int kk = 0; kk < odim; ++kk) {
     select_map<VALUETYPE>(datom_virial_.begin() + kk * fwd_map.size() * 9,
                           datom_virial.begin() + kk * bkw_map.size() * 9,

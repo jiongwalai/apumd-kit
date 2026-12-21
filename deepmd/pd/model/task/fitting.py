@@ -272,6 +272,8 @@ class GeneralFitting(Fitting):
             "buffer_numb_aparam", paddle.to_tensor([numb_aparam], dtype=paddle.int64)
         )
         self.dim_case_embd = dim_case_embd
+        if default_fparam is not None:
+            raise ValueError("default_fparam is not supported in PaddlePaddle.")
         self.default_fparam = default_fparam
         self.activation_function = activation_function
         self.precision = precision

@@ -352,6 +352,27 @@ void DeepPotPD::init(const std::string& model,
 }
 DeepPotPD::~DeepPotPD() {}
 
+namespace {
+// A single frame with no local contributions still uses the original atom
+// layout for forces and atomic outputs, including ghosts and excluded atoms.
+template <typename T>
+void zero_empty_frame(std::vector<ENERGYTYPE>& energy,
+                      std::vector<T>& force,
+                      std::vector<T>& virial,
+                      std::vector<T>& atom_energy,
+                      std::vector<T>& atom_virial,
+                      size_t nall,
+                      bool atomic) {
+  energy.assign(1, 0.0);
+  force.assign(nall * 3, 0.0);
+  virial.assign(9, 0.0);
+  if (atomic) {
+    atom_energy.assign(nall, 0.0);
+    atom_virial.assign(nall * 9, 0.0);
+  }
+}
+}  // namespace
+
 template <typename VALUETYPE, typename ENERGYVTYPE>
 void DeepPotPD::compute(ENERGYVTYPE& ener,
                         std::vector<VALUETYPE>& force,
@@ -376,7 +397,12 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
-  int nloc = nall_real - nghost_real;
+  // Message-passing ranks must still participate in the exchange.
+  if (nloc_real == 0 && !do_message_passing) {
+    zero_empty_frame(ener, force, virial, atom_energy, atom_virial,
+                     atype.size(), atomic);
+    return;
+  }
   // Detect whether any NULL-type atoms were filtered out.
   bool has_null_atoms = (nall_real < nall);
   int nframes = 1;
@@ -471,10 +497,10 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
     fparam_tensor->CopyFromCpu(fparam.data());
   }
   if (!aparam_.empty()) {
+    const int nparam = aparam_nall ? nall_real : nloc_real;
     std::unique_ptr<paddle_infer::Tensor> aparam_tensor;
     aparam_tensor = predictor_fl->GetInputHandle("aparam");
-    aparam_tensor->Reshape(
-        {1, lmp_list.inum, static_cast<int>(aparam_.size()) / lmp_list.inum});
+    aparam_tensor->Reshape({1, nparam, daparam});
     aparam_tensor->CopyFromCpu((aparam_.data()));
   }
 
@@ -502,7 +528,7 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   virial_->CopyToCpu(virial.data());
 
   // bkw map
-  force.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
+  force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
   select_map<VALUETYPE>(force, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   if (atomic) {
@@ -513,8 +539,8 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
     atom_energy_->CopyToCpu(datom_energy.data());
     datom_virial.resize(numel(*atom_virial_));
     atom_virial_->CopyToCpu(datom_virial.data());
-    atom_energy.resize(static_cast<size_t>(nframes) * fwd_map.size());
-    atom_virial.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+    atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+    atom_virial.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);
     select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,
@@ -568,6 +594,10 @@ void DeepPotPD::compute(ENERGYVTYPE& ener,
   std::vector<VALUETYPE> coord_wrapped = coord;
   int natoms = atype.size();
   int nframes = 1;
+  if (natoms == 0) {
+    zero_empty_frame(ener, force, virial, atom_energy, atom_virial, 0, atomic);
+    return;
+  }
   auto coord_wrapped_Tensor = predictor->GetInputHandle("coord");
   coord_wrapped_Tensor->Reshape({1, natoms, 3});
   coord_wrapped_Tensor->CopyFromCpu(coord_wrapped.data());

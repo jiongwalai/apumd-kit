@@ -26,7 +26,7 @@ static void run_model(
     const int nghost = 0) {
   unsigned nloc = atommap.get_type().size();
   unsigned nall = nloc + nghost;
-  dener.resize(nframes);
+  dener.assign(nframes, 0.0);
   if (nloc == 0) {
     // no backward map needed
     // dforce of size nall * 3
@@ -133,7 +133,7 @@ static void run_model(
     const int& nghost = 0) {
   unsigned nloc = atommap.get_type().size();
   unsigned nall = nloc + nghost;
-  dener.resize(nframes);
+  dener.assign(nframes, 0.0);
   if (nloc == 0) {
     // no backward map needed
     // dforce of size nall * 3
@@ -596,7 +596,7 @@ void DeepPotTF::compute(ENERGYVTYPE& dener,
                         const bool atomic) {
   // if datype.size is 0, not clear nframes; but 1 is just ok
   int nframes = datype_.size() > 0 ? (dcoord_.size() / 3 / datype_.size()) : 1;
-  atommap = deepmd::AtomMap(datype_.begin(), datype_.end());
+  const deepmd::AtomMap run_map(datype_.begin(), datype_.end());
   int nloc = datype_.size();
   std::vector<VALUETYPE> fparam;
   std::vector<VALUETYPE> aparam;
@@ -609,23 +609,23 @@ void DeepPotTF::compute(ENERGYVTYPE& dener,
   if (dtype == tensorflow::DT_DOUBLE) {
     int ret = session_input_tensors<double>(input_tensors, dcoord_, ntypes,
                                             datype_, dbox, cell_size, fparam,
-                                            aparam, atommap, "", aparam_nall);
+                                            aparam, run_map, "", aparam_nall);
     if (atomic) {
       run_model<double>(dener, dforce_, dvirial, datom_energy_, datom_virial_,
-                        session, input_tensors, atommap, nframes);
+                        session, input_tensors, run_map, nframes);
     } else {
       run_model<double>(dener, dforce_, dvirial, session, input_tensors,
-                        atommap, nframes);
+                        run_map, nframes);
     }
   } else {
     int ret = session_input_tensors<float>(input_tensors, dcoord_, ntypes,
                                            datype_, dbox, cell_size, fparam,
-                                           aparam, atommap, "", aparam_nall);
+                                           aparam, run_map, "", aparam_nall);
     if (atomic) {
       run_model<float>(dener, dforce_, dvirial, datom_energy_, datom_virial_,
-                       session, input_tensors, atommap, nframes);
+                       session, input_tensors, run_map, nframes);
     } else {
-      run_model<float>(dener, dforce_, dvirial, session, input_tensors, atommap,
+      run_model<float>(dener, dforce_, dvirial, session, input_tensors, run_map,
                        nframes);
     }
   }
@@ -718,11 +718,12 @@ void DeepPotTF::compute(ENERGYVTYPE& dener,
                           nall_real, nloc_real, dcoord_, datype_, aparam_,
                           nghost, ntypes, nframes, daparam, nall, aparam_nall);
 
+  // Keep the permutation with the external list across internal calls.
   if (ago == 0) {
     atommap = deepmd::AtomMap(datype.begin(), datype.begin() + nloc_real);
     assert(nloc_real == atommap.get_type().size());
 
-    nlist_data.copy_from_nlist(lmp_list);
+    nlist_data.copy_from_nlist(lmp_list, nloc);
     nlist_data.shuffle_exclude_empty(fwd_map);
     nlist_data.shuffle(atommap);
     nlist_data.make_inlist(nlist);
@@ -755,9 +756,9 @@ void DeepPotTF::compute(ENERGYVTYPE& dener,
   }
 
   // bkw map
-  dforce_.resize(static_cast<size_t>(nframes) * fwd_map.size() * 3);
-  datom_energy_.resize(static_cast<size_t>(nframes) * fwd_map.size());
-  datom_virial_.resize(static_cast<size_t>(nframes) * fwd_map.size() * 9);
+  dforce_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
+  datom_energy_.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
+  datom_virial_.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9, 0.0);
   select_map<VALUETYPE>(dforce_, dforce, bkw_map, 3, nframes, fwd_map.size(),
                         nall_real);
   select_map<VALUETYPE>(datom_energy_, datom_energy, bkw_map, 1, nframes,
@@ -846,8 +847,7 @@ void DeepPotTF::compute_mixed_type(ENERGYVTYPE& dener,
                                    const std::vector<VALUETYPE>& aparam_,
                                    const bool atomic) {
   int nloc = datype_.size() / nframes;
-  // here atommap only used to get nloc
-  atommap = deepmd::AtomMap(datype_.begin(), datype_.begin() + nloc);
+  const deepmd::AtomMap run_map(datype_.begin(), datype_.begin() + nloc);
   std::vector<VALUETYPE> fparam;
   std::vector<VALUETYPE> aparam;
   validate_fparam_aparam(nframes, nloc, fparam_, aparam_);
@@ -857,25 +857,25 @@ void DeepPotTF::compute_mixed_type(ENERGYVTYPE& dener,
   std::vector<std::pair<std::string, Tensor>> input_tensors;
 
   if (dtype == tensorflow::DT_DOUBLE) {
-    int nloc = session_input_tensors_mixed_type<double>(
+    session_input_tensors_mixed_type<double>(
         input_tensors, nframes, dcoord_, ntypes, datype_, dbox, cell_size,
-        fparam, aparam, atommap, "", aparam_nall);
+        fparam, aparam, run_map, "", aparam_nall);
     if (atomic) {
       run_model<double>(dener, dforce_, dvirial, datom_energy_, datom_virial_,
-                        session, input_tensors, atommap, nframes);
+                        session, input_tensors, run_map, nframes);
     } else {
       run_model<double>(dener, dforce_, dvirial, session, input_tensors,
-                        atommap, nframes);
+                        run_map, nframes);
     }
   } else {
-    int nloc = session_input_tensors_mixed_type<float>(
+    session_input_tensors_mixed_type<float>(
         input_tensors, nframes, dcoord_, ntypes, datype_, dbox, cell_size,
-        fparam, aparam, atommap, "", aparam_nall);
+        fparam, aparam, run_map, "", aparam_nall);
     if (atomic) {
       run_model<float>(dener, dforce_, dvirial, datom_energy_, datom_virial_,
-                       session, input_tensors, atommap, nframes);
+                       session, input_tensors, run_map, nframes);
     } else {
-      run_model<float>(dener, dforce_, dvirial, session, input_tensors, atommap,
+      run_model<float>(dener, dforce_, dvirial, session, input_tensors, run_map,
                        nframes);
     }
   }

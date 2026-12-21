@@ -77,7 +77,7 @@ class Wrap:
         self.map_file = map_file
         self.model_file = model_file
 
-        jdata = jdata_deepmd_input_v0["nvnmd"]
+        jdata = jdata_deepmd_input_v0["nvnmd"].copy()
         jdata["config_file"] = config_file
         jdata["weight_file"] = weight_file
         jdata["map_file"] = map_file
@@ -106,21 +106,19 @@ class Wrap:
         hfea = e.bin2hex(bfea)
         hgra = e.bin2hex(bgra)
 
-        # bstd, bgtt, bavc
-        if nvnmd_cfg.version == 1:
+        if nvnmd_cfg.version == 0:
+            datas = [hcfg, hfps, hbps, hswt, hdsw, hfea, hgra]
+            keys = "cfg fps bps swt dsw fea gra".split()
+        else:
             bstd, bgtt, bavc = self.wrap_lut()
             hstd = e.bin2hex(bstd)
             hgtt = e.bin2hex(bgtt)
             havc = e.bin2hex(bavc)
+            keys = "cfg fps bps swt dsw std fea gra gtt avc".split()
+            datas = [hcfg, hfps, hbps, hswt, hdsw, hstd, hfea, hgra, hgtt, havc]
 
         # extend data according to the number of bits per row of BRAM
         nbit = 32
-        if nvnmd_cfg.version == 0:
-            datas = [hcfg, hfps, hbps, hswt, hdsw, hfea, hgra]
-            keys = "cfg fps bps swt dsw fea gra".split()
-        if nvnmd_cfg.version == 1:
-            keys = "cfg fps bps swt dsw std fea gra gtt avc".split()
-            datas = [hcfg, hfps, hbps, hswt, hdsw, hstd, hfea, hgra, hgtt, havc]
         nhs = []
         nws = []
         for ii in range(len(datas)):
@@ -343,14 +341,13 @@ class Wrap:
         if nvnmd_cfg.version == 0:
             ntype = dscp["ntype"]
             ntype_max = dscp["ntype_max"]
-        if nvnmd_cfg.version == 1:
+        else:
             ntype = 1
             ntype_max = 1
 
         nlayer_fit = fitn["nlayer_fit"]
         NNODE_FITS = fitn["NNODE_FITS"]
 
-        NBIT_FIT_DATA = nbit["NBIT_FIT_DATA"]
         NBIT_FIT_DATA_FL = nbit["NBIT_FIT_DATA_FL"]
         NBIT_FIT_WEIGHT = nbit["NBIT_FIT_WEIGHT"]
         NBIT_FIT_DISP = nbit["NBIT_FIT_DISP"]
@@ -494,7 +491,7 @@ class Wrap:
         if nvnmd_cfg.version == 0:
             ntype = dscp["ntype"]
             ntype_max = dscp["ntype_max"]
-        if nvnmd_cfg.version == 1:
+        else:
             ntype = 1
             ntype_max = 1
 
@@ -538,7 +535,7 @@ class Wrap:
                 bs = e.reverse_bin(bs, nmerges[ii])
                 bs = e.merge_bin(bs, nmerges[ii])
                 bss.append(bs)
-        if nvnmd_cfg.version == 1:
+        else:
             ndim = [2, 2, M1, M1]
             bss = []
             for ii in range(len(mapts)):
@@ -556,7 +553,6 @@ class Wrap:
     def wrap_lut(self) -> tuple[list[str], list[str], list[str]]:
         r"""Wrap the LUT."""
         dscp = nvnmd_cfg.dscp
-        fitn = nvnmd_cfg.fitn
         maps = nvnmd_cfg.map
         nbit = nvnmd_cfg.nbit
         weight = nvnmd_cfg.weight
@@ -566,7 +562,6 @@ class Wrap:
         ntype_max = dscp["ntype_max"]
         NBIT_FLTE = nbit["NBIT_FLTE"]
         NBIT_FLTF = nbit["NBIT_FLTF"]
-        NBIT_DATA = nvnmd_cfg.nbit["NBIT_FIT_DATA"]
         NBIT_WXDB = nvnmd_cfg.nbit["NBIT_FIT_WXDB"]
         NBIT_DATA_FL = nvnmd_cfg.nbit["NBIT_FIT_DATA_FL"]
 

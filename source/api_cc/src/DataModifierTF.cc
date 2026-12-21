@@ -190,7 +190,6 @@ void DipoleChargeModifierTF::compute(
     const InputNlist& lmp_list) {
   // firstly do selection
   int nall = datype_.size();
-  int nloc = nall - nghost;
   int nghost_real;
   std::vector<int> real_fwd_map, real_bkw_map;
   select_real_atoms(real_fwd_map, real_bkw_map, nghost_real, dcoord_, datype_,
@@ -217,12 +216,11 @@ void DipoleChargeModifierTF::compute(
   select_map<int>(datype_real, datype_, real_fwd_map, 1);
   // internal nlist
   NeighborListData nlist_data;
-  nlist_data.copy_from_nlist(lmp_list);
+  nlist_data.copy_from_nlist(lmp_list, nall - nghost);
   nlist_data.shuffle_exclude_empty(real_fwd_map);
   // sort atoms
   AtomMap atommap(datype_real.begin(), datype_real.begin() + nloc_real);
   assert(nloc_real == atommap.get_type().size());
-  const std::vector<int>& sort_fwd_map(atommap.get_fwd_map());
   const std::vector<int>& sort_bkw_map(atommap.get_bkw_map());
   // shuffle nlist
   nlist_data.shuffle(atommap);
@@ -263,7 +261,7 @@ void DipoleChargeModifierTF::compute(
     }
   }
   // dextf should be loc and virtual
-  assert(dextf.size() == (nloc - nloc_real) * 3);
+  assert(dextf.size() == (nall - nghost - nloc_real) * 3);
   // make tensor for extf
   int nframes = 1;
   TensorShape extf_shape;

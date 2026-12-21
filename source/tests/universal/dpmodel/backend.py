@@ -56,7 +56,8 @@ class DPTestCase(BackendTestCase):
         return modules
 
     @classmethod
-    def tearDownClass(cls) -> None:
-        if hasattr(cls, "module"):
+    def _release_test_modules(cls) -> None:
+        """Drop models owned by the generated class, leaving inherited fixtures alone."""
+        if "module" in vars(cls):
             del cls.module
         cls._get_deserialized_module.cache_clear()

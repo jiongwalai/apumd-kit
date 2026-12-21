@@ -240,7 +240,8 @@ class TestDPA1(unittest.TestCase):
         model_dpa1 = self.model_json
         dparams = model_dpa1["descriptor"]
         ntypes = len(model_dpa1["type_map"])
-        assert "se_atten" == dparams.pop("type")
+        descriptor_type = dparams.pop("type")
+        self.assertEqual(descriptor_type, "se_atten")
         dparams["ntypes"] = ntypes
         des = DescrptBlockSeAtten(
             **dparams,
@@ -299,7 +300,8 @@ class TestDPA1(unittest.TestCase):
         ntypes = len(model_dpa2["type_map"])
         dparams = model_dpa2["descriptor"]
         dparams["ntypes"] = ntypes
-        assert dparams.pop("type") == "se_atten"
+        descriptor_type = dparams.pop("type")
+        self.assertEqual(descriptor_type, "se_atten")
         dparams["concat_output_tebd"] = False
         dparams["use_tebd_bias"] = True
         des = DescrptDPA1(
