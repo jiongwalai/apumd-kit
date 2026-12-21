@@ -147,6 +147,25 @@ def test_unsupported_concat(option: dict) -> None:
     assert not desc.compress
 
 
+@pytest.mark.parametrize(
+    "enable,two_side", [(True, False), (False, True), (True, True)]
+)
+def test_apumd_concat_compression(enable: bool, two_side: bool) -> None:
+    """Reject incompatible APUMD settings before building or restoring tables."""
+    desc = _descriptor(apumd_enable=enable, apumd_two_side_strip=two_side)
+    data = desc.serialize()
+    restored = DescrptDPA1.deserialize(data).to(env.DEVICE).eval()
+    with pytest.raises(RuntimeError, match="APUMD descriptor overrides"):
+        restored.enable_compression(0.8)
+    assert not restored.compress
+
+    standard = _descriptor()
+    standard.enable_compression(0.8)
+    data["compress"] = standard.serialize()["compress"]
+    with pytest.raises(RuntimeError, match="APUMD descriptor overrides"):
+        DescrptDPA1.deserialize(data)
+
+
 @pytest.mark.parametrize("extrapolate", [1, 3])
 def test_concat_knots(extrapolate: int) -> None:
     """Both radial grids must match the original network at shared knots."""

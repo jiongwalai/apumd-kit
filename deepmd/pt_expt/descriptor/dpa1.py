@@ -400,6 +400,13 @@ class DescrptDPA1(DescrptDPA1DP):
     def _check_concat_compression(self) -> None:
         """Only one-sided, attention-free descriptors have this table layout."""
         se = self.se_atten
+        # APUMD can override the input width and the moment contraction even
+        # when the public descriptor configuration says type_one_side=True.
+        if se._apumd_enable or se._apumd_force_two_side_strip:
+            raise RuntimeError(
+                "DPA1 concat compression requires standard type embeddings and "
+                "moment contraction. APUMD descriptor overrides are unsupported."
+            )
         if (
             self._graph_lower_disabled
             or se.mean.dtype not in (torch.float32, torch.float64)
