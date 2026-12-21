@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Callable,
+)
 from typing import (
     TYPE_CHECKING,
-    Callable,
     ClassVar,
 )
 
@@ -32,11 +34,16 @@ class DPModelBackend(Backend):
     name = "DPModel"
     """The formal name of the backend."""
     features: ClassVar[Backend.Feature] = (
-        Backend.Feature.DEEP_EVAL | Backend.Feature.NEIGHBOR_STAT | Backend.Feature.IO
+        Backend.Feature.ENTRY_POINT
+        | Backend.Feature.DEEP_EVAL
+        | Backend.Feature.NEIGHBOR_STAT
+        | Backend.Feature.IO
     )
     """The features of the backend."""
     suffixes: ClassVar[list[str]] = [".dp", ".yaml", ".yml"]
     """The suffixes of the backend."""
+    preserves_lower_input_kind: ClassVar[bool] = True
+    """DPModel files retain lower provenance without binding an execution ABI."""
 
     def is_available(self) -> bool:
         """Check if the backend is available.
@@ -57,7 +64,9 @@ class DPModelBackend(Backend):
         Callable[[Namespace], None]
             The entry point hook of the backend.
         """
-        raise NotImplementedError(f"Unsupported backend: {self.name}")
+        from deepmd.dpmodel.entrypoints.main import main as deepmd_main
+
+        return deepmd_main
 
     @property
     def deep_eval(self) -> type["DeepEvalBackend"]:
@@ -99,10 +108,10 @@ class DPModelBackend(Backend):
             The serialize hook of the backend.
         """
         from deepmd.dpmodel.utils.serialization import (
-            load_dp_model,
+            serialize_from_file,
         )
 
-        return load_dp_model
+        return serialize_from_file
 
     @property
     def deserialize_hook(self) -> Callable[[str, dict], None]:

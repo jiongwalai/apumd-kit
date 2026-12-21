@@ -3,12 +3,15 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from collections.abc import (
+    Callable,
+)
 from functools import (
     wraps,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
-    Callable,
     Optional,
     overload,
 )
@@ -59,7 +62,7 @@ DEFAULT_PRECISION = "float64"
 def get_xp_precision(
     xp: Any,
     precision: str,
-):
+) -> Any:
     """Get the precision from the API compatible namespace."""
     if precision == "float16" or precision == "half":
         return xp.float16
@@ -78,25 +81,42 @@ def get_xp_precision(
     elif precision == "global":
         return get_xp_precision(xp, RESERVED_PRECISION_DICT[GLOBAL_NP_FLOAT_PRECISION])
     elif precision == "bfloat16":
-        return ml_dtypes.bfloat16
+        # Return the backend-native bfloat16 dtype when available (e.g. torch.bfloat16),
+        # falling back to ml_dtypes.bfloat16 for NumPy/JAX-compatible namespaces that
+        # do not expose a native bfloat16.  This fixes Code scan #5638: PyTorch tensors
+        # cannot be cast to ml_dtypes.bfloat16 via xp.astype(), but can be cast to the
+        # namespace's own bfloat16.
+        return getattr(xp, "bfloat16", ml_dtypes.bfloat16)
     else:
         raise ValueError(f"unsupported precision {precision} for {xp}")
+
+
+def to_numpy_dtype(dtype: Any) -> np.dtype:
+    """Normalize backend dtype objects to a NumPy dtype."""
+    dtype = getattr(dtype, "as_numpy_dtype", dtype)
+    try:
+        return np.dtype(dtype)
+    except TypeError:
+        dtype_name = getattr(dtype, "name", None)
+        if dtype_name is not None:
+            return np.dtype(dtype_name)
+        raise
 
 
 class NativeOP(ABC):
     """The unit operation of a native model."""
 
     @abstractmethod
-    def call(self, *args, **kwargs):
+    def call(self, *args: Any, **kwargs: Any) -> "_array_api.Array":
         """Forward pass in NumPy implementation."""
         pass
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, *args: Any, **kwargs: Any) -> "_array_api.Array":
         """Forward pass in NumPy implementation."""
         return self.call(*args, **kwargs)
 
 
-def to_numpy_array(x: Any) -> Optional[np.ndarray]:
+def to_numpy_array(x: Optional["_array_api.Array"]) -> np.ndarray | None:
     """Convert an array to a NumPy array.
 
     Parameters
@@ -111,13 +131,20 @@ def to_numpy_array(x: Any) -> Optional[np.ndarray]:
     """
     if x is None:
         return None
+    # Since pytorch/pytorch@a97dcf9, torch.asarray(..., copy=True) preserves
+    # requires_grad from tensor inputs by default.  The DLPack fallback below
+    # cannot export tensors that require gradients, so explicitly detach only
+    # for NumPy serialization.
+    if array_api_compat.is_torch_array(x) and x.requires_grad:
+        x = x.detach()
     try:
         # asarray is not within Array API standard, so may fail
         return np.asarray(x)
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, TypeError, RuntimeError):
         xp = array_api_compat.array_namespace(x)
         # to fix BufferError: Cannot export readonly array since signalling readonly is unsupported by DLPack.
-        x = xp.asarray(x, copy=True)
+        # Move to CPU device to ensure numpy compatibility
+        x = xp.asarray(x, device="cpu", copy=True)
         return np.from_dlpack(x)
 
 
@@ -158,7 +185,7 @@ def cast_precision(func: Callable[..., Any]) -> Callable[..., Any]:
     """
 
     @wraps(func)
-    def wrapper(self, *args, **kwargs):
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         # only convert tensors
         returned_tensor = func(
             self,
@@ -185,13 +212,13 @@ def cast_precision(func: Callable[..., Any]) -> Callable[..., Any]:
 
 @overload
 def safe_cast_array(
-    input: np.ndarray, from_precision: str, to_precision: str
-) -> np.ndarray: ...
+    input: "_array_api.Array", from_precision: str, to_precision: str
+) -> "_array_api.Array": ...
 @overload
 def safe_cast_array(input: None, from_precision: str, to_precision: str) -> None: ...
 def safe_cast_array(
-    input: Optional[np.ndarray], from_precision: str, to_precision: str
-) -> Optional[np.ndarray]:
+    input: Optional["_array_api.Array"], from_precision: str, to_precision: str
+) -> Optional["_array_api.Array"]:
     """Convert an array from a precision to another precision.
 
     If input is not an array or without the specific precision, the method will not
@@ -201,7 +228,7 @@ def safe_cast_array(
 
     Parameters
     ----------
-    input : np.ndarray or None
+    input : Array or None
         Input array
     from_precision : str
         Array data type that is casted from
@@ -228,3 +255,8 @@ __all__ = [
     "RESERVED_PRECISION_DICT",
     "NativeOP",
 ]
+
+
+if TYPE_CHECKING:
+    # array_api imports to_numpy_array, so defer the reverse dependency.
+    import deepmd.dpmodel.array_api as _array_api

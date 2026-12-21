@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import argparse
-import copy
+import io
 import json
 import logging
 import os
@@ -9,11 +9,8 @@ from pathlib import (
 )
 from typing import (
     Any,
-    Optional,
-    Union,
 )
 
-import h5py
 import torch
 import torch.distributed as dist
 import torch.version
@@ -28,10 +25,14 @@ from deepmd.common import (
     expand_sys_str,
     j_loader,
 )
+from deepmd.dpmodel.train.task_sampling import (
+    validate_task_sampling_backend,
+)
 from deepmd.env import (
     GLOBAL_CONFIG,
 )
 from deepmd.loggers.loggers import (
+    is_node_main_process,
     set_log_handles,
 )
 from deepmd.main import (
@@ -49,6 +50,9 @@ from deepmd.pt.infer import (
 from deepmd.pt.model.model import (
     BaseModel,
 )
+from deepmd.pt.modifier import (
+    get_data_modifier,
+)
 from deepmd.pt.train import (
     training,
 )
@@ -60,13 +64,16 @@ from deepmd.pt.utils import (
 )
 from deepmd.pt.utils.dataloader import (
     DpLoaderSet,
+    create_dataset,
 )
 from deepmd.pt.utils.env import (
     DEVICE,
-    LOCAL_RANK,
 )
 from deepmd.pt.utils.finetune import (
     get_finetune_rules,
+)
+from deepmd.pt.utils.lmdb_dataset import (
+    LmdbDataset,
 )
 from deepmd.pt.utils.multi_task import (
     preprocess_shared_params,
@@ -83,21 +90,62 @@ from deepmd.utils.argcheck import (
 from deepmd.utils.compat import (
     update_deepmd_input,
 )
-from deepmd.utils.data_system import (
-    get_data,
+from deepmd.utils.data_group import (
+    GroupedDataset,
+)
+from deepmd.utils.data_path import (
     process_systems,
 )
-from deepmd.utils.path import (
-    DPPath,
+from deepmd.utils.data_system import (
+    get_neighbor_stat_data,
+)
+from deepmd.utils.model_preset import (
+    expand_model_preset,
+)
+from deepmd.utils.stat_file import (
+    StatFileSpec,
 )
 from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
 
 log = logging.getLogger(__name__)
 
 
+def _update_changed_model_tensors(
+    target_state_dict: dict[str, Any],
+    source_state_dict: dict[str, Any],
+    key_prefix: str | None = None,
+) -> None:
+    """Copy changed tensors into an existing state dict without breaking aliases."""
+    for key, source_value in source_state_dict.items():
+        if key == "_extra_state":
+            continue
+        if key_prefix is not None and not key.startswith(key_prefix):
+            continue
+        if key not in target_state_dict:
+            target_state_dict[key] = (
+                source_value.detach().clone()
+                if torch.is_tensor(source_value)
+                else source_value
+            )
+            continue
+        target_value = target_state_dict[key]
+        if torch.is_tensor(target_value) and torch.is_tensor(source_value):
+            if (
+                target_value.shape == source_value.shape
+                and target_value.dtype == source_value.dtype
+            ):
+                if not torch.equal(target_value, source_value):
+                    target_value.copy_(source_value)
+            else:
+                target_state_dict[key] = source_value.detach().clone()
+        elif target_value != source_value:
+            target_state_dict[key] = source_value
+
+
 def export_apumd_weight_from_checkpoint(
     checkpoint: str,
     weight_file: str,
+    head: str | None = None,
 ) -> None:
     """Export APUMD weight from a PyTorch checkpoint.
 
@@ -108,86 +156,99 @@ def export_apumd_weight_from_checkpoint(
     weight_file : str
         Path to the output weight file (.npy).
     """
-    import numpy as np
+    from deepmd.pt.apumd.entrypoints.freeze import (
+        save_weight_pt_from_state,
+    )
+    from deepmd.utils.pt_checkpoint import (
+        select_checkpoint_head,
+    )
 
-    state_dict = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
+    state_dict = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if "model" in state_dict:
         state_dict = state_dict["model"]
-    weights = {}
-    for k, v in state_dict.items():
-        if k.startswith("_extra_state"):
-            continue
-        weights[k] = to_numpy_array(v)
-    np.save(weight_file, weights)
+    extra_state = state_dict.get("_extra_state") or {}
+    model_params = extra_state.get("model_params")
+    if not isinstance(model_params, dict):
+        raise ValueError(
+            f"{checkpoint} is not a valid APUMD checkpoint: "
+            "missing _extra_state.model_params."
+        )
+    if "model_dict" in model_params:
+        model_keys = list(model_params["model_dict"])
+        if head is None:
+            if len(model_keys) != 1:
+                raise ValueError(
+                    "A multi-task checkpoint requires --head for APUMD weight export."
+                )
+            head = model_keys[0]
+        state_dict = select_checkpoint_head(state_dict, head)
+        model_params = state_dict["_extra_state"]["model_params"]
+    save_weight_pt_from_state(
+        state_dict,
+        weight_file,
+        model_params=model_params,
+    )
     log.info(f"Saved APUMD weight to {weight_file}")
 
 
 def get_trainer(
     config: dict[str, Any],
-    init_model: Optional[str] = None,
-    restart_model: Optional[str] = None,
-    finetune_model: Optional[str] = None,
+    init_model: str | None = None,
+    restart_model: str | None = None,
+    finetune_model: str | None = None,
     force_load: bool = False,
-    init_frz_model: Optional[str] = None,
-    shared_links: Optional[dict[str, Any]] = None,
-    finetune_links: Optional[dict[str, Any]] = None,
+    init_frz_model: str | None = None,
+    shared_links: dict[str, Any] | None = None,
+    finetune_links: dict[str, Any] | None = None,
 ) -> training.Trainer:
+    validate_task_sampling_backend(config.get("training", {}), "pt")
     multi_task = "model_dict" in config.get("model", {})
 
     def prepare_trainer_input_single(
         model_params_single: dict[str, Any],
         data_dict_single: dict[str, Any],
         rank: int = 0,
-        seed: Optional[int] = None,
-    ) -> tuple[DpLoaderSet, Optional[DpLoaderSet], Optional[DPPath]]:
+        seed: int | None = None,
+    ) -> tuple[
+        DpLoaderSet | LmdbDataset | GroupedDataset,
+        DpLoaderSet | LmdbDataset | GroupedDataset | None,
+        StatFileSpec,
+    ]:
+        # get data modifier
+        modifier = None
+        modifier_params = model_params_single.get("modifier")
+        if modifier_params is not None:
+            modifier = get_data_modifier(modifier_params).to(DEVICE)
+
         training_dataset_params = data_dict_single["training_data"]
-        validation_dataset_params = data_dict_single.get("validation_data", None)
-        validation_systems = (
-            validation_dataset_params["systems"] if validation_dataset_params else None
+        validation_dataset_params = data_dict_single.get("validation_data")
+        stat_file_spec = StatFileSpec(
+            data_dict_single.get("stat_file"),
+            data_dict_single.get("stat_file_mode", "update"),
         )
-        training_systems = training_dataset_params["systems"]
-        trn_patterns = training_dataset_params.get("rglob_patterns", None)
-        training_systems = process_systems(training_systems, patterns=trn_patterns)
-        if validation_systems is not None:
-            val_patterns = validation_dataset_params.get("rglob_patterns", None)
-            validation_systems = process_systems(validation_systems, val_patterns)
 
-        # stat files
-        stat_file_path_single = data_dict_single.get("stat_file", None)
-        if rank != 0:
-            stat_file_path_single = None
-        elif stat_file_path_single is not None:
-            if not Path(stat_file_path_single).exists():
-                if stat_file_path_single.endswith((".h5", ".hdf5")):
-                    with h5py.File(stat_file_path_single, "w") as f:
-                        pass
-                else:
-                    Path(stat_file_path_single).mkdir()
-            stat_file_path_single = DPPath(stat_file_path_single, "a")
-
-        # validation and training data
-        # avoid the same batch sequence among devices
         rank_seed = [rank, seed % (2**32)] if seed is not None else None
-        validation_data_single = (
-            DpLoaderSet(
-                validation_systems,
-                validation_dataset_params["batch_size"],
-                model_params_single["type_map"],
-                seed=rank_seed,
-            )
-            if validation_systems
-            else None
-        )
-        train_data_single = DpLoaderSet(
-            training_systems,
-            training_dataset_params["batch_size"],
+
+        train_data_single = create_dataset(
+            training_dataset_params,
             model_params_single["type_map"],
             seed=rank_seed,
+            modifier=modifier,
+        )
+        validation_data_single = (
+            create_dataset(
+                validation_dataset_params,
+                model_params_single["type_map"],
+                seed=rank_seed,
+                modifier=modifier,
+            )
+            if validation_dataset_params is not None
+            else None
         )
         return (
             train_data_single,
             validation_data_single,
-            stat_file_path_single,
+            stat_file_spec,
         )
 
     rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
@@ -196,7 +257,7 @@ def get_trainer(
         (
             train_data,
             validation_data,
-            stat_file_path,
+            stat_file_spec,
         ) = prepare_trainer_input_single(
             config["model"],
             config["training"],
@@ -204,12 +265,12 @@ def get_trainer(
             seed=data_seed,
         )
     else:
-        train_data, validation_data, stat_file_path = {}, {}, {}
+        train_data, validation_data, stat_file_spec = {}, {}, {}
         for model_key in config["model"]["model_dict"]:
             (
                 train_data[model_key],
                 validation_data[model_key],
-                stat_file_path[model_key],
+                stat_file_spec[model_key],
             ) = prepare_trainer_input_single(
                 config["model"]["model_dict"][model_key],
                 config["training"]["data_dict"][model_key],
@@ -220,7 +281,7 @@ def get_trainer(
     trainer = training.Trainer(
         config,
         train_data,
-        stat_file_path=stat_file_path,
+        stat_file_spec=stat_file_spec,
         validation_data=validation_data,
         init_model=init_model,
         restart_model=restart_model,
@@ -256,39 +317,58 @@ class SummaryPrinter(BaseSummaryPrinter):
         """Get backend information."""
         if ENABLE_CUSTOMIZED_OP:
             op_info = {
-                "build with PT ver": GLOBAL_CONFIG["pt_version"],
-                "build with PT inc": GLOBAL_CONFIG["pt_include_dir"].replace(";", "\n"),
-                "build with PT lib": GLOBAL_CONFIG["pt_libs"].replace(";", "\n"),
+                "Built with PT Ver": GLOBAL_CONFIG["pt_version"],
+                "Built with PT Inc": GLOBAL_CONFIG["pt_include_dir"].replace(";", "\n"),
+                "Built with PT Lib": GLOBAL_CONFIG["pt_libs"].replace(";", "\n"),
             }
         else:
             op_info = {}
         return {
             "Backend": "PyTorch",
-            "PT ver": f"v{torch.__version__}-g{torch.version.git_version[:11]}",
-            "Enable custom OP": ENABLE_CUSTOMIZED_OP,
+            "PT Ver": f"v{torch.__version__}-g{torch.version.git_version[:11]}",
+            "Custom OP Enabled": ENABLE_CUSTOMIZED_OP,
             **op_info,
         }
+
+    def get_device_name(self) -> str | None:
+        """Use PyTorch's current device name as the device identifier.
+
+        Returns
+        -------
+        str or None
+            The device name if available, otherwise None.
+        """
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_name(torch.cuda.current_device())
+        return None
+
+
+def _init_training_process_group() -> None:
+    """Initialize torchrun once, including CPU-only builds without NCCL."""
+    if os.environ.get("LOCAL_RANK") is not None and not dist.is_initialized():
+        backend = "gloo" if DEVICE.type == "cpu" else "cuda:nccl,cpu:gloo"
+        dist.init_process_group(backend=backend)
 
 
 def train(
     input_file: str,
-    init_model: Optional[str],
-    restart: Optional[str],
-    finetune: Optional[str],
-    init_frz_model: Optional[str],
+    init_model: str | None,
+    restart: str | None,
+    finetune: str | None,
+    init_frz_model: str | None,
     model_branch: str,
     skip_neighbor_stat: bool = False,
     use_pretrain_script: bool = False,
     force_load: bool = False,
     output: str = "out.json",
-    enable_compile: bool = False,
-    use_make_fx: bool = False,
 ) -> None:
     log.info("Configuration path: %s", input_file)
     env.CUSTOM_OP_USE_JIT = True
-    if LOCAL_RANK == 0:
+    if is_node_main_process():
         SummaryPrinter()()
     config = j_loader(input_file)
+    validate_task_sampling_backend(config.get("training", {}), "pt")
+    config["model"] = expand_model_preset(config["model"])
     # ensure suffix, as in the command line help, we say "path prefix of checkpoint files"
     if init_model is not None and not init_model.endswith(".pt"):
         init_model += ".pt"
@@ -343,8 +423,8 @@ def train(
 
         if not multi_task:
             type_map = config["model"].get("type_map")
-            train_data = get_data(
-                config["training"]["training_data"], 0, type_map, None
+            train_data = get_neighbor_stat_data(
+                config["training"]["training_data"], type_map
             )
             config["model"], min_nbor_dist = BaseModel.update_sel(
                 train_data, type_map, config["model"]
@@ -353,11 +433,9 @@ def train(
             min_nbor_dist = {}
             for model_item in config["model"]["model_dict"]:
                 type_map = config["model"]["model_dict"][model_item].get("type_map")
-                train_data = get_data(
+                train_data = get_neighbor_stat_data(
                     config["training"]["data_dict"][model_item]["training_data"],
-                    0,
                     type_map,
-                    None,
                 )
                 config["model"]["model_dict"][model_item], min_nbor_dist[model_item] = (
                     BaseModel.update_sel(
@@ -365,14 +443,10 @@ def train(
                     )
                 )
 
-    if int(os.environ.get("RANK", 0)) == 0:
-        with open(output, "w") as fp:
-            json.dump(config, fp, indent=4)
+    with open(output, "w") as fp:
+        json.dump(config, fp, indent=4)
 
-    # Initialize DDP (skip if already initialized, e.g. by multi-phase training)
-    if os.environ.get("LOCAL_RANK") is not None:
-        if not (dist.is_available() and dist.is_initialized()):
-            dist.init_process_group(backend="cuda:nccl,cpu:gloo")
+    _init_training_process_group()
 
     trainer = get_trainer(
         config,
@@ -395,24 +469,6 @@ def train(
                 trainer.model[model_item].min_nbor_dist = torch.tensor(
                     min_nbor_dist[model_item], dtype=torch.float64, device=DEVICE
                 )
-    if enable_compile:
-        try:
-            from deepmd.pt.fused_ops.compile_training import (
-                enable_compiled_training,
-            )
-
-            ok = enable_compiled_training(
-                trainer,
-                use_make_fx=use_make_fx,
-            )
-            if ok:
-                mode_str = "make_fx + static" if use_make_fx else "dynamic"
-                log.info("torch.compile (inductor, %s) enabled for training", mode_str)
-            else:
-                log.info("torch.compile not available, using eager mode")
-        except Exception as e:
-            log.warning("Failed to enable compiled training: %s", e)
-
     trainer.run()
     if dist.is_available() and dist.is_initialized():
         dist.destroy_process_group()
@@ -421,12 +477,44 @@ def train(
 def freeze(
     model: str,
     output: str = "frozen_model.pth",
-    head: Optional[str] = None,
+    head: str | None = None,
 ) -> None:
-    model = inference.Tester(model, head=head).model
+    # DPA4 / SeZM checkpoints are routed to the AOTInductor .pt2 exporter
+    from deepmd.pt.entrypoints.freeze_pt2 import (
+        freeze_sezm_to_pt2,
+        is_sezm_checkpoint,
+    )
+
+    output_path = Path(output)
+    if is_sezm_checkpoint(model):
+        out_pt2 = str(output_path.with_suffix(".pt2"))
+        freeze_sezm_to_pt2(model, out_pt2, head=head)
+        log.info(
+            "Detected DPA4 / SeZM checkpoint '%s'; saved AOTInductor archive to %s",
+            model,
+            out_pt2,
+        )
+        return
+
+    # TorchScript frozen models use the .pth suffix by convention.
+    output = str(output_path.with_suffix(".pth"))
+
+    tester = inference.Tester(model, head=head)
+    model = tester.model
     model.eval()
     model = torch.jit.script(model)
-    extra_files = {}
+
+    dm_output = "data_modifier.pth"
+    extra_files = {dm_output: ""}
+    if tester.modifier is not None:
+        dm = tester.modifier
+        dm.eval()
+        buffer = io.BytesIO()
+        torch.jit.save(
+            torch.jit.script(dm),
+            buffer,
+        )
+        extra_files = {dm_output: buffer.getvalue()}
     torch.jit.save(
         model,
         output,
@@ -438,18 +526,18 @@ def freeze(
 def change_bias(
     input_file: str,
     mode: str = "change",
-    bias_value: Optional[list] = None,
-    datafile: Optional[str] = None,
+    bias_value: list | None = None,
+    datafile: str | None = None,
     system: str = ".",
     numb_batch: int = 0,
-    model_branch: Optional[str] = None,
-    output: Optional[str] = None,
+    model_branch: str | None = None,
+    output: str | None = None,
 ) -> None:
     if input_file.endswith(".pt"):
         old_state_dict = torch.load(
             input_file, map_location=env.DEVICE, weights_only=True
         )
-        model_state_dict = copy.deepcopy(old_state_dict.get("model", old_state_dict))
+        model_state_dict = old_state_dict.get("model", old_state_dict)
         model_params = model_state_dict["_extra_state"]["model_params"]
     elif input_file.endswith(".pth"):
         old_model = torch.jit.load(input_file, map_location=env.DEVICE)
@@ -482,7 +570,7 @@ def change_bias(
     model_to_change = model if not multi_task else model[model_branch]
     if input_file.endswith(".pt"):
         wrapper = ModelWrapper(model)
-        wrapper.load_state_dict(old_state_dict["model"])
+        wrapper.load_state_dict(model_state_dict)
     else:
         # for .pth
         model.load_state_dict(old_state_dict)
@@ -532,7 +620,10 @@ def change_bias(
             nbatches,
         )
         updated_model = training.model_change_out_bias(
-            model_to_change, sampled_data, _bias_adjust_mode=bias_adjust_mode
+            model_to_change,
+            sampled_data,
+            _bias_adjust_mode=bias_adjust_mode,
+            preset_out_bias={},
         )
 
     if not multi_task:
@@ -545,12 +636,12 @@ def change_bias(
             output if output is not None else input_file.replace(".pt", "_updated.pt")
         )
         wrapper = ModelWrapper(model)
-        if "model" in old_state_dict:
-            old_state_dict["model"] = wrapper.state_dict()
-            old_state_dict["model"]["_extra_state"] = model_state_dict["_extra_state"]
-        else:
-            old_state_dict = wrapper.state_dict()
-            old_state_dict["_extra_state"] = model_state_dict["_extra_state"]
+        key_prefix = f"model.{model_branch}." if multi_task else None
+        _update_changed_model_tensors(
+            model_state_dict,
+            wrapper.state_dict(),
+            key_prefix=key_prefix,
+        )
         torch.save(old_state_dict, output_path)
     else:
         # for .pth
@@ -566,46 +657,8 @@ def change_bias(
     log.info(f"Saved model to {output_path}")
 
 
-class _RebrandStream:
-    """Wrap a stream (stdout/stderr) to replace deepmd/DP references on the fly."""
-
-    _REPLACEMENTS = (
-        ("DEEPMD", "APUMD"),
-        ("DeePMD", "APUMD"),
-        ("deepmd", "apumd"),
-    )
-
-    def __init__(self, stream):
-        self._stream = stream
-
-    def write(self, msg):
-        if msg and isinstance(msg, str):
-            for old, new in self._REPLACEMENTS:
-                if old in msg:
-                    msg = msg.replace(old, new)
-        return self._stream.write(msg)
-
-    def flush(self):
-        return self._stream.flush()
-
-    def __getattr__(self, name):
-        return getattr(self._stream, name)
-
-
-def _install_rebrand_streams():
-    """Install stdout/stderr wrappers that rebrand deepmd -> apumd."""
-    import sys
-
-    if not isinstance(sys.stdout, _RebrandStream):
-        sys.stdout = _RebrandStream(sys.stdout)
-    if not isinstance(sys.stderr, _RebrandStream):
-        sys.stderr = _RebrandStream(sys.stderr)
-
-
 @record
-def main(args: Optional[Union[list[str], argparse.Namespace]] = None) -> None:
-    _install_rebrand_streams()
-
+def main(args: list[str] | argparse.Namespace | None = None) -> None:
     if not isinstance(args, argparse.Namespace):
         FLAGS = parse_args(args=args)
     else:
@@ -617,7 +670,7 @@ def main(args: Optional[Union[list[str], argparse.Namespace]] = None) -> None:
         mpi_log=None,
     )
     log.debug("Log handles were successfully set")
-    log.info("APUMD version: %s", __version__)
+    log.info("DeePMD version: %s", __version__)
 
     if FLAGS.command == "train":
         train(
@@ -632,6 +685,12 @@ def main(args: Optional[Union[list[str], argparse.Namespace]] = None) -> None:
             force_load=FLAGS.force_load,
             output=FLAGS.output,
         )
+    elif FLAGS.command == "attach-finetune-state":
+        from deepmd.pt.utils.finetune_state import (
+            attach_finetune_state,
+        )
+
+        attach_finetune_state(FLAGS.ckpt, FLAGS.model, FLAGS.output)
     elif FLAGS.command == "train-apumd":
         from deepmd.pt.apumd.entrypoints.train import (
             train_apumd,
@@ -642,8 +701,35 @@ def main(args: Optional[Union[list[str], argparse.Namespace]] = None) -> None:
             init_model=FLAGS.init_model,
             restart=FLAGS.restart,
             init_frz_model=getattr(FLAGS, "init_frz_model", None),
-            step=FLAGS.step,
+            step=getattr(FLAGS, "step", "all"),
             skip_neighbor_stat=getattr(FLAGS, "skip_neighbor_stat", False),
+            finetune=getattr(FLAGS, "finetune", None),
+            export=getattr(FLAGS, "export", None),
+            pretrained_cache_dir=getattr(FLAGS, "pretrained_cache_dir", None),
+            offline=getattr(FLAGS, "offline", False),
+            force_load=getattr(FLAGS, "force_load", False),
+        )
+    elif FLAGS.command == "mapt":
+        from deepmd.pt.apumd.entrypoints.mapt import (
+            mapt,
+        )
+
+        mapt(
+            apumd_config=FLAGS.apumd_config,
+            apumd_weight=FLAGS.apumd_weight,
+            apumd_map=FLAGS.apumd_map,
+            force_srange=bool(getattr(FLAGS, "force_srange", False)),
+        )
+    elif FLAGS.command == "wrap":
+        from deepmd.pt.apumd.entrypoints.wrap import (
+            wrap,
+        )
+
+        wrap(
+            apumd_config=FLAGS.apumd_config,
+            apumd_weight=FLAGS.apumd_weight,
+            apumd_map=FLAGS.apumd_map,
+            apumd_model=FLAGS.apumd_model,
         )
     elif FLAGS.command == "freeze":
         if Path(FLAGS.checkpoint_folder).is_dir():
@@ -652,10 +738,16 @@ def main(args: Optional[Union[list[str], argparse.Namespace]] = None) -> None:
             FLAGS.model = str(checkpoint_path.joinpath(latest_ckpt_file))
         else:
             FLAGS.model = FLAGS.checkpoint_folder
-        FLAGS.output = str(Path(FLAGS.output).with_suffix(".pth"))
+        # Output suffix is decided inside freeze(): SeZM checkpoints
+        # produce ``.pt2`` (AOTInductor), every other backend produces
+        # the legacy ``.pth`` (TorchScript).
         freeze(model=FLAGS.model, output=FLAGS.output, head=FLAGS.head)
         if hasattr(FLAGS, "apumd_weight") and FLAGS.apumd_weight:
-            export_apumd_weight_from_checkpoint(FLAGS.model, FLAGS.apumd_weight)
+            export_apumd_weight_from_checkpoint(
+                FLAGS.model,
+                FLAGS.apumd_weight,
+                head=FLAGS.head,
+            )
     elif FLAGS.command == "change-bias":
         change_bias(
             input_file=FLAGS.INPUT,
@@ -668,6 +760,10 @@ def main(args: Optional[Union[list[str], argparse.Namespace]] = None) -> None:
             output=FLAGS.output,
         )
     elif FLAGS.command == "compress":
+        # Model compression for the PyTorch backend (the entry module ships
+        # with the fork; only this dispatch branch was missing).  The
+        # compressed model runs on GPU through the torch tabulate path - no
+        # custom CUDA kernel is involved.
         FLAGS.input = str(Path(FLAGS.input).with_suffix(".pth"))
         FLAGS.output = str(Path(FLAGS.output).with_suffix(".pth"))
         enable_compression(

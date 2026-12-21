@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+
+from collections.abc import (
+    Callable,
+)
 from typing import (
-    Optional,
+    Any,
 )
 
 import numpy as np
@@ -21,10 +25,7 @@ from deepmd.tf.env import (
     op_module,
     tf,
 )
-from deepmd.tf.nvnmd.descriptor import (
-    se_a as nvnmd_se_a,
-)
-from deepmd.tf.apumd.descriptor.se_a import (
+from deepmd.tf.nvnmd.descriptor.se_a import (
     build_davg_dstd,
     build_op_descriptor,
     check_switch_range,
@@ -32,8 +33,16 @@ from deepmd.tf.apumd.descriptor.se_a import (
     filter_GR2D,
     filter_lower_R42GR,
 )
+from deepmd.tf.apumd.descriptor.se_a import (
+    build_davg_dstd as build_davg_dstd_apumd,
+    build_op_descriptor as build_op_descriptor_apumd,
+    check_switch_range as check_switch_range_apumd,
+    descrpt2r4 as descrpt2r4_apumd,
+    filter_GR2D as filter_GR2D_apumd,
+    filter_lower_R42GR as filter_lower_R42GR_apumd,
+)
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    get_model_config,
 )
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
@@ -78,6 +87,9 @@ from .descriptor import (
 )
 from .se import (
     DescrptSe,
+)
+from .stat import (
+    load_or_compute_se_input_stats,
 )
 
 
@@ -178,18 +190,18 @@ class DescrptSeA(DescrptSe):
         axis_neuron: int = 8,
         resnet_dt: bool = False,
         trainable: bool = True,
-        seed: Optional[int] = None,
+        seed: int | None = None,
         type_one_side: bool = True,
         exclude_types: list[list[int]] = [],
         set_davg_zero: bool = False,
         activation_function: str = "tanh",
         precision: str = "default",
         uniform_seed: bool = False,
-        spin: Optional[Spin] = None,
+        spin: Spin | None = None,
         tebd_input_mode: str = "concat",
-        type_map: Optional[list[str]] = None,  # to be compat with input
+        type_map: list[str] | None = None,  # to be compat with input
         env_protection: float = 0.0,  # not implement!!
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         """Constructor."""
         if rcut < rcut_smth:
@@ -257,6 +269,13 @@ class DescrptSeA(DescrptSe):
         self.embedding_net_variables = None
         self.mixed_prec = None
         self.place_holders = {}
+        self._build_stat_graph()
+        self.original_sel = None
+        # Whether type embedding is used
+        self.use_tebd: bool = False
+
+    def _build_stat_graph(self) -> None:
+        """Create the statistics graph and its session for this descriptor."""
         self.nei_type = np.repeat(
             np.arange(self.ntypes),  # pylint: disable=no-explicit-dtype
             self.sel_a,
@@ -311,9 +330,6 @@ class DescrptSeA(DescrptSe):
                 )
                 self.stat_descrpt *= tf.reshape(mask, tf.shape(self.stat_descrpt))
         self.sub_sess = tf.Session(graph=sub_graph, config=default_tf_session_config)
-        self.original_sel = None
-        # Whether type embedding is used
-        self.use_tebd: bool = False
 
     def get_rcut(self) -> float:
         """Returns the cut-off radius."""
@@ -355,9 +371,9 @@ class DescrptSeA(DescrptSe):
         natoms_vec: list,
         mesh: list,
         input_dict: dict,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
-        """Compute the statisitcs (avg and std) of the training data. The input will be normalized by the statistics.
+        """Compute the statistics (avg and std) of the training data. The input will be normalized by the statistics.
 
         Parameters
         ----------
@@ -376,14 +392,15 @@ class DescrptSeA(DescrptSe):
         **kwargs
             Additional keyword arguments.
         """
-        if True:
+
+        def compute_stats() -> dict[str, Any]:
             sumr = []
             suma = []
             sumn = []
             sumr2 = []
             suma2 = []
             for cc, bb, tt, nn, mm in zip(
-                data_coord, data_box, data_atype, natoms_vec, mesh
+                data_coord, data_box, data_atype, natoms_vec, mesh, strict=True
             ):
                 sysr, sysr2, sysa, sysa2, sysn = self._compute_dstats_sys_smth(
                     cc, bb, tt, nn, mm
@@ -400,25 +417,34 @@ class DescrptSeA(DescrptSe):
                 "sumr2": sumr2,
                 "suma2": suma2,
             }
-            self.merge_input_stats(stat_dict)
+            return stat_dict
 
-    def merge_input_stats(self, stat_dict) -> None:
-        """Merge the statisitcs computed from compute_input_stats to obtain the self.davg and self.dstd.
+        stat_dict = load_or_compute_se_input_stats(
+            self,
+            kwargs.get("stat_file_path"),
+            last_dim=4,
+            compute=compute_stats,
+            mixed_types=False,
+        )
+        self.merge_input_stats(stat_dict)
+
+    def merge_input_stats(self, stat_dict: dict[str, Any]) -> None:
+        """Merge the statistics computed from compute_input_stats to obtain the self.davg and self.dstd.
 
         Parameters
         ----------
         stat_dict
-                The dict of statisitcs computed from compute_input_stats, including:
+                The dict of statistics computed from compute_input_stats, including:
             sumr
-                    The sum of radial statisitcs.
+                    The sum of radial statistics.
             suma
-                    The sum of relative coord statisitcs.
+                    The sum of relative coord statistics.
             sumn
                     The sum of neighbor numbers.
             sumr2
-                    The sum of square of radial statisitcs.
+                    The sum of square of radial statistics.
             suma2
-                    The sum of square of relative coord statisitcs.
+                    The sum of square of relative coord statistics.
         """
         all_davg = []
         all_dstd = []
@@ -454,7 +480,7 @@ class DescrptSeA(DescrptSe):
         check_frequency: int = -1,
         suffix: str = "",
     ) -> None:
-        """Receive the statisitcs (distance, max_nbor_size and env_mat_range) of the training data.
+        """Receive the statistics (distance, max_nbor_size and env_mat_range) of the training data.
 
         Parameters
         ----------
@@ -553,7 +579,7 @@ class DescrptSeA(DescrptSe):
         self.davg = get_tensor_by_name_from_graph(graph, f"descrpt_attr{suffix}/t_avg")
         self.dstd = get_tensor_by_name_from_graph(graph, f"descrpt_attr{suffix}/t_std")
 
-    def enable_mixed_precision(self, mixed_prec: Optional[dict] = None) -> None:
+    def enable_mixed_precision(self, mixed_prec: dict | None = None) -> None:
         """Receive the mixed precision setting.
 
         Parameters
@@ -572,7 +598,7 @@ class DescrptSeA(DescrptSe):
         box_: tf.Tensor,
         mesh: tf.Tensor,
         input_dict: dict,
-        reuse: Optional[bool] = None,
+        reuse: bool | None = None,
         suffix: str = "",
     ) -> tf.Tensor:
         """Build the computational graph for the descriptor.
@@ -606,16 +632,17 @@ class DescrptSeA(DescrptSe):
         descriptor
             The output descriptor
         """
+        apumd_cfg = get_model_config()
         davg = self.davg
         dstd = self.dstd
         if apumd_cfg.enable:
             if apumd_cfg.restore_descriptor:
+                davg, dstd = build_davg_dstd_apumd()
+            check_switch_range_apumd(davg, dstd)
+        if nvnmd_cfg.enable:
+            if nvnmd_cfg.restore_descriptor:
                 davg, dstd = build_davg_dstd()
             check_switch_range(davg, dstd)
-        elif nvnmd_cfg.enable:
-            if nvnmd_cfg.restore_descriptor:
-                davg, dstd = nvnmd_se_a.build_davg_dstd()
-            nvnmd_se_a.check_switch_range(davg, dstd)
         with tf.variable_scope("descrpt_attr" + suffix, reuse=reuse):
             if davg is None:
                 davg = np.zeros([self.ntypes, self.ndescrpt])  # pylint: disable=no-explicit-dtype
@@ -656,10 +683,8 @@ class DescrptSeA(DescrptSe):
         self.atype = atype
 
         op_descriptor = (
-            build_op_descriptor()
-            if apumd_cfg.enable
-            else nvnmd_se_a.build_op_descriptor()
-            if nvnmd_cfg.enable
+            (build_op_descriptor_apumd() if apumd_cfg.enable else build_op_descriptor())
+            if (apumd_cfg.enable or nvnmd_cfg.enable)
             else op_module.prod_env_mat_a
         )
         self.descrpt, self.descrpt_deriv, self.rij, self.nlist = op_descriptor(
@@ -679,6 +704,23 @@ class DescrptSeA(DescrptSe):
         nlist_t = tf.reshape(self.nlist + 1, [-1])
         atype_t = tf.concat([[self.ntypes], tf.reshape(self.atype, [-1])], axis=0)
         self.nei_type_vec = tf.nn.embedding_lookup(atype_t, nlist_t)
+
+        if self.spin is not None:
+            judge = tf.equal(natoms[0], natoms[1])
+            self.diff_coord = tf.cond(
+                judge,
+                lambda: self.natoms_match(coord, natoms),
+                lambda: self.natoms_not_match(coord, natoms, atype),
+            )
+            diff_coord_reshape = tf.reshape(self.diff_coord, [-1, natoms[1], 3])
+            nlist_reshaped = tf.reshape(self.nlist, [-1, natoms[0], self.nnei])
+            rj_gathered = tf.gather(
+                diff_coord_reshape, tf.maximum(nlist_reshaped, 0), axis=1, batch_dims=1
+            )
+            ri_gathered = diff_coord_reshape[:, : natoms[0], tf.newaxis, :]
+            rij_reshaped = tf.reshape(self.rij, [-1, natoms[0], self.nnei, 3])
+            rij_update = rij_reshaped - rj_gathered + ri_gathered
+            self.rij = tf.reshape(rij_update, tf.shape(self.rij))
 
         # only used when tensorboard was set as true
         tf.summary.histogram("descrpt", self.descrpt)
@@ -764,10 +806,18 @@ class DescrptSeA(DescrptSe):
         return force, virial, atom_virial
 
     def _pass_filter(
-        self, inputs, atype, natoms, input_dict, reuse=None, suffix="", trainable=True
-    ):
+        self,
+        inputs: tf.Tensor,
+        atype: tf.Tensor,
+        natoms: tf.Tensor,
+        input_dict: dict,
+        reuse: bool | None = None,
+        suffix: str = "",
+        trainable: bool = True,
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        apumd_cfg = get_model_config()
         if input_dict is not None:
-            type_embedding = input_dict.get("type_embedding", None)
+            type_embedding = input_dict.get("type_embedding")
             if type_embedding is not None:
                 self.use_tebd = True
         else:
@@ -813,9 +863,9 @@ class DescrptSeA(DescrptSe):
             inputs_i = tf.reshape(inputs_i, [-1, self.ndescrpt])
             type_i = -1
             if apumd_cfg.enable and apumd_cfg.quantize_descriptor:
+                inputs_i = descrpt2r4_apumd(inputs_i, natoms)
+            if nvnmd_cfg.enable and nvnmd_cfg.quantize_descriptor:
                 inputs_i = descrpt2r4(inputs_i, natoms)
-            elif nvnmd_cfg.enable and nvnmd_cfg.quantize_descriptor:
-                inputs_i = nvnmd_se_a.descrpt2r4(inputs_i, natoms)
             self.atype_nloc = tf.reshape(
                 tf.slice(atype, [0, 0], [-1, natoms[0]]), [-1]
             )  # when nloc != nall, pass nloc to mask
@@ -853,8 +903,13 @@ class DescrptSeA(DescrptSe):
         return output, output_qmat
 
     def _compute_dstats_sys_smth(
-        self, data_coord, data_box, data_atype, natoms_vec, mesh
-    ):
+        self,
+        data_coord: np.ndarray,
+        data_box: np.ndarray,
+        data_atype: np.ndarray,
+        natoms_vec: np.ndarray,
+        mesh: np.ndarray,
+    ) -> tuple[list[float], list[float], list[float], list[float], list[int]]:
         dd_all = run_sess(
             self.sub_sess,
             self.stat_descrpt,
@@ -895,7 +950,7 @@ class DescrptSeA(DescrptSe):
             sysa2.append(suma2)
         return sysr, sysr2, sysa, sysa2, sysn
 
-    def _compute_std(self, sumv2, sumv, sumn):
+    def _compute_std(self, sumv2: float, sumv: float, sumn: int) -> float:
         if sumn == 0:
             return 1.0 / self.rcut_r
         val = np.sqrt(sumv2 / sumn - np.multiply(sumv / sumn, sumv / sumn))
@@ -905,11 +960,11 @@ class DescrptSeA(DescrptSe):
 
     def _concat_type_embedding(
         self,
-        xyz_scatter,
-        nframes,
-        natoms,
-        type_embedding,
-    ):
+        xyz_scatter: tf.Tensor,
+        nframes: tf.Tensor,
+        natoms: tf.Tensor,
+        type_embedding: tf.Tensor,
+    ) -> tf.Tensor:
         """Concatenate `type_embedding` of neighbors and `xyz_scatter`.
         If not self.type_one_side, concatenate `type_embedding` of center atoms as well.
 
@@ -958,22 +1013,23 @@ class DescrptSeA(DescrptSe):
 
     def _filter_lower(
         self,
-        type_i,
-        type_input,
-        start_index,
-        incrs_index,
-        inputs,
-        nframes,
-        natoms,
-        type_embedding=None,
-        is_exclude=False,
-        activation_fn=None,
-        bavg=0.0,
-        stddev=1.0,
-        trainable=True,
-        suffix="",
-    ):
+        type_i: int,
+        type_input: int,
+        start_index: int,
+        incrs_index: int,
+        inputs: tf.Tensor,
+        nframes: tf.Tensor,
+        natoms: tf.Tensor,
+        type_embedding: tf.Tensor | None = None,
+        is_exclude: bool = False,
+        activation_fn: Callable[[tf.Tensor], tf.Tensor] | None = None,
+        bavg: float = 0.0,
+        stddev: float = 1.0,
+        trainable: bool = True,
+        suffix: str = "",
+    ) -> tf.Tensor:
         """Input env matrix, returns R.G."""
+        apumd_cfg = get_model_config()
         outputs_size = [1, *self.filter_neuron]
         # cut-out inputs
         # with natom x (nei_type_i x 4)
@@ -1066,11 +1122,30 @@ class DescrptSeA(DescrptSe):
                         "compression of type embedded descriptor is not supported when tebd_input_mode is not set to 'strip'"
                     )
         # natom x 4 x outputs_size
-        if apumd_cfg.enable or nvnmd_cfg.enable:
-            filter_lower = (
-                filter_lower_R42GR if apumd_cfg.enable else nvnmd_se_a.filter_lower_R42GR
+        if apumd_cfg.enable:
+            oo = filter_lower_R42GR_apumd(
+                type_i,
+                type_input,
+                inputs_i,
+                is_exclude,
+                activation_fn,
+                bavg,
+                stddev,
+                trainable,
+                suffix,
+                self.seed,
+                self.seed_shift,
+                self.uniform_seed,
+                self.filter_neuron,
+                self.filter_precision,
+                self.filter_resnet_dt,
+                self.embedding_net_variables,
             )
-            oo = filter_lower(
+            if (not self.uniform_seed) and (self.seed is not None):
+                self.seed += self.seed_shift
+            return oo
+        elif nvnmd_cfg.enable:
+            oo = filter_lower_R42GR(
                 type_i,
                 type_input,
                 inputs_i,
@@ -1181,17 +1256,18 @@ class DescrptSeA(DescrptSe):
     @cast_precision
     def _filter(
         self,
-        inputs,
-        type_input,
-        natoms,
-        type_embedding=None,
-        activation_fn=tf.nn.tanh,
-        stddev=1.0,
-        bavg=0.0,
-        name="linear",
-        reuse=None,
-        trainable=True,
-    ):
+        inputs: tf.Tensor,
+        type_input: int,
+        natoms: tf.Tensor,
+        type_embedding: tf.Tensor | None = None,
+        activation_fn: Callable[[tf.Tensor], tf.Tensor] | None = tf.nn.tanh,
+        stddev: float = 1.0,
+        bavg: float = 0.0,
+        name: str = "linear",
+        reuse: bool | None = None,
+        trainable: bool = True,
+    ) -> tf.Tensor:
+        apumd_cfg = get_model_config()
         nframes = tf.shape(tf.reshape(inputs, [-1, natoms[0], self.ndescrpt]))[0]
         # natom x (nei x 4)
         shape = inputs.get_shape().as_list()
@@ -1262,9 +1338,9 @@ class DescrptSeA(DescrptSe):
                     trainable=trainable,
                 )
             if apumd_cfg.enable:
-                return filter_GR2D(xyz_scatter_1)
+                return filter_GR2D_apumd(xyz_scatter_1)
             if nvnmd_cfg.enable:
-                return nvnmd_se_a.filter_GR2D(xyz_scatter_1)
+                return filter_GR2D(xyz_scatter_1)
             # natom x nei x outputs_size
             # xyz_scatter = tf.concat(xyz_scatter_total, axis=1)
             # natom x nei x 4
@@ -1355,7 +1431,7 @@ class DescrptSeA(DescrptSe):
                 start_index_old[0] = 0
 
                 for nn, oo, ii, jj in zip(
-                    n_descpt, n_descpt_old, start_index, start_index_old
+                    n_descpt, n_descpt_old, start_index, start_index_old, strict=True
                 ):
                     if nn < oo:
                         # new size is smaller, copy part of std
@@ -1379,6 +1455,76 @@ class DescrptSeA(DescrptSe):
                 )
             )
 
+    def natoms_match(self, coord: tf.Tensor, natoms: tf.Tensor) -> tf.Tensor:
+        natoms_index = tf.concat([[0], tf.cumsum(natoms[2:])], axis=0)
+        diff_coord_loc = []
+        for i in range(self.ntypes):
+            if i + self.ntypes_spin >= self.ntypes:
+                diff_coord_loc.append(
+                    tf.slice(
+                        coord,
+                        [0, natoms_index[i] * 3],
+                        [-1, natoms[2 + i] * 3],
+                    )
+                    - tf.slice(
+                        coord,
+                        [0, natoms_index[i - len(self.spin.use_spin)] * 3],
+                        [-1, natoms[2 + i - len(self.spin.use_spin)] * 3],
+                    )
+                )
+            else:
+                diff_coord_loc.append(
+                    tf.zeros([tf.shape(coord)[0], natoms[2 + i] * 3], dtype=coord.dtype)
+                )
+        diff_coord_loc = tf.concat(diff_coord_loc, axis=1)
+        return diff_coord_loc
+
+    def natoms_not_match(
+        self, coord: tf.Tensor, natoms: tf.Tensor, atype: tf.Tensor
+    ) -> tf.Tensor:
+        diff_coord_loc = self.natoms_match(coord, natoms)
+        diff_coord_ghost = []
+        # Check that all frames have the same atype vector (homogeneous batch)
+        # to ensure ghost atom layout is consistent across frames.
+        atype_equal = tf.reduce_all(tf.equal(atype, atype[0:1, :]))
+        atype_equal = tf.Assert(
+            atype_equal,
+            ["natoms_not_match requires all frames to have the same atype vector"],
+        )
+        with tf.control_dependencies([atype_equal]):
+            aatype = atype[0, :]
+        ghost_atype = aatype[natoms[0] :]
+        # Dense per-type ghost counts: the ghost region is sorted ascending by
+        # type (see DeepSpinTF::extend), but a type may be absent. bincount with
+        # minlength keeps the count vector indexable by type id, whereas
+        # tf.unique_with_counts drops absent types and shifts every offset.
+        ghost_natoms = tf.math.bincount(ghost_atype, minlength=self.ntypes)
+        ghost_natoms_index = tf.concat([[0], tf.cumsum(ghost_natoms)], axis=0)
+        ghost_natoms_index += natoms[0]
+        for i in range(self.ntypes):
+            if i + self.ntypes_spin >= self.ntypes:
+                diff_coord_ghost.append(
+                    tf.slice(
+                        coord,
+                        [0, ghost_natoms_index[i] * 3],
+                        [-1, ghost_natoms[i] * 3],
+                    )
+                    - tf.slice(
+                        coord,
+                        [0, ghost_natoms_index[i - len(self.spin.use_spin)] * 3],
+                        [-1, ghost_natoms[i - len(self.spin.use_spin)] * 3],
+                    )
+                )
+            else:
+                diff_coord_ghost.append(
+                    tf.zeros(
+                        [tf.shape(coord)[0], ghost_natoms[i] * 3], dtype=coord.dtype
+                    )
+                )
+        diff_coord_ghost = tf.concat(diff_coord_ghost, axis=1)
+        diff_coord = tf.concat([diff_coord_loc, diff_coord_ghost], axis=1)
+        return diff_coord
+
     @property
     def explicit_ntypes(self) -> bool:
         """Explicit ntypes with type embedding."""
@@ -1387,7 +1533,7 @@ class DescrptSeA(DescrptSe):
         return False
 
     @classmethod
-    def deserialize(cls, data: dict, suffix: str = ""):
+    def deserialize(cls, data: dict, suffix: str = "") -> "DescrptSeA":
         """Deserialize the model.
 
         Parameters
@@ -1403,7 +1549,7 @@ class DescrptSeA(DescrptSe):
         if cls is not DescrptSeA:
             raise NotImplementedError(f"Not implemented in class {cls.__name__}")
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 2, 1)
+        check_version_compatibility(data.pop("@version", 1), 3, 1)
         data.pop("@class", None)
         data.pop("type", None)
         embedding_net_variables = cls.deserialize_network(
@@ -1411,6 +1557,7 @@ class DescrptSeA(DescrptSe):
         )
         data.pop("env_mat")
         variables = data.pop("@variables")
+        data.pop("compress", None)  # tf uses frozen graph for compression
         descriptor = cls(**data)
         descriptor.embedding_net_variables = embedding_net_variables
         descriptor.davg = variables["davg"].reshape(

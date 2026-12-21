@@ -8,6 +8,7 @@
 #include "../src/jax_frame_inputs.h"
 #include "DeepPot.h"
 #include "common.h"
+#include "deeppot_universal_test_common.h"
 #include "neighbor_list.h"
 
 namespace {
@@ -69,13 +70,17 @@ TEST(JAXFrameInputs, PadsAndTrimsEachFrameIndependently) {
   EXPECT_EQ(input, (std::vector<double>{1, 2, 3, 4}));
 }
 
-#ifdef BUILD_JAX
 class TestDeepPotJAXInputs : public ::testing::Test {
  protected:
   deepmd::DeepPot dp;
 
   void SetUp() override {
     const char* model = "../../tests/infer/deeppot_sea.savedmodel";
+    if (!deepmd_test::universal::backend_enabled(
+            deepmd_test::universal::Backend::JAX) ||
+        !deepmd_test::universal::path_exists(model)) {
+      GTEST_SKIP() << "JAX backend or SavedModel fixture unavailable.";
+    }
     dp.init(model);
   }
 };
@@ -205,5 +210,4 @@ TEST_F(TestDeepPotJAXInputs, RemapsFilteredAtomsWhenGhostCountGrows) {
   }
 }
 
-#endif  // BUILD_JAX
 }  // namespace

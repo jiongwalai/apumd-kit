@@ -3,16 +3,26 @@ import logging
 from abc import (
     abstractmethod,
 )
+from collections.abc import (
+    Callable,
+)
+from functools import (
+    partial,
+)
 from typing import (
     Any,
-    Callable,
     Optional,
-    Union,
 )
 
 import numpy as np
 import torch
+from typing_extensions import (
+    Self,
+)
 
+from deepmd.dpmodel.utils.expert_route import (
+    reject_moe,
+)
 from deepmd.dpmodel.utils.seed import (
     child_seed,
 )
@@ -37,8 +47,12 @@ from deepmd.pt.utils.utils import (
     to_numpy_array,
     to_torch_tensor,
 )
-from deepmd.pt.apumd.fit.ener import (
-    apumd_fitting_forward,
+from deepmd.utils.env_mat_stat import (
+    StatItem,
+)
+from deepmd.pt.apumd.utils.guard import (
+    APUMD_DESCRIPTOR_ACTIVATION,
+    APUMD_FITTING_ACTIVATION,
 )
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
@@ -46,6 +60,12 @@ from deepmd.pt.apumd.utils.config import (
 from deepmd.utils.finetune import (
     get_index_between_two_maps,
     map_atom_exclude_types,
+)
+from deepmd.utils.path import (
+    DPPath,
+)
+from deepmd.utils.stat_file import (
+    load_required_items,
 )
 
 dtype = env.GLOBAL_PT_FLOAT_PRECISION
@@ -57,13 +77,18 @@ log = logging.getLogger(__name__)
 class Fitting(torch.nn.Module, BaseFitting):
     # plugin moved to BaseFitting
 
-    def __new__(cls, *args: Any, **kwargs: Any) -> "Fitting":
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         if cls is Fitting:
             return BaseFitting.__new__(BaseFitting, *args, **kwargs)
         return super().__new__(cls)
 
     def share_params(
-        self, base_class: "Fitting", shared_level: int, resume: bool = False
+        self,
+        base_class: "Fitting",
+        shared_level: int,
+        model_prob: float = 1.0,
+        protection: float = 1e-2,
+        resume: bool = False,
     ) -> None:
         """
         Share the parameters of self to the base_class with shared_level during multitask training.
@@ -75,16 +100,167 @@ class Fitting(torch.nn.Module, BaseFitting):
         )
         if shared_level == 0:
             # only not share the bias_atom_e and the case_embd
+            # link fparam buffers
+            if self.numb_fparam > 0:
+                if not resume:
+                    base_fparam = base_class.stats["fparam"]
+                    assert len(base_fparam) == self.numb_fparam
+                    for ii in range(self.numb_fparam):
+                        base_fparam[ii] += self.get_stats()["fparam"][ii] * model_prob
+                    fparam_avg = np.array([ii.compute_avg() for ii in base_fparam])
+                    fparam_std = np.array(
+                        [ii.compute_std(protection=protection) for ii in base_fparam]
+                    )
+                    fparam_inv_std = 1.0 / fparam_std
+                    base_class.fparam_avg.copy_(
+                        torch.tensor(
+                            fparam_avg,
+                            device=env.DEVICE,
+                            dtype=base_class.fparam_avg.dtype,
+                        )
+                    )
+                    base_class.fparam_inv_std.copy_(
+                        torch.tensor(
+                            fparam_inv_std,
+                            device=env.DEVICE,
+                            dtype=base_class.fparam_inv_std.dtype,
+                        )
+                    )
+                self.fparam_avg = base_class.fparam_avg
+                self.fparam_inv_std = base_class.fparam_inv_std
+
+            # link aparam buffers
+            if self.numb_aparam > 0:
+                if not resume:
+                    base_aparam = base_class.stats["aparam"]
+                    assert len(base_aparam) == self.numb_aparam
+                    for ii in range(self.numb_aparam):
+                        base_aparam[ii] += self.get_stats()["aparam"][ii] * model_prob
+                    aparam_avg = np.array([ii.compute_avg() for ii in base_aparam])
+                    aparam_std = np.array(
+                        [ii.compute_std(protection=protection) for ii in base_aparam]
+                    )
+                    aparam_inv_std = 1.0 / aparam_std
+                    base_class.aparam_avg.copy_(
+                        torch.tensor(
+                            aparam_avg,
+                            device=env.DEVICE,
+                            dtype=base_class.aparam_avg.dtype,
+                        )
+                    )
+                    base_class.aparam_inv_std.copy_(
+                        torch.tensor(
+                            aparam_inv_std,
+                            device=env.DEVICE,
+                            dtype=base_class.aparam_inv_std.dtype,
+                        )
+                    )
+                self.aparam_avg = base_class.aparam_avg
+                self.aparam_inv_std = base_class.aparam_inv_std
             # the following will successfully link all the params except buffers, which need manually link.
             for item in self._modules:
                 self._modules[item] = base_class._modules[item]
         else:
             raise NotImplementedError
 
+    def save_to_file_fparam(
+        self,
+        stat_file_path: DPPath,
+    ) -> None:
+        """Save the statistics of fparam.
+
+        Parameters
+        ----------
+        stat_file_path : DPPath
+            The path to save the statistics of fparam.
+        """
+        assert stat_file_path is not None
+        stat_file_path.mkdir(exist_ok=True, parents=True)
+        if len(self.stats) == 0:
+            raise ValueError("The statistics hasn't been computed.")
+        fp = stat_file_path / "fparam"
+        _fparam_stat = []
+        for ii in range(self.numb_fparam):
+            _tmp_stat = self.stats["fparam"][ii]
+            _fparam_stat.append(
+                [_tmp_stat.number, _tmp_stat.sum, _tmp_stat.squared_sum]
+            )
+        _fparam_stat = np.array(_fparam_stat)
+        fp.save_numpy(_fparam_stat)
+        log.info(f"Save fparam stats to {fp}.")
+
+    def save_to_file_aparam(
+        self,
+        stat_file_path: DPPath,
+    ) -> None:
+        """Save the statistics of aparam.
+
+        Parameters
+        ----------
+        stat_file_path : DPPath
+            The path to save the statistics of aparam.
+        """
+        assert stat_file_path is not None
+        stat_file_path.mkdir(exist_ok=True, parents=True)
+        if len(self.stats) == 0:
+            raise ValueError("The statistics hasn't been computed.")
+        fp = stat_file_path / "aparam"
+        _aparam_stat = []
+        for ii in range(self.numb_aparam):
+            _tmp_stat = self.stats["aparam"][ii]
+            _aparam_stat.append(
+                [_tmp_stat.number, _tmp_stat.sum, _tmp_stat.squared_sum]
+            )
+        _aparam_stat = np.array(_aparam_stat)
+        fp.save_numpy(_aparam_stat)
+        log.info(f"Save aparam stats to {fp}.")
+
+    def restore_fparam_from_file(self, stat_file_path: DPPath) -> None:
+        """Load the statistics of fparam.
+
+        Parameters
+        ----------
+        stat_file_path : DPPath
+            The path to load the statistics of fparam.
+        """
+        fp = stat_file_path / "fparam"
+        arr = fp.load_numpy()
+        self._restore_param_stats("fparam", arr, self.numb_fparam)
+        log.info(f"Load fparam stats from {fp}.")
+
+    def restore_aparam_from_file(self, stat_file_path: DPPath) -> None:
+        """Load the statistics of aparam.
+
+        Parameters
+        ----------
+        stat_file_path : DPPath
+            The path to load the statistics of aparam.
+        """
+        fp = stat_file_path / "aparam"
+        arr = fp.load_numpy()
+        self._restore_param_stats("aparam", arr, self.numb_aparam)
+        log.info(f"Load aparam stats from {fp}.")
+
+    def _restore_param_stats(
+        self,
+        name: str,
+        arr: np.ndarray,
+        dimension: int,
+    ) -> None:
+        if arr.shape != (dimension, 3):
+            raise ValueError(
+                f"Invalid {name} statistics shape {arr.shape}; "
+                f"expected ({dimension}, 3)."
+            )
+        self.stats[name] = [
+            StatItem(number=row[0], sum=row[1], squared_sum=row[2]) for row in arr
+        ]
+
     def compute_input_stats(
         self,
-        merged: Union[Callable[[], list[dict]], list[dict]],
+        merged: Callable[[], list[dict]] | list[dict],
         protection: float = 1e-2,
+        stat_file_path: DPPath | None = None,
     ) -> None:
         """
         Compute the input statistics (e.g. mean and stddev) for the fittings from packed data.
@@ -100,67 +276,95 @@ class Fitting(torch.nn.Module, BaseFitting):
                 the lazy function helps by only sampling once.
         protection : float
             Divided-by-zero protection
+        stat_file_path : Optional[DPPath]
+            The path to the stat file.
         """
         if self.numb_fparam == 0 and self.numb_aparam == 0:
             # skip data statistics
+            self.stats = None
             return
-        if callable(merged):
-            sampled = merged()
-        else:
-            sampled = merged
+
+        self.stats = {}
+
         # stat fparam
         if self.numb_fparam > 0:
-            cat_data = torch.cat([frame["fparam"] for frame in sampled], dim=0)
-            cat_data = torch.reshape(cat_data, [-1, self.numb_fparam])
-            fparam_avg = torch.mean(cat_data, dim=0)
-            fparam_std = torch.std(cat_data, dim=0, unbiased=False)
-            fparam_std = torch.where(
-                fparam_std < protection,
-                torch.tensor(
-                    protection, dtype=fparam_std.dtype, device=fparam_std.device
-                ),
-                fparam_std,
+            cached = load_required_items(stat_file_path, ["fparam"])
+            if cached is not None:
+                self._restore_param_stats("fparam", cached["fparam"], self.numb_fparam)
+            else:
+                sampled = merged() if callable(merged) else merged
+                self.stats["fparam"] = []
+                cat_data = to_numpy_array(
+                    torch.cat([frame["fparam"] for frame in sampled], dim=0)
+                )
+                cat_data = np.reshape(cat_data, [-1, self.numb_fparam])
+                sumv = np.sum(cat_data, axis=0)
+                sumv2 = np.sum(cat_data * cat_data, axis=0)
+                sumn = cat_data.shape[0]
+                for ii in range(self.numb_fparam):
+                    self.stats["fparam"].append(
+                        StatItem(
+                            number=sumn,
+                            sum=sumv[ii],
+                            squared_sum=sumv2[ii],
+                        )
+                    )
+                if stat_file_path is not None:
+                    self.save_to_file_fparam(stat_file_path)
+
+            fparam_avg = np.array([ii.compute_avg() for ii in self.stats["fparam"]])
+            fparam_std = np.array(
+                [ii.compute_std(protection=protection) for ii in self.stats["fparam"]]
             )
             fparam_inv_std = 1.0 / fparam_std
-            self.fparam_avg.copy_(
-                torch.tensor(fparam_avg, device=env.DEVICE, dtype=self.fparam_avg.dtype)
-            )
-            self.fparam_inv_std.copy_(
-                torch.tensor(
-                    fparam_inv_std, device=env.DEVICE, dtype=self.fparam_inv_std.dtype
-                )
-            )
+            log.info(f"fparam_avg is {fparam_avg}, fparam_inv_std is {fparam_inv_std}")
+            self.fparam_avg.copy_(to_torch_tensor(fparam_avg))
+            self.fparam_inv_std.copy_(to_torch_tensor(fparam_inv_std))
+
         # stat aparam
         if self.numb_aparam > 0:
-            sys_sumv = []
-            sys_sumv2 = []
-            sys_sumn = []
-            for ss_ in [frame["aparam"] for frame in sampled]:
-                ss = torch.reshape(ss_, [-1, self.numb_aparam])
-                sys_sumv.append(torch.sum(ss, dim=0))
-                sys_sumv2.append(torch.sum(ss * ss, dim=0))
-                sys_sumn.append(ss.shape[0])
-            sumv = torch.sum(torch.stack(sys_sumv), dim=0)
-            sumv2 = torch.sum(torch.stack(sys_sumv2), dim=0)
-            sumn = sum(sys_sumn)
-            aparam_avg = sumv / sumn
-            aparam_std = torch.sqrt(sumv2 / sumn - (sumv / sumn) ** 2)
-            aparam_std = torch.where(
-                aparam_std < protection,
-                torch.tensor(
-                    protection, dtype=aparam_std.dtype, device=aparam_std.device
-                ),
-                aparam_std,
+            cached = load_required_items(stat_file_path, ["aparam"])
+            if cached is not None:
+                self._restore_param_stats("aparam", cached["aparam"], self.numb_aparam)
+            else:
+                sampled = merged() if callable(merged) else merged
+                self.stats["aparam"] = []
+                sys_sumv = []
+                sys_sumv2 = []
+                sys_sumn = []
+                for ss_ in [frame["aparam"] for frame in sampled]:
+                    ss = np.reshape(to_numpy_array(ss_), [-1, self.numb_aparam])
+                    sys_sumv.append(np.sum(ss, axis=0))
+                    sys_sumv2.append(np.sum(ss * ss, axis=0))
+                    sys_sumn.append(ss.shape[0])
+                sumv = np.sum(np.stack(sys_sumv), axis=0)
+                sumv2 = np.sum(np.stack(sys_sumv2), axis=0)
+                sumn = sum(sys_sumn)
+                for ii in range(self.numb_aparam):
+                    self.stats["aparam"].append(
+                        StatItem(
+                            number=sumn,
+                            sum=sumv[ii],
+                            squared_sum=sumv2[ii],
+                        )
+                    )
+                if stat_file_path is not None:
+                    self.save_to_file_aparam(stat_file_path)
+
+            aparam_avg = np.array([ii.compute_avg() for ii in self.stats["aparam"]])
+            aparam_std = np.array(
+                [ii.compute_std(protection=protection) for ii in self.stats["aparam"]]
             )
             aparam_inv_std = 1.0 / aparam_std
-            self.aparam_avg.copy_(
-                torch.tensor(aparam_avg, device=env.DEVICE, dtype=self.aparam_avg.dtype)
-            )
-            self.aparam_inv_std.copy_(
-                torch.tensor(
-                    aparam_inv_std, device=env.DEVICE, dtype=self.aparam_inv_std.dtype
-                )
-            )
+            log.info(f"aparam_avg is {aparam_avg}, aparam_inv_std is {aparam_inv_std}")
+            self.aparam_avg.copy_(to_torch_tensor(aparam_avg))
+            self.aparam_inv_std.copy_(to_torch_tensor(aparam_inv_std))
+
+    def get_stats(self) -> dict[str, list[StatItem]]:
+        """Get the statistics of the fitting_net."""
+        if self.stats is None:
+            raise RuntimeError("The statistics of fitting net has not been computed.")
+        return self.stats
 
 
 class GeneralFitting(Fitting):
@@ -209,6 +413,14 @@ class GeneralFitting(Fitting):
         Remove vacuum contribution before the bias is added. The list assigned each
         type. For `mixed_types` provide `[True]`, otherwise it should be a list of the same
         length as `ntypes` signaling if or not removing the vacuum contribution for the atom types in the list.
+    vacuum_ref : bool
+        Reference the network output of every atom to the output of the same
+        network for an isolated atom of the same type under the same frame
+        parameters, atomic parameters and case embedding. The output of an atom
+        without neighbors is then exactly ``bias_atom_e`` of its type. The
+        forward takes the vacuum descriptor of every type until
+        :meth:`fold_vacuum_reference` has folded the reference into the bias
+        or stored the table.
     type_map: list[str], Optional
         A list of strings. Give the name to each type of atoms.
     use_aparam_as_mask: bool
@@ -224,7 +436,7 @@ class GeneralFitting(Fitting):
         ntypes: int,
         dim_descrpt: int,
         neuron: list[int] = [128, 128, 128],
-        bias_atom_e: Optional[torch.Tensor] = None,
+        bias_atom_e: torch.Tensor | None = None,
         resnet_dt: bool = True,
         numb_fparam: int = 0,
         numb_aparam: int = 0,
@@ -232,17 +444,19 @@ class GeneralFitting(Fitting):
         activation_function: str = "tanh",
         precision: str = DEFAULT_PRECISION,
         mixed_types: bool = True,
-        rcond: Optional[float] = None,
-        seed: Optional[Union[int, list[int]]] = None,
+        rcond: float | None = None,
+        seed: int | list[int] | None = None,
         exclude_types: list[int] = [],
-        trainable: Union[bool, list[bool]] = True,
-        remove_vaccum_contribution: Optional[list[bool]] = None,
-        type_map: Optional[list[str]] = None,
+        trainable: bool | list[bool] = True,
+        remove_vaccum_contribution: list[bool] | None = None,
+        vacuum_ref: bool = False,
+        type_map: list[str] | None = None,
         use_aparam_as_mask: bool = False,
-        default_fparam: Optional[list[float]] = None,
+        default_fparam: list[float] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__()
+        reject_moe(kwargs, "fitting network")
         self.var_name = var_name
         self.ntypes = ntypes
         self.dim_descrpt = dim_descrpt
@@ -268,6 +482,7 @@ class GeneralFitting(Fitting):
             all(self.trainable) if isinstance(self.trainable, list) else self.trainable
         )
         self.remove_vaccum_contribution = remove_vaccum_contribution
+        self.vacuum_ref = vacuum_ref
 
         net_dim_out = self._net_out_dim()
         # init constants
@@ -280,6 +495,8 @@ class GeneralFitting(Fitting):
         if not self.mixed_types:
             assert self.ntypes == bias_atom_e.shape[0], "Element count mismatches!"
         self.register_buffer("bias_atom_e", bias_atom_e)
+        # Deployment constants; see :meth:`fold_vacuum_reference`.
+        self.register_buffer("vacuum_table", None, persistent=False)
 
         if self.numb_fparam > 0:
             self.register_buffer(
@@ -334,17 +551,33 @@ class GeneralFitting(Fitting):
             + self.dim_case_embd
         )
 
-        # APUMD: use tanh4 activation in fitting net (matches TF one_layer_apumd
-        # and FPGA hardware). Standard training uses tanh.
+        # APUMD: the fitting net is always tanh4 (matches TF one_layer_apumd and
+        # the FPGA hardware). Standard training keeps the requested activation.
         _fit_activation = self.activation_function
-        if bool(apumd_cfg.enable) and _fit_activation == "tanh":
-            _fit_activation = "tanh4"
+        fitting_network = FittingNet
+        if apumd_cfg.building_model:
+            if _fit_activation not in (
+                APUMD_FITTING_ACTIVATION,
+                APUMD_DESCRIPTOR_ACTIVATION,
+            ):
+                raise ValueError(
+                    "APUMD requires the fitting net activation function to be "
+                    f"{APUMD_FITTING_ACTIVATION!r}, got {_fit_activation!r}; only "
+                    "tanh4 can be packed for the device."
+                )
+            _fit_activation = APUMD_FITTING_ACTIVATION
+            if apumd_cfg.quantize_fitting_net:
+                from deepmd.pt.apumd.fit.network import (
+                    QNNFittingNet,
+                )
+
+                fitting_network = partial(QNNFittingNet, numb_fparam=self.numb_fparam)
         self.filter_layers = NetworkCollection(
             1 if not self.mixed_types else 0,
             self.ntypes,
             network_type="fitting_network",
             networks=[
-                FittingNet(
+                fitting_network(
                     in_dim,
                     net_dim_out,
                     self.neuron,
@@ -358,30 +591,9 @@ class GeneralFitting(Fitting):
                 for ii in range(self.ntypes if not self.mixed_types else 1)
             ],
         )
-        self._apumd_enable: bool = bool(apumd_cfg.enable)
-        # TF APUMD CNN parity: snapshot fitting flags so JIT/training use the same forward
-        # as TF ``one_layer_apumd`` (via :func:`apumd_fitting_forward`).
-        if self._apumd_enable:
-            self._apumd_version: int = int(apumd_cfg.version)
-            self._apumd_ntavc: int = int(apumd_cfg.fitn.get("NTAVC", 0))
-            self._apumd_quantize_fitting: bool = bool(apumd_cfg.quantize_fitting_net)
-            self._apumd_nbit_data_fl: int = int(
-                apumd_cfg.nbit.get("NBIT_FIT_DATA_FL", 23)
-            )
-            self._apumd_nbit_short_fl: int = int(
-                apumd_cfg.nbit.get("NBIT_FIT_SHORT_FL", 19)
-            )
-        else:
-            self._apumd_version = 0
-            self._apumd_ntavc = 0
-            self._apumd_quantize_fitting = False
-            self._apumd_nbit_data_fl = 23
-            self._apumd_nbit_short_fl = 19
         # set trainable
         for param in self.parameters():
             param.requires_grad = self.trainable
-
-        self.eval_return_middle_output = False
 
     def reinit_exclude(
         self,
@@ -415,12 +627,14 @@ class GeneralFitting(Fitting):
             )
             self.bias_atom_e = torch.cat([self.bias_atom_e, extend_bias_atom_e], dim=0)
         self.bias_atom_e = self.bias_atom_e[remap_index]
+        # the stored references belong to the old type map
+        self.vacuum_table = None
 
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""
         return {
             "@class": "Fitting",
-            "@version": 4,
+            "@version": 5,
             "var_name": self.var_name,
             "ntypes": self.ntypes,
             "dim_descrpt": self.dim_descrpt,
@@ -436,6 +650,7 @@ class GeneralFitting(Fitting):
             "nets": self.filter_layers.serialize(),
             "rcond": self.rcond,
             "exclude_types": self.exclude_types,
+            "vacuum_ref": self.vacuum_ref,
             "@variables": {
                 "bias_atom_e": to_numpy_array(self.bias_atom_e),
                 "case_embd": to_numpy_array(self.case_embd),
@@ -447,7 +662,6 @@ class GeneralFitting(Fitting):
             "type_map": self.type_map,
             # "tot_ener_zero": self.tot_ener_zero ,
             # "trainable": self.trainable ,
-            # "atom_ener": self.atom_ener ,
             # "layer_name": self.layer_name ,
             # "spin": self.spin ,
             ## NOTICE:  not supported by far
@@ -476,6 +690,9 @@ class GeneralFitting(Fitting):
     def has_default_fparam(self) -> bool:
         """Check if the fitting has default frame parameters."""
         return self.default_fparam is not None
+
+    def get_default_fparam(self) -> torch.Tensor | None:
+        return self.default_fparam_tensor
 
     def get_dim_aparam(self) -> int:
         """Get the number (dimension) of atomic parameters of this atomic model."""
@@ -510,9 +727,6 @@ class GeneralFitting(Fitting):
         self.case_embd = torch.eye(self.dim_case_embd, dtype=self.prec, device=device)[
             case_idx
         ]
-
-    def set_return_middle_output(self, return_middle_output: bool = True) -> None:
-        self.eval_return_middle_output = return_middle_output
 
     def __setitem__(self, key: str, value: torch.Tensor) -> None:
         if key in ["bias_atom_e"]:
@@ -560,136 +774,274 @@ class GeneralFitting(Fitting):
         """Set the FittingNet output dim."""
         pass
 
-    def _extend_f_avg_std(self, xx: torch.Tensor, nb: int) -> torch.Tensor:
-        return torch.tile(xx.view([1, self.numb_fparam]), [nb, 1])
+    def needs_vacuum_descriptor(self) -> bool:
+        """Whether the forward takes the vacuum descriptor of every type from the descriptor.
 
-    def _extend_a_avg_std(self, xx: torch.Tensor, nb: int, nloc: int) -> torch.Tensor:
-        return torch.tile(xx.view([1, 1, self.numb_aparam]), [nb, nloc, 1])
-
-    @torch.jit.unused
-    def _apumd_apply_fitting_net(
-        self,
-        net: torch.nn.Module,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        """APUMD fitting forward (TF ``one_layer_apumd``-aligned).
-
-        Handles V1 tweight splitting and QNN quantize paths that are
-        not TorchScript-compatible.  In CNN mode the standard FittingNet
-        (already built with ``tanh4``) produces identical results, so
-        JIT falling back to ``net(x)`` is safe for CNN freeze/inference.
+        A referencing fitting takes it until :meth:`fold_vacuum_reference` has
+        folded the reference into the bias or stored the table.
         """
-        return apumd_fitting_forward(
-            net,
-            x,
-            version=self._apumd_version,
-            ntavc=self._apumd_ntavc,
-            quantize_fitting=self._apumd_quantize_fitting,
-            nbit_data_fl=self._apumd_nbit_data_fl,
-            nbit_short_fl=self._apumd_nbit_short_fl,
+        return self.vacuum_ref and self.vacuum_table is None
+
+    def uniform_conditioning(self) -> bool:
+        """Whether every atom receives the same conditioning columns.
+
+        Frame parameters vary between frames and atomic parameters between
+        atoms, while the case embedding is shared by all atoms of a forward.
+        """
+        return self.numb_fparam == 0 and (
+            self.numb_aparam == 0 or self.use_aparam_as_mask
         )
+
+    def conditioning_columns(
+        self,
+        nf: int,
+        nloc: int,
+        fparam: torch.Tensor | None,
+        aparam: torch.Tensor | None,
+        case_embd: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Normalized conditioning columns appended to the descriptor of every atom.
+
+        Parameters
+        ----------
+        nf : int
+            Number of frames.
+        nloc : int
+            Number of local atoms per frame.
+        fparam : torch.Tensor, optional
+            Frame parameters with shape (nf, numb_fparam). The default frame
+            parameter is used when omitted.
+        aparam : torch.Tensor, optional
+            Atomic parameters with shape (nf, nloc, numb_aparam).
+        case_embd : torch.Tensor, optional
+            Case embedding with shape (dim_case_embd,) appended to every atom,
+            or None when the case embedding is not concatenated.
+
+        Returns
+        -------
+        torch.Tensor or None
+            The frame parameters, atomic parameters and case embedding of every
+            atom, normalized and concatenated, with shape (nf, nloc, ncond);
+            None when the descriptor alone is the fitting input.
+        """
+        columns: list[torch.Tensor] = []
+        if self.numb_fparam > 0:
+            if fparam is None:
+                assert self.default_fparam_tensor is not None
+                fparam = self.default_fparam_tensor.unsqueeze(0).expand(nf, -1)
+            if fparam.numel() != nf * self.numb_fparam:
+                raise ValueError(
+                    f"input fparam: cannot reshape {list(fparam.shape)} "
+                    f"into ({nf}, {self.numb_fparam})."
+                )
+            assert self.fparam_avg is not None
+            assert self.fparam_inv_std is not None
+            fparam = fparam.to(self.prec).view([nf, 1, self.numb_fparam])
+            fparam = (fparam - self.fparam_avg) * self.fparam_inv_std
+            columns.append(fparam.expand(nf, nloc, self.numb_fparam))
+        if self.numb_aparam > 0 and not self.use_aparam_as_mask:
+            assert aparam is not None, "aparam should not be None"
+            if aparam.numel() != nf * nloc * self.numb_aparam:
+                raise ValueError(
+                    f"input aparam: cannot reshape {list(aparam.shape)} "
+                    f"into ({nf}, {nloc}, {self.numb_aparam})."
+                )
+            assert self.aparam_avg is not None
+            assert self.aparam_inv_std is not None
+            aparam = aparam.to(self.prec).view([nf, nloc, self.numb_aparam])
+            columns.append((aparam - self.aparam_avg) * self.aparam_inv_std)
+        if case_embd is not None:
+            columns.append(case_embd.view([1, 1, -1]).expand(nf, nloc, -1))
+        if len(columns) == 0:
+            return None
+        return torch.cat(columns, dim=-1)
+
+    def vacuum_input(
+        self,
+        vacuum_descriptor: torch.Tensor | None,
+        atype: torch.Tensor,
+        cond: torch.Tensor | None,
+        case_embd: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Fitting input rows of the vacuum references.
+
+        The vacuum reference of an atom is an isolated atom of its type under
+        the conditioning of the atom itself. With frame or atomic parameters
+        the conditioning differs between atoms and the rows follow the atoms,
+        with shape (nf, nloc, in_dim). Otherwise one row per type suffices,
+        with shape (ntypes, in_dim), and :meth:`vacuum_output` gathers the
+        network output by type.
+
+        Parameters
+        ----------
+        vacuum_descriptor : torch.Tensor, optional
+            Descriptor of an isolated atom of every type with shape
+            (ntypes, dim_descrpt); None takes the table stored by
+            :meth:`fold_vacuum_reference`.
+        atype : torch.Tensor
+            Atom types with shape (nf, nloc).
+        cond : torch.Tensor, optional
+            Conditioning columns of the atoms with shape (nf, nloc, ncond).
+        case_embd : torch.Tensor, optional
+            Case embedding with shape (dim_case_embd,) appended to every row,
+            or None when the case embedding is not concatenated.
+
+        Returns
+        -------
+        torch.Tensor or None
+            The reference rows, or None when ``vacuum_ref`` is off.
+
+        Raises
+        ------
+        ValueError
+            If ``vacuum_ref`` is on and the vacuum descriptor is missing or
+            has the wrong shape.
+        """
+        if not self.vacuum_ref:
+            return None
+        if vacuum_descriptor is None:
+            vacuum_descriptor = self.vacuum_table
+        if vacuum_descriptor is None:
+            raise ValueError(
+                "vacuum_ref requires the vacuum descriptor of every atom type"
+            )
+        if list(vacuum_descriptor.shape) != [self.ntypes, self.dim_descrpt]:
+            raise ValueError(
+                f"vacuum descriptor of shape {list(vacuum_descriptor.shape)} "
+                f"does not match ({self.ntypes}, {self.dim_descrpt})"
+            )
+        x_vac = vacuum_descriptor.to(device=atype.device, dtype=self.prec)
+        if not self.uniform_conditioning():
+            assert cond is not None
+            return torch.cat([x_vac[atype], cond], dim=-1)
+        if case_embd is None:
+            return x_vac
+        return torch.cat(
+            [x_vac, case_embd.view([1, -1]).expand(self.ntypes, -1)], dim=-1
+        )
+
+    def vacuum_output(
+        self, vacuum_property: torch.Tensor, atype: torch.Tensor
+    ) -> torch.Tensor:
+        """Network output of the vacuum reference of every atom.
+
+        Parameters
+        ----------
+        vacuum_property : torch.Tensor
+            Network output on the rows of :meth:`vacuum_input`.
+        atype : torch.Tensor
+            Atom types with shape (nf, nloc).
+
+        Returns
+        -------
+        torch.Tensor
+            The reference output of every atom with shape (nf, nloc, dim_out).
+        """
+        if self.uniform_conditioning():
+            return vacuum_property[atype]
+        return vacuum_property
+
+    def vacuum_property(self, vacuum_descriptor: torch.Tensor) -> torch.Tensor:
+        """Network output on the vacuum descriptor of every type.
+
+        Defined under uniform conditioning, where the output of a reference
+        depends on its type alone.
+
+        Parameters
+        ----------
+        vacuum_descriptor : torch.Tensor
+            Descriptor of an isolated atom of every type with shape
+            (ntypes, dim_descrpt).
+
+        Returns
+        -------
+        torch.Tensor
+            The reference output of every type with shape (ntypes, dim_out).
+        """
+        atype = torch.arange(
+            self.ntypes, dtype=torch.long, device=vacuum_descriptor.device
+        )
+        xx_vac = self.vacuum_input(vacuum_descriptor, atype, None, self.case_embd)
+        if self.mixed_types:
+            return self.filter_layers.networks[0](xx_vac)
+        return torch.cat(
+            [
+                ll(xx_vac[type_i : type_i + 1])
+                for type_i, ll in enumerate(self.filter_layers.networks)
+            ],
+            dim=0,
+        )
+
+    def fold_vacuum_reference(self, vacuum_descriptor: torch.Tensor) -> None:
+        """Fold the vacuum reference into the fitting so the forward needs no reference atoms.
+
+        Under uniform conditioning the reference output of an atom is a
+        constant of its type, so subtracting it from ``bias_atom_e`` yields
+        the same outputs as the referenced forward and the option is switched
+        off. With frame or atomic parameters the reference output varies
+        between atoms, so the vacuum descriptor is stored instead and the
+        forward evaluates the references from the stored table. Both are deployment constants:
+        an exported model bakes them, checkpoints leave them out, and a
+        fitting loaded from a checkpoint takes the reference from the
+        descriptor again.
+
+        Parameters
+        ----------
+        vacuum_descriptor : torch.Tensor
+            Descriptor of an isolated atom of every type with shape
+            (ntypes, dim_descrpt).
+        """
+        if not self.vacuum_ref:
+            return
+        with torch.no_grad():
+            if self.uniform_conditioning():
+                reference = self.vacuum_property(vacuum_descriptor).to(
+                    self.bias_atom_e.dtype
+                )
+                self.bias_atom_e = self.bias_atom_e - reference
+                self.vacuum_ref = False
+            else:
+                self.vacuum_table = vacuum_descriptor.detach().to(self.prec).clone()
 
     def _forward_common(
         self,
         descriptor: torch.Tensor,
         atype: torch.Tensor,
-        gr: Optional[torch.Tensor] = None,
-        g2: Optional[torch.Tensor] = None,
-        h2: Optional[torch.Tensor] = None,
-        fparam: Optional[torch.Tensor] = None,
-        aparam: Optional[torch.Tensor] = None,
+        gr: torch.Tensor | None = None,
+        g2: torch.Tensor | None = None,
+        h2: torch.Tensor | None = None,
+        fparam: torch.Tensor | None = None,
+        aparam: torch.Tensor | None = None,
+        vacuum_descriptor: torch.Tensor | None = None,
+        return_atomic_feature: bool = False,
     ) -> dict[str, torch.Tensor]:
-        # cast the input to internal precsion
+        # cast the input to internal precision
         xx = descriptor.to(self.prec)
         nf, nloc, nd = xx.shape
-
-        if self.numb_fparam > 0 and fparam is None:
-            # use default fparam
-            assert self.default_fparam_tensor is not None
-            fparam = torch.tile(self.default_fparam_tensor.unsqueeze(0), [nf, 1])
-
-        fparam = fparam.to(self.prec) if fparam is not None else None
-        aparam = aparam.to(self.prec) if aparam is not None else None
-
-        if self.remove_vaccum_contribution is not None:
-            # TODO: compute the input for vaccm when remove_vaccum_contribution is set
-            # Ideally, the input for vacuum should be computed;
-            # we consider it as always zero for convenience.
-            # Needs a compute_input_stats for vacuum passed from the
-            # descriptor.
-            xx_zeros = torch.zeros_like(xx)
-        else:
-            xx_zeros = None
-        net_dim_out = self._net_out_dim()
-
         if nd != self.dim_descrpt:
             raise ValueError(
                 f"get an input descriptor of dim {nd},"
                 f"which is not consistent with {self.dim_descrpt}."
             )
-        # check fparam dim, concate to input descriptor
-        if self.numb_fparam > 0:
-            assert fparam is not None, "fparam should not be None"
-            assert self.fparam_avg is not None
-            assert self.fparam_inv_std is not None
-            if fparam.shape[-1] != self.numb_fparam:
-                raise ValueError(
-                    "get an input fparam of dim {fparam.shape[-1]}, ",
-                    "which is not consistent with {self.numb_fparam}.",
-                )
-            fparam = fparam.view([nf, self.numb_fparam])
-            nb, _ = fparam.shape
-            t_fparam_avg = self._extend_f_avg_std(self.fparam_avg, nb)
-            t_fparam_inv_std = self._extend_f_avg_std(self.fparam_inv_std, nb)
-            fparam = (fparam - t_fparam_avg) * t_fparam_inv_std
-            fparam = torch.tile(fparam.reshape([nf, 1, -1]), [1, nloc, 1])
-            xx = torch.cat(
-                [xx, fparam],
-                dim=-1,
-            )
-            if xx_zeros is not None:
-                xx_zeros = torch.cat(
-                    [xx_zeros, fparam],
-                    dim=-1,
-                )
-        # check aparam dim, concate to input descriptor
-        if self.numb_aparam > 0 and not self.use_aparam_as_mask:
-            assert aparam is not None, "aparam should not be None"
-            assert self.aparam_avg is not None
-            assert self.aparam_inv_std is not None
-            if aparam.shape[-1] != self.numb_aparam:
-                raise ValueError(
-                    f"get an input aparam of dim {aparam.shape[-1]}, ",
-                    f"which is not consistent with {self.numb_aparam}.",
-                )
-            aparam = aparam.view([nf, -1, self.numb_aparam])
-            nb, nloc, _ = aparam.shape
-            t_aparam_avg = self._extend_a_avg_std(self.aparam_avg, nb, nloc)
-            t_aparam_inv_std = self._extend_a_avg_std(self.aparam_inv_std, nb, nloc)
-            aparam = (aparam - t_aparam_avg) * t_aparam_inv_std
-            xx = torch.cat(
-                [xx, aparam],
-                dim=-1,
-            )
-            if xx_zeros is not None:
-                xx_zeros = torch.cat(
-                    [xx_zeros, aparam],
-                    dim=-1,
-                )
+        net_dim_out = self._net_out_dim()
 
-        if self.dim_case_embd > 0:
-            assert self.case_embd is not None
-            case_embd = torch.tile(self.case_embd.reshape([1, 1, -1]), [nf, nloc, 1])
-            xx = torch.cat(
-                [xx, case_embd],
-                dim=-1,
-            )
+        # === Step 1. Assemble the fitting input ===
+        # The conditioning columns are shared by the atoms and by their vacuum
+        # references, so that the reference of an atom differs from the atom
+        # in its descriptor only.
+        cond = self.conditioning_columns(nf, nloc, fparam, aparam, self.case_embd)
+        # ``remove_vaccum_contribution`` subtracts the network output for a zero
+        # descriptor under the same conditioning columns.
+        xx_zeros = (
+            None if self.remove_vaccum_contribution is None else torch.zeros_like(xx)
+        )
+        if cond is not None:
+            xx = torch.cat([xx, cond], dim=-1)
             if xx_zeros is not None:
-                xx_zeros = torch.cat(
-                    [xx_zeros, case_embd],
-                    dim=-1,
-                )
+                xx_zeros = torch.cat([xx_zeros, cond], dim=-1)
+        xx_vac = self.vacuum_input(vacuum_descriptor, atype, cond, self.case_embd)
 
+        # === Step 2. Evaluate the fitting networks ===
         outs = torch.zeros(
             (nf, nloc, net_dim_out),
             dtype=self.prec,
@@ -699,33 +1051,42 @@ class GeneralFitting(Fitting):
 
         if self.mixed_types:
             atom_property = self.filter_layers.networks[0](xx)
-            if self.eval_return_middle_output:
-                results["middle_output"] = self.filter_layers.networks[
+            if return_atomic_feature:
+                results["atomic_feature"] = self.filter_layers.networks[
                     0
                 ].call_until_last(xx)
             if xx_zeros is not None:
-                atom_property -= self.filter_layers.networks[0](xx_zeros)
+                atom_property = atom_property - self.filter_layers.networks[0](xx_zeros)
+            if xx_vac is not None:
+                atom_property = atom_property - self.vacuum_output(
+                    self.filter_layers.networks[0](xx_vac), atype
+                )
             outs = (
                 outs + atom_property + self.bias_atom_e[atype].to(self.prec)
             )  # Shape is [nframes, natoms[0], net_dim_out]
         else:
-            if self.eval_return_middle_output:
-                outs_middle = torch.zeros(
-                    (nf, nloc, self.neuron[-1]),
-                    dtype=self.prec,
-                    device=descriptor.device,
-                )  # jit assertion
+            if return_atomic_feature:
+                # Each atom carries the last hidden activation of its own type
+                # network, gathered by summing the type-masked contributions.
+                atomic_feature_type: torch.Tensor = self.filter_layers.networks[
+                    0
+                ].call_until_last(xx)
+                mask = (atype == 0).unsqueeze(-1)
+                atomic_feature = torch.where(
+                    mask,
+                    atomic_feature_type,
+                    torch.zeros_like(atomic_feature_type),
+                )
                 for type_i, ll in enumerate(self.filter_layers.networks):
-                    mask = (atype == type_i).unsqueeze(-1)
-                    mask = torch.tile(mask, (1, 1, net_dim_out))
-                    middle_output_type = ll.call_until_last(xx)
-                    middle_output_type = torch.where(
-                        torch.tile(mask, (1, 1, self.neuron[-1])),
-                        middle_output_type,
-                        0.0,
-                    )
-                    outs_middle = outs_middle + middle_output_type
-                results["middle_output"] = outs_middle
+                    if type_i > 0:
+                        mask = (atype == type_i).unsqueeze(-1)
+                        atomic_feature_type = ll.call_until_last(xx)
+                        atomic_feature = atomic_feature + torch.where(
+                            mask,
+                            atomic_feature_type,
+                            torch.zeros_like(atomic_feature_type),
+                        )
+                results["atomic_feature"] = atomic_feature
             for type_i, ll in enumerate(self.filter_layers.networks):
                 mask = (atype == type_i).unsqueeze(-1)
                 mask = torch.tile(mask, (1, 1, net_dim_out))
@@ -737,7 +1098,16 @@ class GeneralFitting(Fitting):
                         len(self.remove_vaccum_contribution) > type_i
                         and not self.remove_vaccum_contribution[type_i]
                     ):
-                        atom_property -= ll(xx_zeros)
+                        atom_property = atom_property - ll(xx_zeros)
+                if xx_vac is not None:
+                    # The mask below keeps the atoms of type ``type_i`` alone, so
+                    # the network of the type runs on its own reference row when
+                    # the references are per type, and on the per-atom rows
+                    # otherwise.
+                    if self.uniform_conditioning():
+                        atom_property = atom_property - ll(xx_vac[type_i : type_i + 1])
+                    else:
+                        atom_property = atom_property - ll(xx_vac)
                 atom_property = atom_property + self.bias_atom_e[type_i].to(self.prec)
                 atom_property = torch.where(mask, atom_property, 0.0)
                 outs = (

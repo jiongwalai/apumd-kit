@@ -41,6 +41,17 @@ def load_graph_def(model_file: str) -> tuple[tf.Graph, tf.GraphDef]:
     return graph, graph_def
 
 
+def is_compressed_model(graph: tf.Graph) -> bool:
+    """Return whether a frozen graph uses model compression."""
+    try:
+        return get_tensor_by_name_from_graph(graph, "model_type") == b"compressed_model"
+    except GraphWithoutTensorError:
+        # Custom freeze output lists can omit model_type.
+        return any(
+            op.type.startswith("TabulateFusion") for op in graph.get_operations()
+        )
+
+
 def get_tensor_by_name_from_graph(graph: tf.Graph, tensor_name: str) -> tf.Tensor:
     """Load tensor value from the given tf.Graph object.
 
@@ -192,7 +203,7 @@ def get_embedding_net_variables_from_graph_def(
     return convert_tensor_to_ndarray_in_dict(embedding_net_nodes)
 
 
-def get_extra_embedding_net_suffix(type_one_side: bool):
+def get_extra_embedding_net_suffix(type_one_side: bool) -> str:
     """Get the extra embedding net suffix according to the value of type_one_side.
 
     Parameters
@@ -326,8 +337,11 @@ def get_fitting_net_nodes_from_graph_def(
         fitting_net_pattern = FITTING_NET_PATTERN
     fitting_net_nodes = get_pattern_nodes_from_graph_def(graph_def, fitting_net_pattern)
     for key in fitting_net_nodes.keys():
-        assert key.find("bias") > 0 or key.find("matrix") > 0 or key.find("idt") > 0 or key.find("tweight") > 0 or key.find("fweight") > 0, (
-            "currently, only support weight matrix, bias and idt at the model compression process!"
+        assert any(
+            name in key for name in ("bias", "matrix", "idt", "tweight", "fweight")
+        ), (
+            "currently, only support weight matrix, bias, idt, tweight and "
+            "fweight at the model compression process!"
         )
     return fitting_net_nodes
 

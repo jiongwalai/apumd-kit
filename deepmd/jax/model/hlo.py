@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import json
+from copy import (
+    deepcopy,
+)
+from functools import (
+    partial,
+)
 from typing import (
     Any,
-    Optional,
 )
 
 from deepmd.dpmodel.model.make_model import (
@@ -31,8 +37,30 @@ OUTPUT_DEFS = {
         r_differentiable=True,
         c_differentiable=True,
     ),
+    "energy_hessian": OutputVariableDef(
+        "energy",
+        shape=[1],
+        reducible=True,
+        r_differentiable=True,
+        c_differentiable=True,
+        r_hessian=True,
+    ),
+    "dos": OutputVariableDef(
+        "dos",
+        shape=[-1],
+        reducible=True,
+        r_differentiable=False,
+        c_differentiable=False,
+    ),
     "mask": OutputVariableDef(
         "mask",
+        shape=[1],
+        reducible=False,
+        r_differentiable=False,
+        c_differentiable=False,
+    ),
+    "mask_mag": OutputVariableDef(
+        "mask_mag",
         shape=[1],
         reducible=False,
         r_differentiable=False,
@@ -44,21 +72,33 @@ OUTPUT_DEFS = {
 class HLO(BaseModel):
     def __init__(
         self,
-        stablehlo,
-        stablehlo_atomic_virial,
-        stablehlo_no_ghost,
-        stablehlo_atomic_virial_no_ghost,
-        model_def_script,
-        type_map,
-        rcut,
-        dim_fparam,
-        dim_aparam,
-        sel_type,
-        is_aparam_nall,
-        model_output_type,
-        mixed_types,
-        min_nbor_dist,
-        sel,
+        stablehlo: bytearray,
+        stablehlo_atomic_virial: bytearray,
+        stablehlo_no_ghost: bytearray,
+        stablehlo_atomic_virial_no_ghost: bytearray,
+        model_def_script: str,
+        type_map: list[str],
+        rcut: float,
+        dim_fparam: int,
+        dim_aparam: int,
+        sel_type: list[int],
+        is_aparam_nall: bool,
+        model_output_type: list[str],
+        mixed_types: bool,
+        min_nbor_dist: float | None,
+        sel: list[int],
+        # new in v3.1.1
+        has_default_fparam: bool = False,
+        default_fparam: list[float] | None = None,
+        numb_dos: int = 0,
+        # property models only
+        var_name: str | None = None,
+        task_dim: int | None = None,
+        intensive: bool = False,
+        is_spin: bool = False,
+        dim_chg_spin: int = 0,
+        default_chg_spin: list[float] | None = None,
+        full_neighbor_list: bool = False,
     ) -> None:
         self._call_lower = jax_export.deserialize(stablehlo).call
         self._call_lower_atomic_virial = jax_export.deserialize(
@@ -80,15 +120,46 @@ class HLO(BaseModel):
         self.min_nbor_dist = min_nbor_dist
         self.sel = sel
         self.model_def_script = model_def_script
+        self._has_default_fparam = has_default_fparam
+        self.default_fparam = default_fparam
+        self.numb_dos = numb_dos
+        self._var_name = var_name
+        self._task_dim = task_dim
+        self._intensive = intensive
+        self._is_spin = is_spin
+        self._dim_chg_spin = dim_chg_spin
+        self._default_chg_spin = default_chg_spin
+        self._full_neighbor_list = full_neighbor_list
+        # Model-level pair_exclude_types, rebuilt from the training config so
+        # the outer wrapper can fold it into the nlist at BUILD time (decision
+        # #18/A4) — the serialized StableHLO lower consumes a pre-excluded
+        # nlist and never re-applies it.
+        import json
+
+        from deepmd.dpmodel.utils.exclude_mask import (
+            PairExcludeMask,
+        )
+
+        pet = []
+        if model_def_script:
+            try:
+                pet = json.loads(model_def_script).get("pair_exclude_types", [])
+            except (ValueError, AttributeError):
+                pet = []
+        self._pair_excl = (
+            PairExcludeMask(len(type_map), [tuple(p) for p in pet]) if pet else None
+        )
 
     def __call__(
         self,
         coord: jnp.ndarray,
         atype: jnp.ndarray,
-        box: Optional[jnp.ndarray] = None,
-        fparam: Optional[jnp.ndarray] = None,
-        aparam: Optional[jnp.ndarray] = None,
+        box: jnp.ndarray | None = None,
+        fparam: jnp.ndarray | None = None,
+        aparam: jnp.ndarray | None = None,
         do_atomic_virial: bool = False,
+        spin: jnp.ndarray | None = None,
+        charge_spin: jnp.ndarray | None = None,
     ) -> Any:
         """Return model prediction.
 
@@ -115,17 +186,28 @@ class HLO(BaseModel):
             The keys are defined by the `ModelOutputDef`.
 
         """
-        return self.call(coord, atype, box, fparam, aparam, do_atomic_virial)
+        return self.call(
+            coord,
+            atype,
+            box,
+            fparam,
+            aparam,
+            do_atomic_virial,
+            spin=spin,
+            charge_spin=charge_spin,
+        )
 
     def call(
         self,
         coord: jnp.ndarray,
         atype: jnp.ndarray,
-        box: Optional[jnp.ndarray] = None,
-        fparam: Optional[jnp.ndarray] = None,
-        aparam: Optional[jnp.ndarray] = None,
+        box: jnp.ndarray | None = None,
+        fparam: jnp.ndarray | None = None,
+        aparam: jnp.ndarray | None = None,
         do_atomic_virial: bool = False,
-    ):
+        spin: jnp.ndarray | None = None,
+        charge_spin: jnp.ndarray | None = None,
+    ) -> dict[str, jnp.ndarray]:
         """Return model prediction.
 
         Parameters
@@ -151,8 +233,12 @@ class HLO(BaseModel):
             The keys are defined by the `ModelOutputDef`.
 
         """
+        from deepmd.jax.utils.neighbor_list import (
+            FullNeighborList,
+        )
+
         return model_call_from_call_lower(
-            call_lower=self.call_lower,
+            call_lower=partial(self.call_lower, spin=spin),
             rcut=self.get_rcut(),
             sel=self.get_sel(),
             mixed_types=self.mixed_types(),
@@ -163,23 +249,71 @@ class HLO(BaseModel):
             fparam=fparam,
             aparam=aparam,
             do_atomic_virial=do_atomic_virial,
+            charge_spin=charge_spin,
+            # exclusion is a nlist-BUILD transform (decision #18/A4); the
+            # serialized StableHLO lower consumes a pre-excluded nlist.
+            pair_excl=self._pair_excl,
+            neighbor_list=FullNeighborList() if self._full_neighbor_list else None,
         )
 
-    def model_output_def(self):
+    def model_output_def(self) -> ModelOutputDef:
         return ModelOutputDef(
-            FittingOutputDef([OUTPUT_DEFS[tt] for tt in self.model_output_type()])
+            FittingOutputDef(
+                [self._output_var_def(tt) for tt in self.model_output_type()]
+            )
         )
+
+    def _output_var_def(self, name: str) -> OutputVariableDef:
+        if name == "energy" and json.loads(self.model_def_script).get(
+            "hessian_mode", False
+        ):
+            definition = deepcopy(OUTPUT_DEFS["energy_hessian"])
+            definition.magnetic = self._is_spin
+            return definition
+        if name in OUTPUT_DEFS:
+            definition = deepcopy(OUTPUT_DEFS[name])
+            if name == "energy":
+                definition.magnetic = self._is_spin
+            return definition
+        # property models carry a user-defined output name (``var_name``) that
+        # is not in the fixed table; rebuild its def from the persisted metadata.
+        if self._var_name is not None and name == self._var_name:
+            return OutputVariableDef(
+                self._var_name,
+                shape=[self._task_dim],
+                reducible=True,
+                r_differentiable=False,
+                c_differentiable=False,
+                intensive=self._intensive,
+            )
+        raise KeyError(f"Unknown model output variable {name!r}")
 
     def call_lower(
         self,
         extended_coord: jnp.ndarray,
         extended_atype: jnp.ndarray,
         nlist: jnp.ndarray,
-        mapping: Optional[jnp.ndarray] = None,
-        fparam: Optional[jnp.ndarray] = None,
-        aparam: Optional[jnp.ndarray] = None,
+        mapping: jnp.ndarray | None = None,
+        fparam: jnp.ndarray | None = None,
+        aparam: jnp.ndarray | None = None,
         do_atomic_virial: bool = False,
-    ):
+        charge_spin: jnp.ndarray | None = None,
+        spin: jnp.ndarray | None = None,
+    ) -> dict[str, jnp.ndarray]:
+        extended_coord = jnp.asarray(extended_coord, dtype=jnp.float64)
+        extended_atype = jnp.asarray(extended_atype, dtype=jnp.int32)
+        nlist = jnp.asarray(nlist, dtype=jnp.int64)
+        if mapping is None:
+            if extended_atype.shape[1] != nlist.shape[1]:
+                raise ValueError("Ghost atoms require an extended-to-local mapping.")
+            mapping = jnp.broadcast_to(
+                jnp.arange(extended_atype.shape[1], dtype=jnp.int64),
+                extended_atype.shape,
+            )
+        else:
+            mapping = jnp.asarray(mapping, dtype=jnp.int64)
+        fparam = jnp.asarray(fparam, dtype=jnp.float64) if fparam is not None else None
+        aparam = jnp.asarray(aparam, dtype=jnp.float64) if aparam is not None else None
         if extended_coord.shape[1] > nlist.shape[1]:
             if do_atomic_virial:
                 call_lower = self._call_lower_atomic_virial
@@ -190,7 +324,7 @@ class HLO(BaseModel):
                 call_lower = self._call_lower_atomic_virial_no_ghost
             else:
                 call_lower = self._call_lower_no_ghost
-        return call_lower(
+        arguments = (
             extended_coord,
             extended_atype,
             nlist,
@@ -198,22 +332,80 @@ class HLO(BaseModel):
             fparam,
             aparam,
         )
+        if self._is_spin or self._dim_chg_spin:
+            nf, nall = extended_atype.shape
+            if self._is_spin:
+                if spin is None:
+                    raise ValueError(
+                        "A native-spin model requires per-atom spin vectors."
+                    )
+                spin = jnp.asarray(spin, dtype=extended_coord.dtype).reshape(nf, -1, 3)
+                spin = jnp.pad(spin, ((0, 0), (0, nall - spin.shape[1]), (0, 0)))
+            if self._dim_chg_spin and charge_spin is None:
+                if self._default_chg_spin is None:
+                    raise ValueError("The model requires charge_spin conditioning.")
+                charge_spin = jnp.broadcast_to(
+                    jnp.asarray(self._default_chg_spin, dtype=extended_coord.dtype),
+                    (nf, self._dim_chg_spin),
+                )
+            if charge_spin is not None:
+                charge_spin = jnp.asarray(charge_spin, dtype=jnp.float64)
+            arguments += (spin, charge_spin)
+        return call_lower(*arguments)
+
+    def has_spin(self) -> bool:
+        """Whether the artifact accepts per-atom native-spin vectors."""
+        return self._is_spin
+
+    def has_chg_spin_ebd(self) -> bool:
+        """Whether the artifact accepts frame-level charge/spin conditioning."""
+        return self._dim_chg_spin > 0
+
+    def get_dim_chg_spin(self) -> int:
+        return self._dim_chg_spin
+
+    def get_default_chg_spin(self) -> list[float] | None:
+        return self._default_chg_spin
+
+    def uses_full_neighbor_list(self) -> bool:
+        """Whether the artifact consumes every neighbor within the cutoff."""
+        return self._full_neighbor_list
 
     def get_type_map(self) -> list[str]:
         """Get the type map."""
         return self.type_map
 
-    def get_rcut(self):
+    def get_rcut(self) -> float:
         """Get the cut-off radius."""
         return self.rcut
 
-    def get_dim_fparam(self):
+    def get_numb_dos(self) -> int:
+        """Get the number of DOS."""
+        return self.numb_dos
+
+    def get_dim_fparam(self) -> int:
         """Get the number (dimension) of frame parameters of this atomic model."""
         return self.dim_fparam
 
-    def get_dim_aparam(self):
+    def get_dim_aparam(self) -> int:
         """Get the number (dimension) of atomic parameters of this atomic model."""
         return self.dim_aparam
+
+    def get_var_name(self) -> str:
+        """Get the name of the property (property models only)."""
+        if self._var_name is None:
+            raise NotImplementedError
+        return self._var_name
+
+    def get_task_dim(self) -> int:
+        """Get the output dimension of the property (property models only)."""
+        if self._task_dim is None:
+            raise NotImplementedError
+        return self._task_dim
+
+    def get_intensive(self) -> bool:
+        """Whether the property is intensive (property models only)."""
+        return self._intensive
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.
@@ -261,17 +453,21 @@ class HLO(BaseModel):
         """
         raise NotImplementedError("Not implemented")
 
+    def get_observed_type_list(self) -> list[str]:
+        """Get observed types (elements) of the model during data statistics."""
+        raise NotImplementedError("Not implemented for HLO model")
+
     def get_model_def_script(self) -> str:
         """Get the model definition script."""
         return self.model_def_script
 
-    def get_min_nbor_dist(self) -> Optional[float]:
+    def get_min_nbor_dist(self) -> float | None:
         """Get the minimum distance between two atoms."""
         return self.min_nbor_dist
 
     def get_nnei(self) -> int:
         """Returns the total number of selected neighboring atoms in the cut-off radius."""
-        return self.nsel
+        return self.get_nsel()
 
     def get_sel(self) -> list[int]:
         return self.sel
@@ -287,9 +483,9 @@ class HLO(BaseModel):
     def update_sel(
         cls,
         train_data: DeepmdDataSystem,
-        type_map: Optional[list[str]],
+        type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[dict, Optional[float]]:
+    ) -> tuple[dict, float | None]:
         """Update the selection and perform neighbor statistics.
 
         Parameters
@@ -328,3 +524,11 @@ class HLO(BaseModel):
             The model
         """
         raise NotImplementedError("Not implemented")
+
+    def has_default_fparam(self) -> bool:
+        """Check whether the model has default frame parameters."""
+        return self._has_default_fparam
+
+    def get_default_fparam(self) -> list[float] | None:
+        """Get the default frame parameters."""
+        return self.default_fparam

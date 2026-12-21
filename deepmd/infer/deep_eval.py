@@ -8,10 +8,12 @@ from typing import (
     Any,
     ClassVar,
     Optional,
-    Union,
 )
 
 import numpy as np
+from typing_extensions import (
+    Self,
+)
 
 from deepmd.backend.backend import (
     Backend,
@@ -26,6 +28,93 @@ from deepmd.utils.batch_size import (
 
 if TYPE_CHECKING:
     import ase.neighborlist
+
+
+def _standardize_fparam_aparam(
+    fparam: np.ndarray | list | None,
+    aparam: np.ndarray | list | None,
+    nframes: int,
+    natoms: int,
+    dim_fparam: int,
+    dim_aparam: int,
+    *,
+    copy_shared: bool = True,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Normalize documented parameter shorthand to frame-major arrays.
+
+    This normalization must happen before automatic batching. In particular,
+    an ``(natoms, dim_aparam)`` shared atomic parameter has an atom axis first;
+    a batcher would otherwise mistake that axis for frames and slice it.
+
+    Parameters
+    ----------
+    fparam : np.ndarray or list or None
+        Frame parameters in full ``(nframes, dim_fparam)`` form or shared
+        ``(dim_fparam,)`` shorthand.
+    aparam : np.ndarray or list or None
+        Atomic parameters in full ``(nframes, natoms, dim_aparam)`` form,
+        shared-per-atom ``(natoms, dim_aparam)`` shorthand, or shared-for-all
+        ``(dim_aparam,)`` shorthand.
+    nframes : int
+        Number of input frames.
+    natoms : int
+        Number of atoms in each frame.
+    dim_fparam : int
+        Number of frame-parameter components.
+    dim_aparam : int
+        Number of atomic-parameter components.
+    copy_shared : bool, default: True
+        Materialize shared inputs as writable arrays. If False, return
+        read-only broadcast views so compatible backends can slice batches
+        without allocating the shared parameters for the whole trajectory.
+
+    Returns
+    -------
+    normalized_fparam : np.ndarray or None
+        Frame parameters with shape ``(nframes, dim_fparam)`` when provided.
+    normalized_aparam : np.ndarray or None
+        Atomic parameters with shape ``(nframes, natoms, dim_aparam)`` when
+        provided. The public wrapper may subsequently flatten the last two
+        axes to preserve its historical backend ABI.
+    """
+    if fparam is not None:
+        fparam = np.asarray(fparam)
+        if fparam.size == nframes * dim_fparam:
+            fparam = fparam.reshape(nframes, dim_fparam)
+        elif fparam.size == dim_fparam:
+            fparam = np.broadcast_to(
+                fparam.reshape(1, dim_fparam), (nframes, dim_fparam)
+            )
+            if copy_shared:
+                fparam = fparam.copy()
+        else:
+            raise RuntimeError(
+                "got wrong size of frame param, should be either "
+                f"{nframes} x {dim_fparam} or {dim_fparam}"
+            )
+    if aparam is not None:
+        aparam = np.asarray(aparam)
+        if aparam.size == nframes * natoms * dim_aparam:
+            aparam = aparam.reshape(nframes, natoms, dim_aparam)
+        elif aparam.size == natoms * dim_aparam:
+            aparam = np.broadcast_to(
+                aparam.reshape(1, natoms, dim_aparam), (nframes, natoms, dim_aparam)
+            )
+            if copy_shared:
+                aparam = aparam.copy()
+        elif aparam.size == dim_aparam:
+            aparam = np.broadcast_to(
+                aparam.reshape(1, 1, dim_aparam), (nframes, natoms, dim_aparam)
+            )
+            if copy_shared:
+                aparam = aparam.copy()
+        else:
+            raise RuntimeError(
+                "got wrong size of atomic param, should be either "
+                f"{nframes} x {natoms} x {dim_aparam} or "
+                f"{natoms} x {dim_aparam} or {dim_aparam}"
+            )
+    return fparam, aparam
 
 
 class DeepEvalBackend(ABC):
@@ -53,11 +142,13 @@ class DeepEvalBackend(ABC):
     _OUTDEF_DP2BACKEND: ClassVar[dict] = {
         "energy": "atom_energy",
         "energy_redu": "energy",
+        "population": "population",
         "energy_derv_r": "force",
         "energy_derv_r_mag": "force_mag",
         "energy_derv_c": "atom_virial",
         "energy_derv_c_mag": "atom_virial_mag",
         "energy_derv_c_redu": "virial",
+        "energy_derv_c_mag_redu": "virial_mag",
         "polar": "polar",
         "polar_redu": "global_polar",
         "polar_derv_r": "force",
@@ -84,13 +175,26 @@ class DeepEvalBackend(ABC):
         model_file: str,
         output_def: ModelOutputDef,
         *args: Any,
-        auto_batch_size: Union[bool, int, AutoBatchSize] = True,
+        auto_batch_size: bool | int | AutoBatchSize = True,
         neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
         **kwargs: Any,
     ) -> None:
         pass
 
-    def __new__(cls, model_file: str, *args, **kwargs):
+    def close(self) -> None:
+        """Release resources held by the backend.
+
+        The base implementation does nothing. Backends that hold persistent
+        resources (such as a TensorFlow session) should override it.
+        """
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
+
+    def __new__(cls, model_file: str, *args: object, **kwargs: object) -> Self:
         if cls is DeepEvalBackend:
             backend = Backend.detect_backend_by_model(model_file)
             return super().__new__(backend().deep_eval)
@@ -100,11 +204,11 @@ class DeepEvalBackend(ABC):
     def eval(
         self,
         coords: np.ndarray,
-        cells: Optional[np.ndarray],
+        cells: np.ndarray | None,
         atom_types: np.ndarray,
         atomic: bool = False,
-        fparam: Optional[np.ndarray] = None,
-        aparam: Optional[np.ndarray] = None,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
         **kwargs: Any,
     ) -> dict[str, np.ndarray]:
         """Evaluate the energy, force and virial by using this DP.
@@ -164,6 +268,14 @@ class DeepEvalBackend(ABC):
         """Check if the model has default frame parameters."""
         return False
 
+    def has_chg_spin_ebd(self) -> bool:
+        """Check if the model has charge spin embedding."""
+        return False
+
+    def has_default_chg_spin(self) -> bool:
+        """Check if the model has default charge_spin values."""
+        return False
+
     @abstractmethod
     def get_dim_aparam(self) -> int:
         """Get the number (dimension) of atomic parameters of this DP."""
@@ -171,11 +283,11 @@ class DeepEvalBackend(ABC):
     def eval_descriptor(
         self,
         coords: np.ndarray,
-        cells: Optional[np.ndarray],
+        cells: np.ndarray | None,
         atom_types: np.ndarray,
-        fparam: Optional[np.ndarray] = None,
-        aparam: Optional[np.ndarray] = None,
-        efield: Optional[np.ndarray] = None,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        efield: np.ndarray | None = None,
         mixed_type: bool = False,
         **kwargs: Any,
     ) -> np.ndarray:
@@ -216,6 +328,101 @@ class DeepEvalBackend(ABC):
         -------
         descriptor
             Descriptors.
+        """
+        raise NotImplementedError
+
+    def eval_fitting_last_layer(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Evaluate fitting before last layer by using this DP.
+
+        Parameters
+        ----------
+        coords
+            The coordinates of atoms.
+            The array should be of size nframes x natoms x 3
+        cells
+            The cell of the region.
+            If None then non-PBC is assumed, otherwise using PBC.
+            The array should be of size nframes x 9
+        atom_types
+            The atom types
+            The list should contain natoms ints
+        fparam
+            The frame parameter.
+            The array can be of size :
+            - nframes x dim_fparam.
+            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
+        aparam
+            The atomic parameter
+            The array can be of size :
+            - nframes x natoms x dim_aparam.
+            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
+            - dim_aparam. Then all frames and atoms are provided with the same aparam.
+
+        Returns
+        -------
+        fitting
+            Fitting output before last layer.
+        """
+        raise NotImplementedError
+
+    def eval_embedding(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        dtype: str = "fp32",
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Evaluate the descriptor, atomic feature, and structural feature.
+
+        A single forward pass produces all three embeddings without force or
+        virial autograd.
+
+        Parameters
+        ----------
+        coords
+            The coordinates of atoms.
+            The array should be of size nframes x natoms x 3
+        cells
+            The cell of the region.
+            If None then non-PBC is assumed, otherwise using PBC.
+            The array should be of size nframes x 9
+        atom_types
+            The atom types
+            The list should contain natoms ints
+        fparam
+            The frame parameter.
+            The array can be of size :
+            - nframes x dim_fparam.
+            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
+        aparam
+            The atomic parameter
+            The array can be of size :
+            - nframes x natoms x dim_aparam.
+            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
+            - dim_aparam. Then all frames and atoms are provided with the same aparam.
+        dtype
+            Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
+
+        Returns
+        -------
+        descriptor
+            The per-atom descriptor, of size nframes x natoms x dim_descriptor.
+        atomic_feature
+            The per-atom last hidden activation, of size
+            nframes x natoms x dim_hidden.
+        structural_feature
+            The per-structure pooled feature, of size nframes x dim_hidden.
         """
         raise NotImplementedError
 
@@ -256,7 +463,32 @@ class DeepEvalBackend(ABC):
     @property
     @abstractmethod
     def model_type(self) -> type["DeepEval"]:
-        """The the evaluator of the model type."""
+        """The evaluator of the model type.
+
+        Each backend implements the dispatch on its own module so it can import
+        the concrete ``Deep*`` wrapper classes at the top level. Those wrappers
+        import ``DeepEval`` from this module, so a dispatch here would form an
+        import cycle (flagged by CodeQL). :meth:`_get_property_var_name` is
+        provided for the shared property branch.
+        """
+
+    @staticmethod
+    def _get_property_var_name(model: Any) -> str | None:
+        """Return the property variable name of ``model``, or ``None``.
+
+        Used by every backend's ``model_type`` to detect a property model.
+        Live dpmodel-family models always expose ``get_var_name`` (the base
+        class's concrete default returns ``None`` for non-property models);
+        ``get_var_name`` is only absent on frozen pt legacy models, and only
+        present-but-unimplemented -- raising ``NotImplementedError`` -- on
+        jax/tf2 artifacts, so probe defensively.
+        """
+        if not hasattr(model, "get_var_name"):
+            return None
+        try:
+            return model.get_var_name()
+        except NotImplementedError:
+            return None
 
     @abstractmethod
     def get_sel_type(self) -> list[int]:
@@ -279,12 +511,43 @@ class DeepEvalBackend(ABC):
         """Check if the model has spin atom types."""
         return False
 
-    def get_has_hessian(self):
+    def get_use_spin(self) -> list[bool]:
+        """Get the per-type spin usage of this model.
+
+        Returns
+        -------
+        list[bool]
+            A list of bool indicating whether each atom type uses spin.
+            Empty list if the model does not have spin.
+        """
+        return []
+
+    def get_has_hessian(self) -> bool:
         """Check if the model has hessian."""
         return False
 
     def get_var_name(self) -> str:
-        """Get the name of the fitting property."""
+        """Get the name of the fitting property (property models only)."""
+        model = self.get_model()
+        # artifact boundary: get_model() may return a loaded SavedModel
+        if hasattr(model, "get_var_name"):
+            return model.get_var_name()
+        raise NotImplementedError
+
+    def get_task_dim(self) -> int:
+        """Get the output dimension of the property (property models only)."""
+        model = self.get_model()
+        # artifact boundary: get_model() may return a loaded SavedModel
+        if hasattr(model, "get_task_dim"):
+            return model.get_task_dim()
+        raise NotImplementedError
+
+    def get_intensive(self) -> bool:
+        """Whether the property is intensive (property models only)."""
+        model = self.get_model()
+        # artifact boundary: get_model() may return a loaded SavedModel
+        if hasattr(model, "get_intensive"):
+            return model.get_intensive()
         raise NotImplementedError
 
     @abstractmethod
@@ -298,6 +561,74 @@ class DeepEvalBackend(ABC):
     def get_model_size(self) -> dict:
         """Get model parameter count."""
         raise NotImplementedError("Not implemented in this backend.")
+
+    def get_observed_types(self) -> dict:
+        """Get observed types (elements) of the model during data statistics."""
+        raise NotImplementedError("Not implemented in this backend.")
+
+    @abstractmethod
+    def get_model(self) -> Any:
+        """Get the model module implemented by the deep learning framework.
+
+        For PyTorch, this returns the nn.Module. For Paddle, this returns
+        the paddle.nn.Layer. For TensorFlow, this returns the graph.
+        For dpmodel, this returns the BaseModel.
+
+        Returns
+        -------
+        model
+            The model module implemented by the deep learning framework.
+        """
+
+    def serialize(self) -> dict[str, Any]:
+        """Serialize the loaded model as a model tree.
+
+        Most in-tree backends return the lossless, weight-bearing ``model``
+        subtree from the serialized file payload. Backends that cannot recover a
+        lossless tree may override this method to document and implement their
+        narrower behavior.
+
+        Returns
+        -------
+        dict
+            Serialized model tree that can be consumed by ``Node.deserialize``.
+        """
+        model = self.get_model()
+        if hasattr(model, "serialize"):
+            return model.serialize()
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement serialize(), and its "
+            "model object has no serialize() method."
+        )
+
+
+def _cast_output_dtype(array: np.ndarray, dtype: str) -> np.ndarray:
+    """Cast a backend evaluation output to the requested output dtype.
+
+    The cast is performed in this backend-agnostic wrapper so every backend
+    shares identical ``--dtype`` behavior: the backend always returns its
+    native precision, and this high-level API decides the emitted dtype.
+
+    Parameters
+    ----------
+    array
+        The array returned by a backend evaluation.
+    dtype
+        Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``. ``"native"``
+        leaves the backend precision unchanged.
+
+    Returns
+    -------
+    np.ndarray
+        The array cast to the requested precision.
+    """
+    if dtype == "native":
+        return array
+    if dtype == "fp32":
+        return array.astype(np.float32)
+    if dtype == "fp64":
+        return array.astype(np.float64)
+    raise ValueError(f"Unknown dtype {dtype!r}; expected 'fp32', 'fp64', or 'native'.")
 
 
 class DeepEval(ABC):
@@ -323,7 +654,7 @@ class DeepEval(ABC):
         Keyword arguments.
     """
 
-    def __new__(cls, model_file: str, *args, **kwargs):
+    def __new__(cls, model_file: str, *args: object, **kwargs: object) -> Self:
         if cls is DeepEval:
             deep_eval = DeepEvalBackend(
                 model_file,
@@ -338,10 +669,11 @@ class DeepEval(ABC):
         self,
         model_file: str,
         *args: Any,
-        auto_batch_size: Union[bool, int, AutoBatchSize] = True,
+        auto_batch_size: bool | int | AutoBatchSize = True,
         neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
         **kwargs: Any,
     ) -> None:
+        self.model_file = model_file
         self.deep_eval = DeepEvalBackend(
             model_file,
             self.output_def,
@@ -353,10 +685,30 @@ class DeepEval(ABC):
         if self.deep_eval.get_has_spin() and hasattr(self, "output_def_mag"):
             self.deep_eval.output_def = self.output_def_mag
 
+    def close(self) -> None:
+        """Close the underlying backend evaluator, releasing its resources."""
+        self.deep_eval.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
+
     @property
     @abstractmethod
     def output_def(self) -> ModelOutputDef:
         """Returns the output variable definitions."""
+
+    def serialize(self) -> dict[str, Any]:
+        """Serialize the loaded model as a model tree.
+
+        Most backends return the lossless, weight-bearing ``model`` subtree from
+        the serialized file payload. JAX ``.savedmodel`` inputs are the known
+        exception: they are reconstructed from the model definition script and
+        therefore do not preserve trained weights.
+        """
+        return self.deep_eval.serialize()
 
     def get_rcut(self) -> float:
         """Get the cutoff radius of this model."""
@@ -377,6 +729,14 @@ class DeepEval(ABC):
     def has_default_fparam(self) -> bool:
         """Check if the model has default frame parameters."""
         return self.deep_eval.has_default_fparam()
+
+    def has_chg_spin_ebd(self) -> bool:
+        """Check if the model has charge spin embedding."""
+        return self.deep_eval.has_chg_spin_ebd()
+
+    def has_default_chg_spin(self) -> bool:
+        """Check if the model has default charge_spin values."""
+        return self.deep_eval.has_default_chg_spin()
 
     def get_dim_aparam(self) -> int:
         """Get the number (dimension) of atomic parameters of this DP."""
@@ -399,7 +759,9 @@ class DeepEval(ABC):
         nframes = coords.shape[0]
         return natoms, nframes
 
-    def _expande_atype(self, atype: np.ndarray, nframes: int, mixed_type: bool):
+    def _expande_atype(
+        self, atype: np.ndarray, nframes: int, mixed_type: bool
+    ) -> np.ndarray:
         if not mixed_type:
             atype = np.tile(atype.reshape(1, -1), (nframes, 1))
         return atype
@@ -407,11 +769,12 @@ class DeepEval(ABC):
     def eval_descriptor(
         self,
         coords: np.ndarray,
-        cells: Optional[np.ndarray],
+        cells: np.ndarray | None,
         atom_types: np.ndarray,
-        fparam: Optional[np.ndarray] = None,
-        aparam: Optional[np.ndarray] = None,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
         mixed_type: bool = False,
+        dtype: str = "native",
         **kwargs: Any,
     ) -> np.ndarray:
         """Evaluate descriptors by using this DP.
@@ -446,6 +809,8 @@ class DeepEval(ABC):
             Whether to perform the mixed_type mode.
             If True, the input data has the mixed_type format (see doc/model/train_se_atten.md),
             in which frames in a system may have different natoms_vec(s), with the same nloc.
+        dtype
+            Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
 
         Returns
         -------
@@ -462,14 +827,164 @@ class DeepEval(ABC):
             natoms,
         ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
         descriptor = self.deep_eval.eval_descriptor(
+            coords, cells, atom_types, fparam=fparam, aparam=aparam, **kwargs
+        )
+        return _cast_output_dtype(descriptor, dtype)
+
+    def eval_fitting_last_layer(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        mixed_type: bool = False,
+        dtype: str = "native",
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Evaluate fitting before last layer by using this DP.
+
+        Parameters
+        ----------
+        coords
+            The coordinates of atoms.
+            The array should be of size nframes x natoms x 3
+        cells
+            The cell of the region.
+            If None then non-PBC is assumed, otherwise using PBC.
+            The array should be of size nframes x 9
+        atom_types
+            The atom types
+            The list should contain natoms ints
+        fparam
+            The frame parameter.
+            The array can be of size :
+            - nframes x dim_fparam.
+            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
+        aparam
+            The atomic parameter
+            The array can be of size :
+            - nframes x natoms x dim_aparam.
+            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
+            - dim_aparam. Then all frames and atoms are provided with the same aparam.
+        efield
+            The external field on atoms.
+            The array should be of size nframes x natoms x 3
+        mixed_type
+            Whether to perform the mixed_type mode.
+            If True, the input data has the mixed_type format (see doc/model/train_se_atten.md),
+            in which frames in a system may have different natoms_vec(s), with the same nloc.
+        dtype
+            Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
+
+        Returns
+        -------
+        fitting
+            Fitting output before last layer.
+        """
+        (
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            nframes,
+            natoms,
+        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
+        fitting = self.deep_eval.eval_fitting_last_layer(
+            coords, cells, atom_types, fparam=fparam, aparam=aparam, **kwargs
+        )
+        return _cast_output_dtype(fitting, dtype)
+
+    def eval_embedding(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        mixed_type: bool = False,
+        dtype: str = "fp32",
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Evaluate the descriptor, atomic feature, and structural feature.
+
+        A single forward pass produces all three embeddings without force or
+        virial autograd. The descriptor is the per-atom local-environment
+        representation; the atomic feature is the activation after the last
+        fitting hidden layer; the structural feature is the masked atom-sum of
+        the atomic feature, a whole-structure summary. For models with a single
+        shared fitting network, projecting the structural feature through the
+        fitting output layer reproduces the (bias-free) total energy. The output
+        precision is selected by ``dtype`` and defaults to float32.
+
+        Parameters
+        ----------
+        coords
+            The coordinates of atoms.
+            The array should be of size nframes x natoms x 3
+        cells
+            The cell of the region.
+            If None then non-PBC is assumed, otherwise using PBC.
+            The array should be of size nframes x 9
+        atom_types
+            The atom types
+            The list should contain natoms ints
+        fparam
+            The frame parameter.
+            The array can be of size :
+            - nframes x dim_fparam.
+            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
+        aparam
+            The atomic parameter
+            The array can be of size :
+            - nframes x natoms x dim_aparam.
+            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
+            - dim_aparam. Then all frames and atoms are provided with the same aparam.
+        mixed_type
+            Whether to perform the mixed_type mode.
+            If True, the input data has the mixed_type format (see doc/model/train_se_atten.md),
+            in which frames in a system may have different natoms_vec(s), with the same nloc.
+        dtype
+            Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
+        **kwargs
+            Keyword arguments of the backend, such as ``charge_spin``, the
+            frame-level charge and spin multiplicity of a charge-conditioned
+            model, of size nframes x 2.
+
+        Returns
+        -------
+        descriptor
+            The per-atom descriptor, of size nframes x natoms x dim_descriptor.
+        atomic_feature
+            The per-atom last hidden activation, of size
+            nframes x natoms x dim_hidden.
+        structural_feature
+            The per-structure pooled feature, of size nframes x dim_hidden.
+
+        Raises
+        ------
+        NotImplementedError
+            If the loaded model does not support embedding extraction.
+        """
+        (
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            nframes,
+            natoms,
+        ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
+        return self.deep_eval.eval_embedding(
             coords,
             cells,
             atom_types,
             fparam=fparam,
             aparam=aparam,
+            dtype=dtype,
             **kwargs,
         )
-        return descriptor
 
     def eval_typeebd(self) -> np.ndarray:
         """Evaluate output of type embedding network by using this model.
@@ -500,7 +1015,21 @@ class DeepEval(ABC):
         """
         return self.deep_eval.eval_typeebd()
 
-    def _standard_input(self, coords, cells, atom_types, fparam, aparam, mixed_type):
+    def _standard_input(
+        self,
+        coords: np.ndarray | list,
+        cells: np.ndarray | list | None,
+        atom_types: np.ndarray | list,
+        fparam: np.ndarray | list | None,
+        aparam: np.ndarray | list | None,
+        mixed_type: bool,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+    ]:
         coords = np.array(coords)
         if cells is not None:
             cells = np.array(cells)
@@ -514,28 +1043,18 @@ class DeepEval(ABC):
         coords = coords.reshape(nframes, natoms, 3)
         if cells is not None:
             cells = cells.reshape(nframes, 3, 3)
-        if fparam is not None:
-            fdim = self.get_dim_fparam()
-            if fparam.size == nframes * fdim:
-                fparam = np.reshape(fparam, [nframes, fdim])
-            elif fparam.size == fdim:
-                fparam = np.tile(fparam.reshape([-1]), [nframes, 1])
-            else:
-                raise RuntimeError(
-                    f"got wrong size of frame param, should be either {nframes} x {fdim} or {fdim}"
-                )
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            nframes,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
+        )
         if aparam is not None:
-            fdim = self.get_dim_aparam()
-            if aparam.size == nframes * natoms * fdim:
-                aparam = np.reshape(aparam, [nframes, natoms * fdim])
-            elif aparam.size == natoms * fdim:
-                aparam = np.tile(aparam.reshape([-1]), [nframes, 1])
-            elif aparam.size == fdim:
-                aparam = np.tile(aparam.reshape([-1]), [nframes, natoms])
-            else:
-                raise RuntimeError(
-                    f"got wrong size of frame param, should be either {nframes} x {natoms} x {fdim} or {natoms} x {fdim} or {fdim}"
-                )
+            # Preserve the historical flattened backend ABI used by the public
+            # wrapper; backend adapters normalize it back to frame-major 3-D.
+            aparam = aparam.reshape(nframes, natoms * self.get_dim_aparam())
         return coords, cells, atom_types, fparam, aparam, nframes, natoms
 
     def get_sel_type(self) -> list[int]:
@@ -547,7 +1066,7 @@ class DeepEval(ABC):
         """
         return self.deep_eval.get_sel_type()
 
-    def _get_sel_natoms(self, atype) -> int:
+    def _get_sel_natoms(self, atype: np.ndarray) -> int:
         return np.sum(np.isin(atype, self.get_sel_type()).astype(int))
 
     @property
@@ -559,6 +1078,18 @@ class DeepEval(ABC):
     def has_spin(self) -> bool:
         """Check if the model has spin."""
         return self.deep_eval.get_has_spin()
+
+    @property
+    def use_spin(self) -> list[bool]:
+        """Get the per-type spin usage of this model.
+
+        Returns
+        -------
+        list[bool]
+            A list of bool indicating whether each atom type uses spin.
+            Empty list if the model does not have spin.
+        """
+        return self.deep_eval.get_use_spin()
 
     @property
     def has_hessian(self) -> bool:
@@ -576,3 +1107,21 @@ class DeepEval(ABC):
     def get_model_size(self) -> dict:
         """Get model parameter count."""
         return self.deep_eval.get_model_size()
+
+    def get_observed_types(self) -> dict:
+        """Get observed types (elements) of the model during data statistics."""
+        return self.deep_eval.get_observed_types()
+
+    def get_model(self) -> Any:
+        """Get the model module implemented by the deep learning framework.
+
+        For PyTorch, this returns the nn.Module. For Paddle, this returns
+        the paddle.nn.Layer. For TensorFlow, this returns the graph.
+        For dpmodel, this returns the BaseModel.
+
+        Returns
+        -------
+        model
+            The model module implemented by the deep learning framework.
+        """
+        return self.deep_eval.get_model()

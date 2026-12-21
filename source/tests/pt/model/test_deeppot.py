@@ -49,7 +49,7 @@ def test_load_legacy_apumd_index(tmp_path: Path) -> None:
     expected = current.eval(coords, None, [0, 1])
     actual = legacy.eval(coords, None, [0, 1])
     assert len(actual) == len(expected)
-    for got, ref in zip(actual, expected):
+    for got, ref in zip(actual, expected, strict=True):
         np.testing.assert_allclose(got, ref)
 
 

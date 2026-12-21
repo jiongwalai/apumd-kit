@@ -116,7 +116,7 @@ class TestDPA2(unittest.TestCase):
         ntypes = len(model_dpa2["type_map"])
         dparams = model_dpa2["descriptor"]
         dparams["ntypes"] = ntypes
-        assert dparams.pop("type") == "dpa2"
+        self.assertEqual(dparams.pop("type"), "dpa2")
         dparams["concat_output_tebd"] = False
         dparams["use_tebd_bias"] = True
         des = DescrptDPA2(
@@ -196,5 +196,6 @@ def translate_type_embd_dicts_to_dpa2(
         target_dict[tk] = type_embd_dict[kk]
     record[all_keys.index("repinit.compress_data.0")] = True
     record[all_keys.index("repinit.compress_info.0")] = True
+    record[all_keys.index("repinit.type_embd_data")] = True
     assert all(record)
     return target_dict

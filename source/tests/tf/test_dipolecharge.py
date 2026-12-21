@@ -1,13 +1,24 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import os
 import unittest
+from unittest import (
+    mock,
+)
 
 import numpy as np
 
+from deepmd.tf.entrypoints.train import (
+    get_modifier,
+)
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
+    tf,
+)
+from deepmd.tf.infer import (
+    DeepPot,
 )
 from deepmd.tf.modifier import (
+    BaseModifier,
     DipoleChargeModifier,
 )
 from deepmd.tf.utils.convert import (
@@ -124,6 +135,45 @@ class TestDipoleCharge(unittest.TestCase):
     def tearDownClass(cls) -> None:
         os.remove("dipolecharge_d.pb")
         cls.dp = None
+
+    def test_close_forwards_to_ewald(self) -> None:
+        # closing the modifier must release the EwaldRecp session. Patch the
+        # evaluator so the shared class-level modifier is not disturbed.
+        with mock.patch.object(self.dp, "er") as mock_er:
+            self.dp.close()
+        mock_er.close.assert_called_once()
+
+    def test_modifier_evaluator(self) -> None:
+        """The training registry must initialize only the dipole evaluator."""
+        self.assertIs(
+            BaseModifier.get_class_by_type("dipole_charge"), DipoleChargeModifier
+        )
+        self.assertIsInstance(self.dp, BaseModifier)
+        self.assertNotIsInstance(self.dp, DeepPot)
+        with (
+            tf.Graph().as_default(),
+            mock.patch.object(
+                DeepPot,
+                "__init__",
+                side_effect=AssertionError("unexpected energy model"),
+            ),
+        ):
+            modifier = get_modifier(
+                {
+                    "type": "dipole_charge",
+                    "model_name": "dipolecharge_d.pb",
+                    "model_charge_map": [-1.0, -3.0],
+                    "sys_charge_map": [1.0] * 5,
+                    "ewald_h": 4.0,
+                    "ewald_beta": 0.2,
+                }
+            )
+            self.assertIsInstance(modifier, DipoleChargeModifier)
+            try:
+                self.assertEqual(modifier.serialize(), self.dp.serialize())
+                self.assertEqual(modifier.get_ntypes(), self.dp.get_ntypes())
+            finally:
+                modifier.close()
 
     def test_attrs(self) -> None:
         self.assertEqual(self.dp.get_ntypes(), 5)

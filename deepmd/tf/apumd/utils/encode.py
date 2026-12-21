@@ -65,7 +65,6 @@ class Encode:
             if h[ii] == "p":
                 ed = ii + 1
         is_zero = h[st] == "0"
-        #
         if is_zero:
             return "0" * (1 + nbit_expo + nbit_frac)
         else:
@@ -81,10 +80,12 @@ class Encode:
         r"""Convert float into binary string list."""
         data = np.reshape(np.array(data), [-1])
         return [self.flt2bin_one(d, nbit_expo, nbit_frac) for d in data]
-    
+
     def flt2bin_one_ieee(self, num):
         # float32
-        return ''.join(bin(c).replace('0b', '').rjust(8, '0') for c in struct.pack('!f', num))
+        return "".join(
+            bin(c).replace("0b", "").rjust(8, "0") for c in struct.pack("!f", num)
+        )
 
     def flt2bin_ieee(self, data):
         # float32

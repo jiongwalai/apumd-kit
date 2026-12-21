@@ -643,7 +643,7 @@ void DeepSpinTF::init(const std::string& model,
   get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
   options.config.set_inter_op_parallelism_threads(num_inter_nthreads);
   options.config.set_intra_op_parallelism_threads(num_intra_nthreads);
-  deepmd::load_op_library();
+  deepmd::load_op_library(deepmd::DPBackend::TensorFlow);
 
   if (file_content.size() == 0) {
     check_status(ReadBinaryProto(Env::Default(), model, graph_def));
@@ -1232,9 +1232,8 @@ void DeepSpinTF::extend(int& extend_inum,
                         const int nghost,
                         const std::vector<VALUETYPE>& spin,
                         const int numb_types,
-                        const int numb_types_spin) {
-  const int nframes =
-      spin_frame_count(atype.size(), dcoord.size(), spin.size());
+                        const int numb_types_spin,
+                        const int nframes) {
   const SpinLayout layout(atype, nghost, numb_types_spin, true);
   extend_inum = layout.nloc;
   extend_nghost = layout.nall - layout.nloc;
@@ -1268,7 +1267,8 @@ template void DeepSpinTF::extend<double>(
     const int nghost,
     const std::vector<double>& spin,
     const int numb_types,
-    const int numb_types_spin);
+    const int numb_types_spin,
+    const int nframes);
 
 template void DeepSpinTF::extend<float>(
     int& extend_inum,
@@ -1287,16 +1287,16 @@ template void DeepSpinTF::extend<float>(
     const int nghost,
     const std::vector<float>& spin,
     const int numb_types,
-    const int numb_types_spin);
+    const int numb_types_spin,
+    const int nframes);
 
 template <typename VALUETYPE>
 void DeepSpinTF::extend_nlist(std::vector<VALUETYPE>& extend_dcoord,
                               std::vector<int>& extend_atype,
                               const std::vector<VALUETYPE>& dcoord_,
                               const std::vector<VALUETYPE>& dspin_,
-                              const std::vector<int>& datype_) {
-  const int nframes =
-      spin_frame_count(datype_.size(), dcoord_.size(), dspin_.size());
+                              const std::vector<int>& datype_,
+                              const int nframes) {
   const SpinLayout layout(datype_, 0, ntypes_spin, false);
   extend_coordinates(extend_dcoord, extend_atype, dcoord_, dspin_, datype_,
                      layout, ntypes - ntypes_spin, nframes, spin_norm,
@@ -1308,11 +1308,13 @@ template void DeepSpinTF::extend_nlist<double>(
     std::vector<int>& extend_atype,
     const std::vector<double>& dcoord_,
     const std::vector<double>& dspin_,
-    const std::vector<int>& datype_);
+    const std::vector<int>& datype_,
+    const int nframes);
 
 template void DeepSpinTF::extend_nlist<float>(std::vector<float>& extend_dcoord,
                                               std::vector<int>& extend_atype,
                                               const std::vector<float>& dcoord_,
                                               const std::vector<float>& dspin_,
-                                              const std::vector<int>& datype_);
+                                              const std::vector<int>& datype_,
+                                              const int nframes);
 #endif

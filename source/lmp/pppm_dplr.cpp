@@ -36,14 +36,22 @@ enum { FORWARD_IK, FORWARD_AD, FORWARD_IK_PERATOM, FORWARD_AD_PERATOM };
 
 #if LAMMPS_VERSION_NUMBER < 20181109
 // See lammps/lammps#1165
-PPPMDPLR::PPPMDPLR(LAMMPS *lmp, int narg, char **arg)
+PPPMDPLR::PPPMDPLR(LAMMPS* lmp, int narg, char** arg)
     : PPPM(lmp, narg, arg)
 #else
-PPPMDPLR::PPPMDPLR(LAMMPS *lmp)
+PPPMDPLR::PPPMDPLR(LAMMPS* lmp)
     : PPPM(lmp)
 #endif
 {
   triclinic_support = 1;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void PPPMDPLR::clear_fele() {
+  int nlocal = atom->nlocal;
+  fele.resize(static_cast<size_t>(nlocal) * 3);
+  fill(fele.begin(), fele.end(), 0.0);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -57,10 +65,8 @@ void PPPMDPLR::init() {
 
   PPPM::init();
 
-  int nlocal = atom->nlocal;
   // cout << " ninit pppm/dplr ---------------------- " << nlocal << endl;
-  fele.resize(static_cast<size_t>(nlocal) * 3);
-  fill(fele.begin(), fele.end(), 0.0);
+  clear_fele();
 }
 
 /* ----------------------------------------------------------------------
@@ -89,6 +95,7 @@ void PPPMDPLR::compute(int eflag, int vflag) {
   // return if there are no charges
 
   if (qsqsum == 0.0) {
+    clear_fele();
     return;
   }
 
@@ -143,7 +150,7 @@ void PPPMDPLR::compute(int eflag, int vflag) {
 
   if (differentiation_flag == 1)
 #if LAMMPS_VERSION_NUMBER >= 20221222
-    gc->reverse_comm(Grid3d::KSPACE, this, REVERSE_RHO, 1, sizeof(FFT_SCALAR),
+    gc->forward_comm(Grid3d::KSPACE, this, FORWARD_AD, 1, sizeof(FFT_SCALAR),
                      gc_buf1, gc_buf2, MPI_FFT_SCALAR);
 #elif LAMMPS_VERSION_NUMBER >= 20210831 && LAMMPS_VERSION_NUMBER < 20221222
     gc->forward_comm(GridComm::KSPACE, this, 1, sizeof(FFT_SCALAR), FORWARD_AD,
@@ -232,7 +239,7 @@ void PPPMDPLR::compute(int eflag, int vflag) {
   // ntotal accounts for TIP4P tallying eatom/vatom for ghost atoms
 
   if (evflag_atom) {
-    double *q = atom->q;
+    double* q = atom->q;
     int nlocal = atom->nlocal;
     int ntotal = nlocal;
     if (tip4pflag) {
@@ -288,16 +295,15 @@ void PPPMDPLR::fieldforce_ik() {
   // (mx,my,mz) = global coords of moving stencil pt
   // ek = 3 components of E-field on particle
 
-  double *q = atom->q;
-  double **x = atom->x;
+  double* q = atom->q;
+  double** x = atom->x;
   // double **f = atom->f;
 
   int nlocal = atom->nlocal;
   int nghost = atom->nghost;
   int nall = nlocal + nghost;
 
-  fele.resize(static_cast<size_t>(nlocal) * 3);
-  fill(fele.begin(), fele.end(), 0.0);
+  clear_fele();
 
   for (i = 0; i < nlocal; i++) {
     nx = part2grid[i][0];
@@ -347,7 +353,7 @@ void PPPMDPLR::fieldforce_ad() {
   FFT_SCALAR ekx, eky, ekz;
   double s1, s2, s3;
   double sf = 0.0;
-  double *prd;
+  double* prd;
 
   prd = domain->prd;
   double xprd = prd[0];
@@ -364,16 +370,15 @@ void PPPMDPLR::fieldforce_ad() {
   // (mx,my,mz) = global coords of moving stencil pt
   // ek = 3 components of E-field on particle
 
-  double *q = atom->q;
-  double **x = atom->x;
+  double* q = atom->q;
+  double** x = atom->x;
   // double **f = atom->f;
 
   int nlocal = atom->nlocal;
   int nghost = atom->nghost;
   int nall = nlocal + nghost;
 
-  fele.resize(static_cast<size_t>(nlocal) * 3);
-  fill(fele.begin(), fele.end(), 0.0);
+  clear_fele();
 
   for (i = 0; i < nlocal; i++) {
     nx = part2grid[i][0];

@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import warnings
 from typing import (
-    Optional,
+    TYPE_CHECKING,
+    Any,
 )
 
 import numpy as np
 
+from deepmd.env import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 from deepmd.tf.common import (
     cast_precision,
     get_activation_func,
@@ -44,6 +48,11 @@ from deepmd.utils.data import (
 from deepmd.utils.version import (
     check_version_compatibility,
 )
+
+if TYPE_CHECKING:
+    from deepmd.tf.utils.learning_rate import (
+        LearningRateExp,
+    )
 
 
 @Fitting.register("polar")
@@ -93,6 +102,10 @@ class PolarFittingSeA(Fitting):
     default_fparam: list[float], optional
         The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
         this value will be used as the default value for the frame parameter in the fitting net.
+    trainable : list[bool], Optional
+        If the weights of fitting net are trainable.
+        Suppose that we have :math:`N_l` hidden layers in the fitting net,
+        this list is of length :math:`N_l + 1`, specifying if the hidden layers and the output layer are trainable.
     """
 
     def __init__(
@@ -105,19 +118,20 @@ class PolarFittingSeA(Fitting):
         numb_fparam: int = 0,
         numb_aparam: int = 0,
         dim_case_embd: int = 0,
-        sel_type: Optional[list[int]] = None,
+        sel_type: list[int] | None = None,
         fit_diag: bool = True,
-        scale: Optional[list[float]] = None,
+        scale: list[float] | None = None,
         shift_diag: bool = True,  # YWolfeee: will support the user to decide whether to use this function
         # diag_shift : list[float] = None, YWolfeee: will not support the user to assign a shift
-        seed: Optional[int] = None,
+        seed: int | None = None,
         activation_function: str = "tanh",
         precision: str = "default",
         uniform_seed: bool = False,
         mixed_types: bool = False,
-        type_map: Optional[list[str]] = None,  # to be compat with input
-        default_fparam: Optional[list[float]] = None,  # to be compat with input
-        **kwargs,
+        type_map: list[str] | None = None,  # to be compat with input
+        default_fparam: list[float] | None = None,  # to be compat with input
+        trainable: list[bool] | None = None,
+        **kwargs: Any,
     ) -> None:
         """Constructor."""
         self.ntypes = ntypes
@@ -189,6 +203,15 @@ class PolarFittingSeA(Fitting):
         self.aparam_avg = None
         self.aparam_std = None
         self.aparam_inv_std = None
+        if trainable is None:
+            self.trainable = [True for _ in range(len(self.n_neuron) + 1)]
+        elif isinstance(trainable, bool):
+            self.trainable = [trainable] * (len(self.n_neuron) + 1)
+        else:
+            self.trainable = trainable
+        assert len(self.trainable) == len(self.n_neuron) + 1, (
+            "length of trainable should be that of n_neuron + 1"
+        )
 
     def get_sel_type(self) -> list[int]:
         """Get selected atom types."""
@@ -198,7 +221,7 @@ class PolarFittingSeA(Fitting):
         """Get the output size. Should be 9."""
         return 9
 
-    def compute_output_stats(self, all_stat) -> None:
+    def compute_output_stats(self, all_stat: dict) -> None:
         """Compute the output statistics.
 
         Parameters
@@ -292,7 +315,15 @@ class PolarFittingSeA(Fitting):
                 )
 
     @cast_precision
-    def _build_lower(self, start_index, natoms, inputs, rot_mat, suffix="", reuse=None):
+    def _build_lower(
+        self,
+        start_index: int,
+        natoms: int,
+        inputs: tf.Tensor,
+        rot_mat: tf.Tensor,
+        suffix: str = "",
+        reuse: bool | None = None,
+    ) -> tf.Tensor:
         # cut-out inputs
         inputs_i = tf.slice(
             inputs, [0, start_index * self.dim_descrpt], [-1, natoms * self.dim_descrpt]
@@ -305,7 +336,7 @@ class PolarFittingSeA(Fitting):
         )
         rot_mat_i = tf.reshape(rot_mat_i, [-1, self.dim_rot_mat_1, 3])
         layer = inputs_i
-        for ii in range(0, len(self.n_neuron)):
+        for ii in range(len(self.n_neuron)):
             if ii >= 1 and self.n_neuron[ii] == self.n_neuron[ii - 1]:
                 layer += one_layer(
                     layer,
@@ -319,6 +350,7 @@ class PolarFittingSeA(Fitting):
                     uniform_seed=self.uniform_seed,
                     initial_variables=self.fitting_net_variables,
                     mixed_prec=self.mixed_prec,
+                    trainable=self.trainable[ii],
                 )
             else:
                 layer = one_layer(
@@ -332,6 +364,7 @@ class PolarFittingSeA(Fitting):
                     uniform_seed=self.uniform_seed,
                     initial_variables=self.fitting_net_variables,
                     mixed_prec=self.mixed_prec,
+                    trainable=self.trainable[ii],
                 )
             if (not self.uniform_seed) and (self.seed is not None):
                 self.seed += self.seed_shift
@@ -354,6 +387,7 @@ class PolarFittingSeA(Fitting):
                 initial_variables=self.fitting_net_variables,
                 mixed_prec=self.mixed_prec,
                 final_layer=True,
+                trainable=self.trainable[-1],
             )
             if (not self.uniform_seed) and (self.seed is not None):
                 self.seed += self.seed_shift
@@ -405,10 +439,10 @@ class PolarFittingSeA(Fitting):
         input_d: tf.Tensor,
         rot_mat: tf.Tensor,
         natoms: tf.Tensor,
-        input_dict: Optional[dict] = None,
-        reuse: Optional[bool] = None,
+        input_dict: dict | None = None,
+        reuse: bool | None = None,
         suffix: str = "",
-    ):
+    ) -> tf.Tensor:
         """Build the computational graph for fitting net.
 
         Parameters
@@ -436,8 +470,8 @@ class PolarFittingSeA(Fitting):
         """
         if input_dict is None:
             input_dict = {}
-        type_embedding = input_dict.get("type_embedding", None)
-        atype = input_dict.get("atype", None)
+        type_embedding = input_dict.get("type_embedding")
+        atype = input_dict.get("atype")
         nframes = input_dict.get("nframes")
         start_index = 0
 
@@ -587,7 +621,7 @@ class PolarFittingSeA(Fitting):
                     stacklevel=2,
                 )
 
-    def enable_mixed_precision(self, mixed_prec: Optional[dict] = None) -> None:
+    def enable_mixed_precision(self, mixed_prec: dict | None = None) -> None:
         """Receive the mixed precision setting.
 
         Parameters
@@ -598,7 +632,7 @@ class PolarFittingSeA(Fitting):
         self.mixed_prec = mixed_prec
         self.fitting_precision = get_precision(mixed_prec["output_prec"])
 
-    def get_loss(self, loss: dict, lr) -> Loss:
+    def get_loss(self, loss: dict, lr: "LearningRateExp") -> Loss:
         """Get the loss function."""
         return TensorLoss(
             loss,
@@ -619,12 +653,11 @@ class PolarFittingSeA(Fitting):
         data = {
             "@class": "Fitting",
             "type": "polar",
-            "@version": 5,
+            "@version": 6,
             "ntypes": self.ntypes,
             "dim_descrpt": self.dim_descrpt,
             "embedding_width": self.dim_rot_mat_1,
             "mixed_types": self.mixed_types,
-            "dim_out": 3,
             "neuron": self.n_neuron,
             "resnet_dt": self.resnet_dt,
             "numb_fparam": self.numb_fparam,
@@ -635,7 +668,6 @@ class PolarFittingSeA(Fitting):
             "precision": self.fitting_precision.name,
             "exclude_types": [],
             "fit_diag": self.fit_diag,
-            "scale": list(self.scale),
             "shift_diag": self.shift_diag,
             "nets": self.serialize_network(
                 ntypes=self.ntypes,
@@ -646,6 +678,7 @@ class PolarFittingSeA(Fitting):
                 activation_function=self.activation_function_name,
                 resnet_dt=self.resnet_dt,
                 variables=self.fitting_net_variables,
+                trainable=self.trainable,
                 suffix=suffix,
             ),
             "@variables": {
@@ -656,13 +689,24 @@ class PolarFittingSeA(Fitting):
                 "case_embd": None,
                 "scale": self.scale.reshape(-1, 1),
                 "constant_matrix": self.constant_matrix.reshape(-1),
+                "bias_atom_e": np.zeros(
+                    (self.ntypes, self.dim_rot_mat_1), dtype=GLOBAL_NP_FLOAT_PRECISION
+                ),
             },
             "type_map": self.type_map,
+            "var_name": "polar",
+            "rcond": None,
+            "tot_ener_zero": False,
+            "trainable": self.trainable,
+            "vacuum_ref": False,
+            "layer_name": None,
+            "use_aparam_as_mask": False,
+            "spin": None,
         }
         return data
 
     @classmethod
-    def deserialize(cls, data: dict, suffix: str):
+    def deserialize(cls, data: dict, suffix: str) -> "PolarFittingSeA":
         """Deserialize the model.
 
         Parameters
@@ -676,9 +720,12 @@ class PolarFittingSeA(Fitting):
             The deserialized model
         """
         data = data.copy()
-        check_version_compatibility(
-            data.pop("@version", 1), 5, 1
-        )  # to allow PT version.
+        version = data.pop("@version", 1)
+        check_version_compatibility(version, 6, 1)  # to allow PT version.
+        if version >= 6 and data.pop("vacuum_ref"):
+            raise NotImplementedError(
+                "vacuum_ref is not supported by the TensorFlow backend"
+            )
         fitting = cls(**data)
         fitting.fitting_net_variables = cls.deserialize_network(
             data["nets"],
@@ -721,11 +768,11 @@ class GlobalPolarFittingSeA:
         descrpt: tf.Tensor,
         neuron: list[int] = [120, 120, 120],
         resnet_dt: bool = True,
-        sel_type: Optional[list[int]] = None,
+        sel_type: list[int] | None = None,
         fit_diag: bool = True,
-        scale: Optional[list[float]] = None,
-        diag_shift: Optional[list[float]] = None,
-        seed: Optional[int] = None,
+        scale: list[float] | None = None,
+        diag_shift: list[float] | None = None,
+        seed: int | None = None,
         activation_function: str = "tanh",
         precision: str = "default",
     ) -> None:
@@ -757,12 +804,12 @@ class GlobalPolarFittingSeA:
 
     def build(
         self,
-        input_d,
-        rot_mat,
-        natoms,
-        input_dict: Optional[dict] = None,
-        reuse=None,
-        suffix="",
+        input_d: tf.Tensor,
+        rot_mat: tf.Tensor,
+        natoms: tf.Tensor,
+        input_dict: dict | None = None,
+        reuse: bool | None = None,
+        suffix: str = "",
     ) -> tf.Tensor:
         """Build the computational graph for fitting net.
 
@@ -820,7 +867,7 @@ class GlobalPolarFittingSeA:
             graph=graph, graph_def=graph_def, suffix=suffix
         )
 
-    def enable_mixed_precision(self, mixed_prec: Optional[dict] = None) -> None:
+    def enable_mixed_precision(self, mixed_prec: dict | None = None) -> None:
         """Receive the mixed precision setting.
 
         Parameters
@@ -830,14 +877,14 @@ class GlobalPolarFittingSeA:
         """
         self.polar_fitting.enable_mixed_precision(mixed_prec)
 
-    def get_loss(self, loss: dict, lr) -> Loss:
+    def get_loss(self, loss: dict, lr: "LearningRateExp") -> Loss:
         """Get the loss function.
 
         Parameters
         ----------
         loss : dict
             the loss dict
-        lr : LearningRateExp
+        lr : LearningRateSchedule
             the learning rate
 
         Returns

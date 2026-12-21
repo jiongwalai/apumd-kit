@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+from typing import (
+    Any,
+)
 
 import numpy as np
 
@@ -14,13 +17,15 @@ from deepmd.tf.utils.graph import (
 log = logging.getLogger(__name__)
 
 
-def get_type_embedding(self, graph):
+def get_type_embedding(self: Any, graph: tf.Graph) -> np.ndarray:
     type_embedding = get_tensor_by_name_from_graph(graph, "t_typeebd")
     type_embedding = type_embedding.astype(self.filter_np_precision)
     return type_embedding
 
 
-def get_two_side_type_embedding(self, graph, suffix=""):
+def get_two_side_type_embedding(
+    self: Any, graph: tf.Graph, suffix: str = ""
+) -> np.ndarray:
     type_embedding = get_tensor_by_name_from_graph(graph, f"t_typeebd{suffix}")
     type_embedding = type_embedding.astype(self.filter_np_precision)
     type_embedding_shape = type_embedding.shape
@@ -43,8 +48,12 @@ def get_two_side_type_embedding(self, graph, suffix=""):
 
 
 def get_extra_side_embedding_net_variable(
-    self, graph_def, type_side_suffix, varialbe_name, suffix
-):
+    self: Any,
+    graph_def: tf.GraphDef,
+    type_side_suffix: str,
+    varialbe_name: str,
+    suffix: str,
+) -> dict[str, Any]:
     ret = {}
     for i in range(1, self.layer_size + 1):
         target = get_pattern_nodes_from_graph_def(
@@ -56,40 +65,20 @@ def get_extra_side_embedding_net_variable(
     return ret
 
 
-def _layer_0(self, x, w, b):
-    return self.filter_activation_fn(tf.matmul(x, w) + b)
-
-
-def _layer_1(self, x, w, b):
-    # fix the bug for compressedd_model with se_atten descriptor
-    return self.filter_activation_fn(tf.matmul(x, w) + b) + x
-
-def _layer_2(self, x, w, b):
-    # fix the bug for compressedd_model with se_atten descriptor
-    t = tf.concat([x, x], axis=1)
-    return self.filter_activation_fn(tf.matmul(x, w) + b) + t
-
-
-def make_data(self, xx):
+def make_data(self: Any, xx: np.ndarray) -> np.ndarray:
+    """Replay a frozen stripped type-embedding network."""
     with tf.Session() as sess:
+        yy = tf.convert_to_tensor(xx)
         for layer in range(self.layer_size):
-            # fix the bug for compressedd_model with se_atten descriptor
-            w = self.matrix["layer_" + str(layer + 1)]
-            b = self.bias["layer_" + str(layer + 1)]
-            if layer == 0:
-                if xx.shape[1] == self.filter_neuron[0]:
-                    yy = _layer_1(self, xx, w, b)
-                elif xx.shape[1]*2 == self.filter_neuron[0]:
-                    yy = _layer_2(self, xx, w, b)
-                else:
-                    yy = _layer_0(self, xx, w, b)
-            else:
-                if self.filter_neuron[layer-1] == self.filter_neuron[layer]:
-                    zz = _layer_1(self, yy, w, b)
-                elif self.filter_neuron[layer-1]*2 == self.filter_neuron[layer]:
-                    zz = _layer_2(self, yy, w, b)
-                else:
-                    zz = _layer_0(self, yy, w, b)
-                yy = zz
-        vv = sess.run(zz)
+            matrix = tf.convert_to_tensor(self.matrix[f"layer_{layer + 1}"])
+            bias = tf.convert_to_tensor(self.bias[f"layer_{layer + 1}"])
+            hidden = self.filter_activation_fn(tf.matmul(yy, matrix) + bias)
+            input_width = int(yy.shape[1])
+            output_width = int(matrix.shape[1])
+            if output_width == input_width:
+                hidden = hidden + yy
+            elif output_width == input_width * 2:
+                hidden = hidden + tf.concat([yy, yy], axis=1)
+            yy = hidden
+        vv = sess.run(yy)
     return vv

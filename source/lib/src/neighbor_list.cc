@@ -3,8 +3,10 @@
 
 #include <iostream>
 #include <limits>
+#include <string>
 
 #include "device.h"
+#include "errors.h"
 
 enum {
   MAX_WARN_IDX_OUT_OF_BOUND = 10,
@@ -873,23 +875,33 @@ int deepmd::build_nlist_cpu(InputNlist& nlist,
                             const int& nloc,
                             const int& nall,
                             const int& mem_size_,
-                            const float& rcut) {
+                            const float& rcut,
+                            const int& nframes,
+                            const int* type) {
   const int mem_size = mem_size_;
   *max_list_size = 0;
-  nlist.inum = nloc;
+  nlist.inum = nframes * nloc;
   const FPTYPE rcut2 = static_cast<FPTYPE>(rcut) * rcut;
   std::vector<int> jlist;
   jlist.reserve(mem_size);
   for (int ii = 0; ii < nlist.inum; ++ii) {
-    nlist.ilist[ii] = ii;
+    const int atom_idx = ii % nloc;
+    const int frame_idx = ii / nloc;
+    const int frame_offset = frame_idx * nall;
+    nlist.ilist[ii] = atom_idx;
     jlist.clear();
     for (int jj = 0; jj < nall; ++jj) {
-      if (jj == ii) {
+      if (jj == atom_idx) {
+        continue;
+      }
+      if (type != nullptr &&
+          (type[frame_offset + atom_idx] < 0 || type[frame_offset + jj] < 0)) {
         continue;
       }
       FPTYPE diff[3];
       for (int dd = 0; dd < 3; ++dd) {
-        diff[dd] = c_cpy[ii * 3 + dd] - c_cpy[jj * 3 + dd];
+        diff[dd] = c_cpy[(frame_offset + atom_idx) * 3 + dd] -
+                   c_cpy[(frame_offset + jj) * 3 + dd];
       }
       FPTYPE diff2 = deepmd::dot3(diff, diff);
       if (diff2 < rcut2) {
@@ -959,7 +971,9 @@ template int deepmd::build_nlist_cpu<double>(InputNlist& nlist,
                                              const int& nloc,
                                              const int& nall,
                                              const int& mem_size,
-                                             const float& rcut);
+                                             const float& rcut,
+                                             const int& nframes,
+                                             const int* type);
 
 template int deepmd::build_nlist_cpu<float>(InputNlist& nlist,
                                             int* max_list_size,
@@ -967,13 +981,35 @@ template int deepmd::build_nlist_cpu<float>(InputNlist& nlist,
                                             const int& nloc,
                                             const int& nall,
                                             const int& mem_size,
-                                            const float& rcut);
+                                            const float& rcut,
+                                            const int& nframes,
+                                            const int* type);
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+int deepmd::validate_nlist_gpu_capacity(const InputNlist& nlist,
+                                        const int row_capacity) {
+  int max_numneigh = 0;
+  for (int ii = 0; ii < nlist.inum; ++ii) {
+    const int row_size = nlist.numneigh[ii];
+    if (row_size > row_capacity) {
+      throw deepmd::deepmd_exception_nlist_capacity(
+          "Neighbor list row " + std::to_string(ii) + " contains " +
+          std::to_string(row_size) +
+          " neighbors, exceeding the allocated GPU row capacity " +
+          std::to_string(row_capacity));
+    }
+    max_numneigh = std::max(max_numneigh, row_size);
+  }
+  return max_numneigh;
+}
+
 void deepmd::convert_nlist_gpu_device(InputNlist& gpu_nlist,
                                       InputNlist& cpu_nlist,
                                       int*& gpu_memory,
                                       const int& max_nbor_size) {
+  // Validate all rows before mutating gpu_nlist or starting device work.  This
+  // also keeps an invalid input from leaving partially allocated GPU state.
+  validate_nlist_gpu_capacity(cpu_nlist, max_nbor_size);
   const int inum = cpu_nlist.inum;
   gpu_nlist.inum = inum;
   malloc_device_memory(gpu_nlist.ilist, inum);

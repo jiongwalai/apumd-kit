@@ -2,8 +2,6 @@
 from typing import (
     TYPE_CHECKING,
     Any,
-    Optional,
-    Union,
 )
 
 from deepmd.dpmodel.common import (
@@ -24,6 +22,12 @@ from deepmd.utils.version import (
 
 @InvarFitting.register("ener")
 class EnergyFittingNet(InvarFitting):
+    # Compose rather than replace the base documentation so AutoAPI/numpydoc
+    # retains the fitting equations and complete Parameters section.
+    __doc__ = r"""Fit scalar atomic energies :math:`E_i=F_\theta(\mathcal D_i)`.
+
+        """ + (InvarFitting.__doc__ or "")
+
     def __init__(
         self,
         ntypes: int,
@@ -33,20 +37,22 @@ class EnergyFittingNet(InvarFitting):
         numb_fparam: int = 0,
         numb_aparam: int = 0,
         dim_case_embd: int = 0,
-        rcond: Optional[float] = None,
+        rcond: float | None = None,
         tot_ener_zero: bool = False,
-        trainable: Optional[list[bool]] = None,
-        atom_ener: Optional[list[float]] = None,
+        trainable: list[bool] | None = None,
+        atom_ener: list[float] | None = None,
+        vacuum_ref: bool = False,
         activation_function: str = "tanh",
         precision: str = DEFAULT_PRECISION,
-        layer_name: Optional[list[Optional[str]]] = None,
+        layer_name: list[str | None] | None = None,
         use_aparam_as_mask: bool = False,
         spin: Any = None,
         mixed_types: bool = False,
         exclude_types: list[int] = [],
-        type_map: Optional[list[str]] = None,
-        seed: Optional[Union[int, list[int]]] = None,
-        default_fparam: Optional[list] = None,
+        type_map: list[str] | None = None,
+        seed: int | list[int] | None = None,
+        default_fparam: list | None = None,
+        moe: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             var_name="energy",
@@ -62,6 +68,7 @@ class EnergyFittingNet(InvarFitting):
             tot_ener_zero=tot_ener_zero,
             trainable=trainable,
             atom_ener=atom_ener,
+            vacuum_ref=vacuum_ref,
             activation_function=activation_function,
             precision=precision,
             layer_name=layer_name,
@@ -72,12 +79,13 @@ class EnergyFittingNet(InvarFitting):
             type_map=type_map,
             seed=seed,
             default_fparam=default_fparam,
+            moe=moe,
         )
 
     @classmethod
     def deserialize(cls, data: dict) -> "GeneralFitting":
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 4, 1)
+        check_version_compatibility(data.pop("@version", 1), 5, 1)
         data.pop("var_name")
         data.pop("dim_out")
         return super().deserialize(data)

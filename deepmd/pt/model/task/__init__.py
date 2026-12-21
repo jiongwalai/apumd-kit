@@ -2,8 +2,8 @@
 from .base_fitting import (
     BaseFitting,
 )
-from .denoise import (
-    DenoiseNet,
+from .density import (
+    DensityFittingNet,
 )
 from .dipole import (
     DipoleFittingNet,
@@ -21,22 +21,26 @@ from .fitting import (
 from .polarizability import (
     PolarFittingNet,
 )
+from .population import (
+    PopulationFittingNet,
+)
 from .property import (
     PropertyFittingNet,
 )
-from .type_predict import (
-    TypePredictNet,
+from .sezm_ener import (
+    SeZMEnergyFittingNet,
 )
 
 __all__ = [
     "BaseFitting",
     "DOSFittingNet",
-    "DenoiseNet",
+    "DensityFittingNet",
     "DipoleFittingNet",
     "EnergyFittingNet",
     "EnergyFittingNetDirect",
     "Fitting",
     "PolarFittingNet",
+    "PopulationFittingNet",
     "PropertyFittingNet",
-    "TypePredictNet",
+    "SeZMEnergyFittingNet",
 ]

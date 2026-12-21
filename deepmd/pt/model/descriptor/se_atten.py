@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
-    Callable,
-    Optional,
-    Union,
 )
 
 import torch
@@ -20,6 +20,17 @@ from deepmd.pt.model.descriptor.env_mat import (
     prod_env_mat,
     prod_env_mat_apumd_quantize_pt,
 )
+from deepmd.pt.apumd.descriptor.se_atten import (
+    descrpt2r4_pt,
+    filter_GR2D_pt,
+    filter_lower_R42GR_pt,
+    mask_quantized_neighbors,
+    quantized_nlist,
+    snapshot_descriptor_tables,
+)
+from deepmd.pt.apumd.utils.config import (
+    apumd_cfg,
+)
 from deepmd.pt.model.network.layernorm import (
     LayerNorm,
 )
@@ -27,6 +38,9 @@ from deepmd.pt.model.network.mlp import (
     EmbeddingNet,
     MLPLayer,
     NetworkCollection,
+)
+from deepmd.pt.model.network.network import (
+    TypeEmbedNet,
 )
 from deepmd.pt.utils import (
     env,
@@ -41,6 +55,18 @@ from deepmd.pt.utils.env_mat_stat import (
 from deepmd.pt.utils.exclude_mask import (
     PairExcludeMask,
 )
+from deepmd.pt.utils.utils import (
+    get_generator,
+)
+from deepmd.pt_expt.kernels.triton.dpa1.activation import (
+    ACT_CODES,
+)
+from deepmd.pt_expt.kernels.triton.dpa1.se_conv import (
+    se_atten_conv,
+)
+from deepmd.pt_expt.kernels.utils import (
+    triton_infer_level,
+)
 from deepmd.utils.env_mat_stat import (
     StatItem,
 )
@@ -49,14 +75,6 @@ from deepmd.utils.path import (
 )
 from deepmd.utils.version import (
     check_version_compatibility,
-)
-from deepmd.pt.apumd.utils.config import (
-    apumd_cfg,
-)
-from deepmd.pt.apumd.descriptor.se_atten import (
-    descrpt2r4_pt,
-    filter_GR2D_pt,
-    filter_lower_R42GR_pt,
 )
 
 if not hasattr(torch.ops.deepmd, "tabulate_fusion_se_atten"):
@@ -79,13 +97,175 @@ if not hasattr(torch.ops.deepmd, "tabulate_fusion_se_atten"):
     torch.ops.deepmd.tabulate_fusion_se_atten = tabulate_fusion_se_atten
 
 
+_DEGREE_GAIN_INIT_STD = 0.1
+
+
+def _safe_direction(
+    diff: torch.Tensor,
+    protection: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scale displacements by the protected distance denominator.
+
+    Parameters
+    ----------
+    diff
+        Neighbor displacement vectors with shape ``(..., 3)``.
+    protection
+        Distance protection added to the denominator.
+
+    Returns
+    -------
+    torch.Tensor
+        Protected displacement coordinates with shape ``(..., 3)``.
+    torch.Tensor
+        Unprotected distances with shape ``(..., 1)``.
+    torch.Tensor
+        Nonzero-distance mask with shape ``(..., 1)``.
+    """
+    distance_squared = torch.sum(diff * diff, dim=-1, keepdim=True)
+    direction_mask = distance_squared > 0.0
+    safe_distance = torch.sqrt(
+        torch.where(
+            direction_mask,
+            distance_squared,
+            torch.ones_like(distance_squared),
+        )
+    )
+    denominator = torch.where(
+        direction_mask,
+        safe_distance + protection,
+        torch.ones_like(safe_distance),
+    )
+    return diff / denominator, safe_distance, direction_mask
+
+
+def _compute_angular_radial(
+    distance: torch.Tensor,
+    direction_mask: torch.Tensor,
+    switch: torch.Tensor,
+    stddev: torch.Tensor,
+    valid_mask: torch.Tensor,
+    protection: float,
+) -> torch.Tensor:
+    """Compute the zero-mean radial factor for non-scalar moments.
+
+    Non-scalar SO(3) components cannot carry an additive statistical mean. The
+    factor therefore applies the scalar environment standard deviation without
+    subtracting its mean, which keeps every angular component zero at the
+    cutoff.
+    """
+    basis_mask = valid_mask.unsqueeze(-1) & direction_mask
+    safe_distance = torch.where(
+        basis_mask,
+        distance + protection,
+        torch.ones_like(distance),
+    )
+    return switch / safe_distance / stddev * basis_mask.to(dtype=switch.dtype)
+
+
+def _build_moment_basis(
+    rr: torch.Tensor,
+    direction: torch.Tensor,
+    radial: torch.Tensor,
+    lmax: int,
+) -> torch.Tensor:
+    """Build the Cartesian moment basis through angular degree ``lmax``.
+
+    The first four rows preserve the existing scalar and vector environment
+    matrix exactly. Higher-degree rows are norm-normalized real spherical
+    harmonics in the ``m=-l,...,l`` order:
+
+    ``Y_l(u) @ Y_l(v) = P_l(u @ v)``.
+
+    Parameters
+    ----------
+    rr
+        Normalized environment matrix with shape ``(ncenter, nnei, 4)``.
+    direction
+        Protected displacement coordinates with shape
+        ``(ncenter, nnei, 3)``.
+    radial
+        Zero-mean normalized radial amplitude with shape
+        ``(ncenter, nnei, 1)``. Invalid and excluded neighbors are zero.
+    lmax
+        Maximum angular degree. Supported values are ``1`` through ``4``.
+
+    Returns
+    -------
+    torch.Tensor
+        Moment basis with shape ``(ncenter, nnei, (lmax + 1) ** 2)``.
+    """
+    if lmax == 1:
+        return rr
+
+    x, y, z = direction.unbind(dim=-1)
+    q = x * x + y * y + z * z
+    sqrt_three = 3.0**0.5
+    degree_two = torch.stack(
+        (
+            sqrt_three * x * y,
+            sqrt_three * y * z,
+            0.5 * (3.0 * z * z - q),
+            sqrt_three * x * z,
+            0.5 * sqrt_three * (x * x - y * y),
+        ),
+        dim=-1,
+    )
+    blocks = [rr, radial * degree_two]
+    if lmax >= 3:
+        degree_three = torch.stack(
+            (
+                (5.0 / 8.0) ** 0.5 * y * (3.0 * x * x - y * y),
+                15.0**0.5 * x * y * z,
+                (3.0 / 8.0) ** 0.5 * y * (5.0 * z * z - q),
+                0.5 * z * (5.0 * z * z - 3.0 * q),
+                (3.0 / 8.0) ** 0.5 * x * (5.0 * z * z - q),
+                0.5 * 15.0**0.5 * z * (x * x - y * y),
+                (5.0 / 8.0) ** 0.5 * x * (x * x - 3.0 * y * y),
+            ),
+            dim=-1,
+        )
+        blocks.append(radial * degree_three)
+    if lmax >= 4:
+        z2 = z * z
+        x2_minus_y2 = x * x - y * y
+        degree_four = torch.stack(
+            (
+                0.5 * 35.0**0.5 * x * y * x2_minus_y2,
+                0.25 * 70.0**0.5 * y * z * (3.0 * x * x - y * y),
+                0.5 * 5.0**0.5 * x * y * (7.0 * z2 - q),
+                0.25 * 10.0**0.5 * y * z * (7.0 * z2 - 3.0 * q),
+                0.125 * (35.0 * z2 * z2 - 30.0 * z2 * q + 3.0 * q * q),
+                0.25 * 10.0**0.5 * x * z * (7.0 * z2 - 3.0 * q),
+                0.25 * 5.0**0.5 * x2_minus_y2 * (7.0 * z2 - q),
+                0.25 * 70.0**0.5 * x * z * (x * x - 3.0 * y * y),
+                0.125 * 35.0**0.5 * (x**4 - 6.0 * x * x * y * y + y**4),
+            ),
+            dim=-1,
+        )
+        blocks.append(radial * degree_four)
+    return torch.cat(blocks, dim=-1)
+
+
+def _build_degree_weights(
+    raw_gain: torch.Tensor,
+    lmax: int,
+    reference: torch.Tensor,
+) -> torch.Tensor:
+    """Expand non-negative per-degree Gram weights to packed moment rows."""
+    blocks = [torch.ones(4, dtype=reference.dtype, device=reference.device)]
+    for degree in range(2, lmax + 1):
+        blocks.append(raw_gain[degree - 2].square().expand(2 * degree + 1))
+    return torch.cat(blocks)
+
+
 @DescriptorBlock.register("se_atten")
 class DescrptBlockSeAtten(DescriptorBlock):
     def __init__(
         self,
         rcut: float,
         rcut_smth: float,
-        sel: Union[list[int], int],
+        sel: list[int] | int,
         ntypes: int,
         neuron: list = [25, 50, 100],
         axis_neuron: int = 16,
@@ -101,16 +281,19 @@ class DescrptBlockSeAtten(DescriptorBlock):
         resnet_dt: bool = False,
         scaling_factor: float = 1.0,
         normalize: bool = True,
-        temperature: Optional[float] = None,
+        temperature: float | None = None,
         smooth: bool = True,
         type_one_side: bool = False,
         exclude_types: list[tuple[int, int]] = [],
         env_protection: float = 0.0,
         trainable_ln: bool = True,
-        ln_eps: Optional[float] = 1e-5,
-        seed: Optional[Union[int, list[int]]] = None,
-        type: Optional[str] = None,
+        ln_eps: float | None = 1e-5,
+        seed: int | list[int] | None = None,
+        type: str | None = None,
         trainable: bool = True,
+        lmax: int = 1,
+        apumd_enable: bool = False,
+        apumd_two_side_strip: bool = False,
     ) -> None:
         r"""Construct an embedding net of type `se_atten`.
 
@@ -129,6 +312,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
             Number of neurons in each hidden layers of the embedding net :math:`\mathcal{N}`
         axis_neuron : int
             Number of the axis neuron :math:`M_2` (number of columns of the sub-matrix of the embedding matrix)
+        lmax : int
+            Maximum angular degree of the aggregated moment basis. Supported
+            values are 1 through 4.
         tebd_dim : int
             Dimension of the type embedding
         tebd_input_mode : str
@@ -186,6 +372,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
         self.neuron = neuron
         self.filter_neuron = self.neuron
         self.axis_neuron = axis_neuron
+        if lmax not in (1, 2, 3, 4):
+            raise ValueError(f"`lmax` must be between 1 and 4, got {lmax}")
+        self.lmax = int(lmax)
         self.tebd_dim = tebd_dim
         self.tebd_input_mode = tebd_input_mode
         self.set_davg_zero = set_davg_zero
@@ -205,6 +394,23 @@ class DescrptBlockSeAtten(DescriptorBlock):
         self.env_protection = env_protection
         self.trainable_ln = trainable_ln
         self.seed = seed
+        if self.lmax > 1:
+            self.adam_degree_gain_raw = nn.Parameter(
+                torch.empty(
+                    self.lmax - 1,
+                    dtype=self.prec,
+                    device=env.DEVICE,
+                ),
+                requires_grad=trainable,
+            )
+            nn.init.normal_(
+                self.adam_degree_gain_raw,
+                mean=0.0,
+                std=_DEGREE_GAIN_INIT_STD,
+                generator=get_generator(child_seed(seed, 3)),
+            )
+        else:
+            self.register_parameter("adam_degree_gain_raw", None)
         #  to keep consistent with default value in this backends
         if ln_eps is None:
             ln_eps = 1e-5
@@ -245,12 +451,23 @@ class DescrptBlockSeAtten(DescriptorBlock):
         stddev = torch.ones(wanted_shape, dtype=self.prec, device=env.DEVICE)
         self.register_buffer("mean", mean)
         self.register_buffer("stddev", stddev)
-        self._apumd_enable: bool = bool(apumd_cfg.enable)
-        self._apumd_quantize_descriptor: bool = bool(
-            getattr(apumd_cfg, "quantize_descriptor", False)
+        # The APUMD-flavored build is persisted in the descriptor config
+        # (``apumd_enable``/``apumd_two_side_strip`` written by
+        # ``finalize_apumd_model``): fresh processes (DeepEval, pt compress,
+        # standalone mapt) rebuild from the saved model_params where the
+        # module-level ``apumd_cfg`` is disabled, and the rebuilt shapes must
+        # match the trained weights (gr2d_idx [m1*m2] vs [0], tebd_dim_input
+        # 16 vs 8). Only training may also request the legacy build defaults.
+        training_apumd = apumd_cfg.building_model
+        self._apumd_enable: bool = bool(apumd_enable) or training_apumd
+        self._apumd_quantize_descriptor: bool = (
+            training_apumd and apumd_cfg.quantize_descriptor
         )
-        self._apumd_force_two_side_strip = (
-            apumd_cfg.enable
+        self._apumd_tables = (
+            snapshot_descriptor_tables() if self._apumd_quantize_descriptor else None
+        )
+        self._apumd_force_two_side_strip = bool(apumd_two_side_strip) or (
+            training_apumd
             and apumd_cfg.version == 1
             and self.tebd_input_mode in ["strip"]
         )
@@ -314,14 +531,37 @@ class DescrptBlockSeAtten(DescriptorBlock):
             self.filter_layers_strip = filter_layers_strip
         self.stats = None
 
-        # add for compression
-        self.compress = False
+        self.tebd_compress = False
+        self.geo_compress = False
         self.is_sorted = False
+        # For geometric compression
         self.compress_info = nn.ParameterList(
             [nn.Parameter(torch.zeros(0, dtype=self.prec, device="cpu"))]
         )
         self.compress_data = nn.ParameterList(
             [nn.Parameter(torch.zeros(0, dtype=self.prec, device=env.DEVICE))]
+        )
+        # For type embedding compression
+        self.register_buffer(
+            "type_embd_data", torch.zeros(0, dtype=self.prec, device=env.DEVICE)
+        )
+
+        # Opt-in fused environment-convolution routing (inference only, gated by
+        # ``DP_TRITON_INFER``). The fused kernel folds the last embedding layer
+        # (its ``tanh`` activation, timestep and residual, doubling or identity),
+        # the type-pair gate (strip only), the smooth cutoff and the moment
+        # reduction into one node-parallel pass; the two embedding GEMMs stay on
+        # cuBLAS. It requires no attention layer and a last-layer activation the
+        # kernel inlines (``tanh`` or ``silu``, forward and backward); arbitrary
+        # channel widths are handled by masked padding inside the kernel. Both
+        # ``strip`` (type-pair gate) and ``concat`` (type feature folded into the
+        # embedding input, no gate) are supported. Any other configuration keeps
+        # the dense reference path.
+        self.use_triton_infer = triton_infer_level() >= 1
+        self.se_conv_eligible = (
+            self.tebd_input_mode in ("strip", "concat")
+            and self.attn_layer == 0
+            and self.filter_layers.networks[0].layers[-1].activate_name in ACT_CODES
         )
 
     def _load_from_state_dict(
@@ -420,8 +660,8 @@ class DescrptBlockSeAtten(DescriptorBlock):
 
     def compute_input_stats(
         self,
-        merged: Union[Callable[[], list[dict]], list[dict]],
-        path: Optional[DPPath] = None,
+        merged: Callable[[], list[dict]] | list[dict],
+        path: DPPath | None = None,
     ) -> None:
         """
         Compute the input statistics (e.g. mean and stddev) for the descriptors from packed data.
@@ -442,15 +682,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
         env_mat_stat = EnvMatStatSe(self)
         if path is not None:
             path = path / env_mat_stat.get_hash()
-        if path is None or not path.is_dir():
-            if callable(merged):
-                # only get data for once
-                sampled = merged()
-            else:
-                sampled = merged
-        else:
-            sampled = []
-        env_mat_stat.load_or_compute_stats(sampled, path)
+        env_mat_stat.load_or_compute_stats(merged, path)
         self.stats = env_mat_stat.stats
         mean, stddev = env_mat_stat()
         if not self.set_davg_zero:
@@ -474,7 +706,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
         exclude_types: list[tuple[int, int]] = [],
     ) -> None:
         self.exclude_types = exclude_types
-        self.is_sorted = len(self.exclude_types) == 0
+        # Pair exclusions do not prove that the input nlist has a contiguous
+        # padding suffix, which the GPU tabulation fast path requires.
+        self.is_sorted = False
         self.emask = PairExcludeMask(self.ntypes, exclude_types=exclude_types)
 
     def enable_compression(
@@ -498,73 +732,74 @@ class DescrptBlockSeAtten(DescriptorBlock):
             device="cpu",
         )
         self.compress_data[0] = table_data[net].to(device=env.DEVICE, dtype=self.prec)
-        self.compress = True
+        self.geo_compress = True
 
-    @torch.jit.unused
-    def _forward_apumd_quantize_descriptor(
-        self,
-        extended_coord: torch.Tensor,
-        nlist: torch.Tensor,
-        extended_atype: torch.Tensor,
-        nframes: int,
-        nloc: int,
-        nnei: int,
-        nb: int,
-    ) -> tuple[
-        torch.Tensor,
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-    ]:
-        """QNN quantize_descriptor path (uses apumd_cfg tables, not JIT-scriptable)."""
-        atype = extended_atype[:, :nloc]
-        dmatrix, diff, sw = prod_env_mat_apumd_quantize_pt(
-            extended_coord,
-            nlist,
-            atype,
-            self.rcut,
-            self.rcut_smth,
-            protection=self.env_protection,
-        )
-        dmatrix_q, recovered_switch = descrpt2r4_pt(dmatrix, atype)
-        dmatrix_q = dmatrix_q.view(-1, self.nnei, 4)
-        nlist_safe = torch.where(nlist == -1, 0, nlist)
-        nei_type = torch.gather(
-            extended_atype,
-            dim=1,
-            index=nlist_safe.reshape(nb, nloc * nnei),
-        ).reshape(nb, nloc, nnei)
-        nei_type = torch.where(nlist == -1, self.ntypes, nei_type)
-        gr = filter_lower_R42GR_pt(
-            dmatrix_q.reshape(-1, self.nnei * 4),
-            atype.reshape(-1),
-            nei_type.reshape(-1, self.nnei),
-            recovered_switch,
-        )
-        result, qmat = filter_GR2D_pt(gr)
-        return (
-            result.view(nframes, nloc, -1),
-            None,
-            dmatrix_q.view(nframes, nloc, self.nnei, 4)[..., 1:],
-            qmat.view(nframes, nloc, qmat.shape[1], 3),
-            sw,
-        )
+    def type_embedding_compression(self, type_embedding_net: TypeEmbedNet) -> None:
+        """Enable type embedding compression for strip mode.
+
+        Precomputes embedding network outputs for all type combinations:
+        - One-side: (ntypes+1) combinations (neighbor types only)
+        - Two-side: (ntypes+1)² combinations (neighbor x center type pairs)
+
+        Parameters
+        ----------
+        type_embedding_net : TypeEmbedNet
+            The type embedding network that provides get_full_embedding() method
+        """
+        if self.tebd_input_mode != "strip":
+            raise RuntimeError("Type embedding compression only works in strip mode")
+        if self.filter_layers_strip is None:
+            raise RuntimeError(
+                "filter_layers_strip must be initialized for type embedding compression"
+            )
+
+        with torch.no_grad():
+            # Get full type embedding: (ntypes+1) x tebd_dim
+            full_embd = type_embedding_net.get_full_embedding(env.DEVICE)
+            nt, t_dim = full_embd.shape
+
+            if self.type_one_side and not self._apumd_force_two_side_strip:
+                # One-side: only neighbor types, much simpler!
+                # Precompute for all (ntypes+1) neighbor types
+                embd_tensor = self.filter_layers_strip.networks[0](full_embd).detach()
+                if hasattr(self, "type_embd_data"):
+                    del self.type_embd_data
+                self.register_buffer("type_embd_data", embd_tensor)
+            else:
+                # Two-side: all (ntypes+1)² type pair combinations
+                # Create [neighbor, center] combinations
+                # for a fixed row i, all columns j have different neighbor types
+                embd_nei = full_embd.view(1, nt, t_dim).expand(nt, nt, t_dim)
+                # for a fixed row i, all columns j share the same center type i
+                embd_center = full_embd.view(nt, 1, t_dim).expand(nt, nt, t_dim)
+                two_side_embd = torch.cat([embd_nei, embd_center], dim=-1).reshape(
+                    -1, t_dim * 2
+                )
+                # Precompute for all type pairs
+                # Index formula: idx = center_type * nt + neighbor_type
+                embd_tensor = self.filter_layers_strip.networks[0](
+                    two_side_embd
+                ).detach()
+                if hasattr(self, "type_embd_data"):
+                    del self.type_embd_data
+                self.register_buffer("type_embd_data", embd_tensor)
+
+        self.tebd_compress = True
 
     def forward(
         self,
         nlist: torch.Tensor,
         extended_coord: torch.Tensor,
         extended_atype: torch.Tensor,
-        extended_atype_embd: Optional[torch.Tensor] = None,
-        mapping: Optional[torch.Tensor] = None,
-        type_embedding: Optional[torch.Tensor] = None,
+        extended_atype_embd: torch.Tensor | None = None,
+        mapping: torch.Tensor | None = None,
+        type_embedding: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
-        Optional[torch.Tensor],
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
     ]:
         """Compute the descriptor.
 
@@ -605,6 +840,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
         assert extended_atype_embd is not None
         nframes, nloc, nnei = nlist.shape
         atype = extended_atype[:, :nloc]
+        atype_for_env = atype.clamp_min(0)
         nb = nframes
         nall = extended_coord.view(nb, -1, 3).shape[1]
         if self._apumd_enable and self._apumd_quantize_descriptor:
@@ -620,12 +856,13 @@ class DescrptBlockSeAtten(DescriptorBlock):
         dmatrix, diff, sw = prod_env_mat(
             extended_coord,
             nlist,
-            atype,
+            atype_for_env,
             self.mean,
             self.stddev,
             self.rcut,
             self.rcut_smth,
             protection=self.env_protection,
+            training=self.training,
         )
         # nb x nloc x nnei
         exclude_mask = self.emask(nlist, extended_atype)
@@ -648,7 +885,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
             t_std = self.stddev.reshape(self.ntypes, -1, 4)
             avg_s = t_avg[:, 0, 0]
             std_s = t_std[:, 0, 0]
-            atype_flat = atype.reshape(-1)
+            atype_flat = atype_for_env.reshape(-1)
             avg_lookup = avg_s[atype_flat].reshape(-1, 1)
             std_lookup = std_s[atype_flat].reshape(-1, 1)
             recovered_r = s_raw * std_lookup + avg_lookup
@@ -665,7 +902,48 @@ class DescrptBlockSeAtten(DescriptorBlock):
         # nfnl x nnei x 4
         rr = dmatrix
         rr = rr * exclude_mask[:, :, None]
+        if self._apumd_enable:
+            # A vacant slot still contributes -mean/std at a real center.
+            # Converted TF models account for the entire slot separately.
+            valid = nlist_mask.view(-1, self.nnei, 1)
+            real = (atype >= 0).reshape(-1, 1, 1)
+            radial = valid & real if getattr(self, "_apumd_pad_slots", False) else real
+            rr = torch.cat(
+                (
+                    rr[..., :1].masked_fill(~radial, 0.0),
+                    rr[..., 1:].masked_fill(~(valid & real), 0.0),
+                ),
+                dim=-1,
+            )
         ss = rr[:, :, :1]
+        diff_flat = diff.view(nfnl, nnei, 3)
+        nlist_mask_flat = nlist_mask.view(nfnl, nnei)
+        moment_radial = rr[..., :1]
+        direction = diff_flat
+        if self.lmax > 1:
+            direction, distance, direction_mask = _safe_direction(
+                diff_flat,
+                self.env_protection,
+            )
+            radial_stddev = self.stddev[atype][..., :1].view(nfnl, nnei, 1)
+            moment_radial = _compute_angular_radial(
+                distance,
+                direction_mask,
+                sw.view(nfnl, nnei, 1),
+                radial_stddev,
+                nlist_mask_flat,
+                self.env_protection,
+            )
+        moment_basis = _build_moment_basis(
+            rr,
+            direction,
+            moment_radial,
+            self.lmax,
+        )
+        # Whether the pair representation ``g2`` is produced this pass. The
+        # compressed and fused strip paths form only the moment tensor and
+        # leave ``g2`` empty; the flag drives the return below.
+        g2_is_none = self.geo_compress
         if self.tebd_input_mode in ["concat"]:
             atype_tebd_ext = extended_atype_embd
             # nb x (nloc x nnei) x nt
@@ -673,7 +951,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
             # nb x (nloc x nnei) x nt
             atype_tebd_nlist = torch.gather(atype_tebd_ext, dim=1, index=index)  # j
             # nb x nloc x nnei x nt
-            atype_tebd_nlist = atype_tebd_nlist.reshape(nb, nloc, nnei, nt)
+            atype_tebd_nlist = atype_tebd_nlist.view(nb, nloc, nnei, nt)
 
             # nf x nloc x nt -> nf x nloc x nnei x nt
             atype_tebd = extended_atype_embd[:, :nloc, :]
@@ -687,16 +965,45 @@ class DescrptBlockSeAtten(DescriptorBlock):
             else:
                 # nfnl x nnei x (1 + tebd_dim)
                 ss = torch.concat([ss, nlist_tebd], dim=2)
-            # nfnl x nnei x ng
-            gg = self.filter_layers.networks[0](ss)
-            input_r = torch.nn.functional.normalize(
-                rr.reshape(-1, self.nnei, 4)[:, :, 1:4], dim=-1
-            )
-            gg = self.dpa1_attention(
-                gg, nlist_mask, input_r=input_r, sw=sw
-            )  # shape is [nframes*nloc, self.neei, out_size]
-            # nfnl x 4 x ng
-            xyz_scatter = torch.matmul(rr.permute(0, 2, 1), gg)
+            if (
+                not torch.jit.is_scripting()
+                and self.use_triton_infer
+                and self.se_conv_eligible
+                and not self.training
+                and not self.geo_compress
+                and rr.is_cuda
+            ):
+                # Fused environment convolution (concat, opt-in inference path).
+                # The type feature already enters through ``ss`` (the concat
+                # embedding input), so no type gate is applied; the final
+                # embedding layer (its timestep and residual) and the moment
+                # reduction collapse into one node-parallel Triton kernel while
+                # the two embedding GEMMs stay on cuBLAS.
+                moment = se_atten_conv(
+                    self.filter_layers.networks[0],
+                    ss,
+                    None,
+                    None,
+                    None,
+                    moment_basis,
+                    gated=0,
+                )
+                # ``gg`` (the pair representation g2) is not formed on this path;
+                # it is returned as ``None``, so a zero-element placeholder keeps
+                # ``gg`` a tensor without the full (nf, nloc, nnei, ng) allocation.
+                gg = moment.new_empty(0)
+                g2_is_none = True
+            else:
+                # nfnl x nnei x ng
+                gg = self.filter_layers.networks[0](ss)
+                input_r = torch.nn.functional.normalize(
+                    rr.reshape(-1, self.nnei, 4)[:, :, 1:4], dim=-1
+                )
+                gg = self.dpa1_attention(
+                    gg, nlist_mask, input_r=input_r, sw=sw
+                )  # shape is [nframes*nloc, self.neei, out_size]
+                # nfnl x moment_dim x ng
+                moment = torch.matmul(moment_basis.permute(0, 2, 1), gg)
         elif self.tebd_input_mode in ["strip"]:
             assert self.filter_layers_strip is not None
             assert type_embedding is not None
@@ -706,111 +1013,213 @@ class DescrptBlockSeAtten(DescriptorBlock):
             nlist_index = nlist.reshape(nb, nloc * nnei)
             # nf x (nl x nnei)
             nei_type = torch.gather(extended_atype, dim=1, index=nlist_index)
-            # (nf x nl x nnei) x ng
-            nei_type_index = nei_type.view(-1, 1).expand(-1, ng).type(torch.long)
+            # Only padded type/type-pair tables use the final-row sentinel.
+            # Remap before both one- and two-side indexing so negative virtual
+            # types cannot wrap into an unrelated pair row.
+            nei_type = torch.where(
+                nei_type >= 0,
+                nei_type,
+                torch.full_like(nei_type, ntypes_with_padding - 1),
+            )
+            # Per-edge row index into the (padded) type-pair embedding table.
             _use_one_side = self.type_one_side and not getattr(
                 self, "_apumd_force_two_side_strip", False
             )
             if _use_one_side:
-                tt_full = self.filter_layers_strip.networks[0](type_embedding)
-                # (nf x nl x nnei) x ng
-                gg_t = torch.gather(tt_full, dim=0, index=nei_type_index)
+                if self.tebd_compress:
+                    tt_full = self.type_embd_data
+                else:
+                    # (ntypes+1, tebd_dim) -> (ntypes+1, ng)
+                    tt_full = self.filter_layers_strip.networks[0](type_embedding)
+                tebd_idx = nei_type.view(-1).to(torch.long)
             else:
+                center_type = torch.where(
+                    atype >= 0,
+                    atype,
+                    torch.full_like(atype, ntypes_with_padding - 1),
+                )
                 idx_i = torch.tile(
-                    atype.reshape(-1, 1) * ntypes_with_padding, [1, nnei]
+                    center_type.reshape(-1, 1) * ntypes_with_padding, [1, nnei]
                 ).view(-1)
-                idx_j = nei_type.view(-1)
-                # (nf x nl x nnei) x ng
-                idx = (
-                    (idx_i + idx_j)
-                    .view(-1, 1)
-                    .expand(-1, ng)
-                    .type(torch.long)
-                    .to(torch.long)
+                tebd_idx = (idx_i + nei_type.view(-1)).to(torch.long)
+                if self.tebd_compress:
+                    # ((ntypes+1)^2, ng)
+                    tt_full = self.type_embd_data
+                else:
+                    type_embedding_nei = torch.tile(
+                        type_embedding.view(1, ntypes_with_padding, nt),
+                        [ntypes_with_padding, 1, 1],
+                    )
+                    type_embedding_center = torch.tile(
+                        type_embedding.view(ntypes_with_padding, 1, nt),
+                        [1, ntypes_with_padding, 1],
+                    )
+                    two_side_type_embedding = torch.cat(
+                        [type_embedding_nei, type_embedding_center], -1
+                    ).reshape(-1, nt * 2)
+                    tt_full = self.filter_layers_strip.networks[0](
+                        two_side_type_embedding
+                    )
+            if (
+                not torch.jit.is_scripting()
+                and self.use_triton_infer
+                and self.se_conv_eligible
+                and not self.training
+                and not self.geo_compress
+                and rr.is_cuda
+            ):
+                # Fused environment convolution (opt-in inference path). The
+                # final embedding layer (its timestep and residual), the
+                # type-pair gate, the smooth cutoff and the moment reduction
+                # collapse into one node-parallel Triton kernel; the two
+                # embedding GEMMs remain on cuBLAS. The
+                # ``torch.jit.is_scripting`` guard keeps the
+                # TorchScript freeze (LAMMPS) on the dense reference path, since
+                # the operator is a ``triton_op`` composable only under eager
+                # and ``make_fx`` / ``torch.compile``.
+                sw_eff = sw if self.smooth else torch.ones_like(sw)
+                moment = se_atten_conv(
+                    self.filter_layers.networks[0],
+                    ss,
+                    tt_full,
+                    tebd_idx,
+                    sw_eff.reshape(nfnl, self.nnei),
+                    moment_basis,
+                    gated=1,
                 )
-                # (ntypes) * ntypes * nt
-                type_embedding_nei = torch.tile(
-                    type_embedding.view(1, ntypes_with_padding, nt),
-                    [ntypes_with_padding, 1, 1],
-                )
-                # ntypes * (ntypes) * nt
-                type_embedding_center = torch.tile(
-                    type_embedding.view(ntypes_with_padding, 1, nt),
-                    [1, ntypes_with_padding, 1],
-                )
-                # (ntypes * ntypes) * (nt+nt)
-                two_side_type_embedding = torch.cat(
-                    [type_embedding_nei, type_embedding_center], -1
-                ).reshape(-1, nt * 2)
-                tt_full = self.filter_layers_strip.networks[0](two_side_type_embedding)
-                # (nf x nl x nnei) x ng
-                gg_t = torch.gather(tt_full, dim=0, index=idx)
-            # (nf x nl) x nnei x ng
-            gg_t = gg_t.reshape(nfnl, nnei, ng)
-            if self.smooth:
-                gg_t = gg_t * sw.reshape(-1, self.nnei, 1)
-            if self.compress:
-                ss = ss.reshape(-1, 1)
-                gg_t = gg_t.reshape(-1, gg_t.size(-1))
-                xyz_scatter = torch.ops.deepmd.tabulate_fusion_se_atten(
-                    self.compress_data[0].contiguous(),
-                    self.compress_info[0].cpu().contiguous(),
-                    ss.contiguous(),
-                    rr.contiguous(),
-                    gg_t.contiguous(),
-                    self.filter_neuron[-1],
-                    self.is_sorted,
-                )[0]
-                # to make torchscript happy
-                gg = torch.empty(
-                    nframes,
-                    nloc,
-                    self.nnei,
-                    self.filter_neuron[-1],
-                    dtype=gg_t.dtype,
-                    device=gg_t.device,
-                )
+                # ``gg`` (the pair representation g2) is not formed on this path;
+                # it is returned as ``None``, so a zero-element placeholder keeps
+                # ``gg`` a tensor without the full (nf, nloc, nnei, ng) allocation.
+                gg = moment.new_empty(0)
+                g2_is_none = True
             else:
-                # nfnl x nnei x ng
-                gg_s = self.filter_layers.networks[0](ss)
-                # nfnl x nnei x ng
-                gg = gg_s * gg_t + gg_s
-                input_r = torch.nn.functional.normalize(
-                    rr.reshape(-1, self.nnei, 4)[:, :, 1:4], dim=-1
-                )
-                gg = self.dpa1_attention(
-                    gg, nlist_mask, input_r=input_r, sw=sw
-                )  # shape is [nframes*nloc, self.neei, out_size]
-                # nfnl x 4 x ng
-                xyz_scatter = torch.matmul(rr.permute(0, 2, 1), gg)
+                # (nf x nl) x nnei x ng
+                gg_t = tt_full[tebd_idx].reshape(nfnl, nnei, ng)
+                if self.smooth:
+                    gg_t = gg_t * sw.reshape(-1, self.nnei, 1)
+                if self.geo_compress:
+                    ss = ss.reshape(-1, 1)
+                    gg_t = gg_t.reshape(-1, gg_t.size(-1))
+                    moment = torch.ops.deepmd.tabulate_fusion_se_atten(
+                        self.compress_data[0].contiguous(),
+                        self.compress_info[0].cpu().contiguous(),
+                        ss.contiguous(),
+                        moment_basis.contiguous(),
+                        gg_t.contiguous(),
+                        self.filter_neuron[-1],
+                        self.is_sorted,
+                    )[0]
+                    # to make torchscript happy
+                    gg = torch.empty(
+                        nframes,
+                        nloc,
+                        self.nnei,
+                        self.filter_neuron[-1],
+                        dtype=gg_t.dtype,
+                        device=gg_t.device,
+                    )
+                else:
+                    # nfnl x nnei x ng
+                    gg_s = self.filter_layers.networks[0](ss)
+                    # nfnl x nnei x ng
+                    gg = gg_s * gg_t + gg_s
+                    input_r = torch.nn.functional.normalize(
+                        rr.reshape(-1, self.nnei, 4)[:, :, 1:4], dim=-1
+                    )
+                    gg = self.dpa1_attention(
+                        gg, nlist_mask, input_r=input_r, sw=sw
+                    )  # shape is [nframes*nloc, self.neei, out_size]
+                    # nfnl x moment_dim x ng
+                    moment = torch.matmul(moment_basis.permute(0, 2, 1), gg)
         else:
             raise NotImplementedError
 
-        xyz_scatter = xyz_scatter / self.nnei
-        xyz_scatter_1 = xyz_scatter.permute(0, 2, 1)
-        rot_mat = xyz_scatter_1[:, :, 1:4]
-
+        moment = moment / self.nnei
+        moment_t = moment.permute(0, 2, 1)
+        rot_mat = moment_t[:, :, 1:4]
+        moment_axis = moment[:, :, 0 : self.axis_neuron]
+        if self.lmax > 1:
+            assert self.adam_degree_gain_raw is not None
+            degree_weights = _build_degree_weights(
+                self.adam_degree_gain_raw,
+                self.lmax,
+                moment,
+            )
+            moment_axis = moment_axis * degree_weights.view(1, -1, 1)
         if self._apumd_enable:
             m1 = self.filter_neuron[-1]
             m2 = self.axis_neuron
-            full = torch.matmul(xyz_scatter_1, xyz_scatter)
+            full = torch.matmul(moment_t, moment)
             full_flat = full.reshape(-1, m1 * m1)
             result = full_flat.index_select(
                 1, self._apumd_gr2d_idx.to(full_flat.device)
             ).reshape(-1, m1, m2)
         else:
-            xyz_scatter_2 = xyz_scatter[:, :, 0 : self.axis_neuron]
             result = torch.matmul(
-                xyz_scatter_1, xyz_scatter_2
+                moment_t, moment_axis
             )  # shape is [nframes*nloc, self.filter_neuron[-1], self.axis_neuron]
 
         return (
             result.view(nframes, nloc, self.filter_neuron[-1] * self.axis_neuron),
             gg.view(nframes, nloc, self.nnei, self.filter_neuron[-1])
-            if not self.compress
+            if not g2_is_none
             else None,
             dmatrix.view(nframes, nloc, self.nnei, 4)[..., 1:],
             rot_mat.view(nframes, nloc, self.filter_neuron[-1], 3),
+            sw,
+        )
+
+    @torch.jit.unused
+    def _forward_apumd_quantize_descriptor(
+        self,
+        extended_coord: torch.Tensor,
+        nlist: torch.Tensor,
+        extended_atype: torch.Tensor,
+        nframes: int,
+        nloc: int,
+        nnei: int,
+        nb: int,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Evaluate a QNN descriptor with the tables bound at construction."""
+        atype = extended_atype[:, :nloc].clamp_min(0)
+        nlist, nei_type = quantized_nlist(nlist, extended_atype)
+        pair_mask = self.emask(nlist, extended_atype).bool()
+        # Avoid any coordinate dependency through the quantized backward.
+        # Keep the original mask below to distinguish exclusions from padding.
+        dmatrix, diff, sw = prod_env_mat_apumd_quantize_pt(
+            extended_coord,
+            nlist.masked_fill(~pair_mask, -1),
+            atype,
+            self.rcut,
+            self.rcut_smth,
+            protection=self.env_protection,
+        )
+        dmatrix_q, recovered_switch = descrpt2r4_pt(
+            dmatrix, atype, tables=self._apumd_tables
+        )
+        sw = sw.masked_fill(~pair_mask.unsqueeze(-1), 0.0)
+        dmatrix_q, recovered_switch = mask_quantized_neighbors(
+            dmatrix_q, recovered_switch, nlist, extended_atype, pair_mask
+        )
+        gr = filter_lower_R42GR_pt(
+            dmatrix_q.reshape(-1, self.nnei * 4),
+            atype.reshape(-1),
+            nei_type.reshape(-1, self.nnei),
+            recovered_switch,
+            tables=self._apumd_tables,
+        )
+        result, qmat = filter_GR2D_pt(gr, tables=self._apumd_tables)
+        return (
+            result.view(nframes, nloc, -1),
+            None,
+            dmatrix_q.view(nframes, nloc, self.nnei, 4)[..., 1:],
+            qmat.view(nframes, nloc, qmat.shape[1], 3),
             sw,
         )
 
@@ -820,7 +1229,11 @@ class DescrptBlockSeAtten(DescriptorBlock):
 
     def need_sorted_nlist_for_lower(self) -> bool:
         """Returns whether the descriptor block needs sorted nlist when using `forward_lower`."""
-        return False
+        # Geometric compression uses the tabulate op's sorted-neighbor fold,
+        # which assumes padding and out-of-cutoff neighbors are trailing.
+        # `forward_lower` may receive an unsorted rcut+skin list from LAMMPS,
+        # so request the filtering/sorting pass whenever that op is active.
+        return self.geo_compress
 
 
 class NeighborGatedAttention(nn.Module):
@@ -834,12 +1247,12 @@ class NeighborGatedAttention(nn.Module):
         do_mask: bool = False,
         scaling_factor: float = 1.0,
         normalize: bool = True,
-        temperature: Optional[float] = None,
+        temperature: float | None = None,
         trainable_ln: bool = True,
         ln_eps: float = 1e-5,
         smooth: bool = True,
         precision: str = DEFAULT_PRECISION,
-        seed: Optional[Union[int, list[int]]] = None,
+        seed: int | list[int] | None = None,
         trainable: bool = True,
     ) -> None:
         """Construct a neighbor-wise attention net."""
@@ -885,8 +1298,8 @@ class NeighborGatedAttention(nn.Module):
         self,
         input_G: torch.Tensor,
         nei_mask: torch.Tensor,
-        input_r: Optional[torch.Tensor] = None,
-        sw: Optional[torch.Tensor] = None,
+        input_r: torch.Tensor | None = None,
+        sw: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute the multi-layer gated self-attention.
 
@@ -979,12 +1392,12 @@ class NeighborGatedAttentionLayer(nn.Module):
         do_mask: bool = False,
         scaling_factor: float = 1.0,
         normalize: bool = True,
-        temperature: Optional[float] = None,
+        temperature: float | None = None,
         smooth: bool = True,
         trainable_ln: bool = True,
         ln_eps: float = 1e-5,
         precision: str = DEFAULT_PRECISION,
-        seed: Optional[Union[int, list[int]]] = None,
+        seed: int | list[int] | None = None,
         trainable: bool = True,
     ) -> None:
         """Construct a neighbor-wise attention layer."""
@@ -1027,8 +1440,8 @@ class NeighborGatedAttentionLayer(nn.Module):
         self,
         x: torch.Tensor,
         nei_mask: torch.Tensor,
-        input_r: Optional[torch.Tensor] = None,
-        sw: Optional[torch.Tensor] = None,
+        input_r: torch.Tensor | None = None,
+        sw: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = x
         x, _ = self.attention_layer(x, nei_mask, input_r=input_r, sw=sw)
@@ -1089,11 +1502,11 @@ class GatedAttentionLayer(nn.Module):
         do_mask: bool = False,
         scaling_factor: float = 1.0,
         normalize: bool = True,
-        temperature: Optional[float] = None,
+        temperature: float | None = None,
         bias: bool = True,
         smooth: bool = True,
         precision: str = DEFAULT_PRECISION,
-        seed: Optional[Union[int, list[int]]] = None,
+        seed: int | list[int] | None = None,
         trainable: bool = True,
     ) -> None:
         """Construct a multi-head neighbor-wise attention net."""
@@ -1127,6 +1540,7 @@ class GatedAttentionLayer(nn.Module):
             stddev=1.0,
             precision=precision,
             seed=child_seed(seed, 0),
+            trainable=trainable,
         )
         self.out_proj = MLPLayer(
             hidden_dim,
@@ -1137,16 +1551,15 @@ class GatedAttentionLayer(nn.Module):
             stddev=1.0,
             precision=precision,
             seed=child_seed(seed, 1),
+            trainable=trainable,
         )
-        # The release MLPLayer uses the standard PyTorch parameter API.
-        self.requires_grad_(trainable)
 
     def forward(
         self,
         query: torch.Tensor,
         nei_mask: torch.Tensor,
-        input_r: Optional[torch.Tensor] = None,
-        sw: Optional[torch.Tensor] = None,
+        input_r: torch.Tensor | None = None,
+        sw: torch.Tensor | None = None,
         attnw_shift: float = 20.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute the multi-head gated self-attention.

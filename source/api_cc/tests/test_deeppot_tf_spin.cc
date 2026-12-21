@@ -58,8 +58,6 @@ class TestInferDeepSpin : public ::testing::Test {
       -0.0041979452385972, 0.0025775020220167,  0.0316295420619988,
       0.0000000000000000,  0.00000000000000000, 0.00000000000000000,
       0.0000000000000000,  0.00000000000000000, 0.00000000000000000};
-  // The last two virials in this graph belong to virtual sites.
-  // They contribute to the total but not to the real-atom output.
   std::vector<VALUETYPE> expected_v = {
       0.0070639867264982,  -0.0005923577001662, -0.0015491268442953,
       -0.0005741900039506, 0.0004072991754844,  0.0005919446476345,
@@ -73,12 +71,12 @@ class TestInferDeepSpin : public ::testing::Test {
       -0.0044231868209291, -0.0033953486551904, 0.0050014995082810,
       -0.0035584060948890, -0.0032308004485022, 0.0047399657455500,
       0.0056902937417672,  0.0047696802946761,  -0.0070004831270587,
-      0.0034978220789713,  -0.0044217265408896, 0.0008605328881325,
-      -0.0043265981217727, 0.0016344211766637,  0.0002073498885770,
-      -0.0069613658908443, 0.0032277030414985,  0.0430709639591747,
-      -0.0182670501038624, -0.0030197903610554, -0.0041135910088843,
-      -0.0030157009303137, 0.0006787737562374,  0.0050424185357826,
-      0.0025814653441594,  0.0020137939338955,  0.0417832279920793};
+      0.0034978220789713,  -0.0044217265408896, -0.0075771507215158,
+      -0.0043265981217727, 0.0016344211766637,  0.0031438764476946,
+      -0.0069613658908443, 0.0032277030414985,  0.0055466693735168,
+      -0.0182670501038624, -0.0030197903610554, 0.0012333318415169,
+      -0.0030157009303137, 0.0006787737562374,  0.0017594542103399,
+      0.0025814653441594,  0.0020137939338955,  0.0014966802677115};
   int natoms;
   double expected_tot_e;
   std::vector<VALUETYPE> expected_tot_v;
@@ -86,6 +84,9 @@ class TestInferDeepSpin : public ::testing::Test {
   deepmd::DeepSpin dp;
 
   void SetUp() override {
+#ifndef BUILD_TENSORFLOW
+    GTEST_SKIP() << "Skip because TensorFlow support is not enabled.";
+#endif
     std::string file_name = "../../tests/infer/deepspin_nlist.pbtxt";
     deepmd::convert_pbtxt_to_pb("../../tests/infer/deepspin_nlist.pbtxt",
                                 "deepspin_nlist.pb");
@@ -264,8 +265,6 @@ class TestInferDeepSpinNopbc : public ::testing::Test {
       -0.0060028470719556, 0.0025147062058193,  0.0321884178873188,
       0.0000000000000000,  0.00000000000000000, 0.00000000000000000,
       0.0000000000000000,  0.00000000000000000, 0.00000000000000000};
-  // The last two virials in this graph belong to virtual sites.
-  // They contribute to the total but not to the real-atom output.
   std::vector<VALUETYPE> expected_v = {
       0.0021380771762615,  -0.0008956809792447, -0.0016180043496033,
       -0.0008956809792447, 0.0003752177075214,  0.0006778126329419,
@@ -279,12 +278,12 @@ class TestInferDeepSpinNopbc : public ::testing::Test {
       -0.0037083572971367, -0.0034643864223251, 0.0050745941960818,
       -0.0034643864223251, -0.0032364662629616, 0.0047407393147607,
       0.0050745941960818,  0.0047407393147607,  -0.0069441815314804,
-      0.0103691205704445,  -0.0043438207795105, -0.0003333042704523,
-      -0.0043438207795105, 0.0018197087049301,  0.0001396274646489,
-      -0.0076002352547860, 0.0031838823364644,  0.0435399490032599,
-      0.0045390015662654,  -0.0019014736291112, -0.0110807464197508,
-      -0.0019014736291112, 0.0007965632770601,  0.0046419343109767,
-      -0.0038334654556754, 0.0016059112044046,  0.0438993887484538};
+      0.0103691205704445,  -0.0043438207795105, -0.0078469020533093,
+      -0.0043438207795105, 0.0018197087049301,  0.0032872157250350,
+      -0.0076002352547860, 0.0031838823364644,  0.0057515293820002,
+      0.0045390015662654,  -0.0019014736291112, -0.0034349201042009,
+      -0.0019014736291112, 0.0007965632770601,  0.0014389530166247,
+      -0.0038334654556754, 0.0016059112044046,  0.0029010008853761};
   int natoms;
   double expected_tot_e;
   std::vector<VALUETYPE> expected_tot_v;
@@ -292,6 +291,9 @@ class TestInferDeepSpinNopbc : public ::testing::Test {
   deepmd::DeepSpin dp;
 
   void SetUp() override {
+#ifndef BUILD_TENSORFLOW
+    GTEST_SKIP() << "Skip because TensorFlow support is not enabled.";
+#endif
     std::string file_name = "../../tests/infer/deepspin_nlist.pbtxt";
     deepmd::convert_pbtxt_to_pb("../../tests/infer/deepspin_nlist.pbtxt",
                                 "deepspin_nlist.pb");
@@ -629,6 +631,9 @@ TYPED_TEST(TestInferDeepSpinNopbc, ghost_only_frames_reset_outputs) {
 }
 
 TEST(TestDeepSpinTF, float_spin_attributes_and_empty_neighbors) {
+#ifndef BUILD_TENSORFLOW
+  GTEST_SKIP() << "Skip because TensorFlow support is not enabled.";
+#endif
   // The graph returns its input coordinates as forces. The virtual site is
   // displaced by spin * virtual_len / spin_norm = spin / 4.
   deepmd::convert_pbtxt_to_pb("../../tests/infer/deepspin_float.pbtxt",

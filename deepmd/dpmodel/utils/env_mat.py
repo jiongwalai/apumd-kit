@@ -1,51 +1,72 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
-    Optional,
+    Any,
 )
 
 import array_api_compat
-import numpy as np
 
 from deepmd.dpmodel import (
     NativeOP,
 )
 from deepmd.dpmodel.array_api import (
-    support_array_api,
+    Array,
     xp_take_along_axis,
+    xp_take_first_n,
 )
 from deepmd.dpmodel.utils.safe_gradient import (
     safe_for_vector_norm,
 )
 
 
-@support_array_api(version="2023.12")
 def compute_smooth_weight(
-    distance: np.ndarray,
+    distance: Array,
     rmin: float,
     rmax: float,
-):
-    """Compute smooth weight for descriptor elements."""
+) -> Array:
+    r"""Compute the quintic cutoff weight.
+
+    With :math:`u=(r-r_s)/(r_c-r_s)` clipped to :math:`[0,1]`, the weight is
+
+    .. math::
+
+       w(r)=1-10u^3+15u^4-6u^5.
+
+    Thus :math:`w=1` for :math:`r\le r_s`, :math:`w=0` for
+    :math:`r\ge r_c`, and the value and first two derivatives are continuous
+    at both boundaries.
+    """
     if rmin >= rmax:
         raise ValueError("rmin should be less than rmax.")
     xp = array_api_compat.array_namespace(distance)
-    distance = xp.clip(distance, min=rmin, max=rmax)
+    # Use where instead of clip so that make_fx tracing does not
+    # decompose it into boolean-indexed ops with data-dependent sizes.
+    distance = xp.where(distance < rmin, xp.full_like(distance, rmin), distance)
+    distance = xp.where(distance > rmax, xp.full_like(distance, rmax), distance)
     uu = (distance - rmin) / (rmax - rmin)
     uu2 = uu * uu
     vv = uu2 * uu * (-6.0 * uu2 + 15.0 * uu - 10.0) + 1.0
     return vv
 
 
-@support_array_api(version="2023.12")
 def compute_exp_sw(
-    distance: np.ndarray,
+    distance: Array,
     rmin: float,
     rmax: float,
-):
-    """Compute the exponential switch function for neighbor update."""
+) -> Array:
+    r"""Compute the exponential switch used for neighbor updates.
+
+    For a clipped distance :math:`\bar r=\min(\max(r,0),r_c)`, this computes
+
+    .. math::
+
+       w(r)=\exp\!\left[-\exp\!\left(\frac{20}{r_s}
+       (\bar r-r_s)\right)\right].
+    """
     if rmin >= rmax:
         raise ValueError("rmin should be less than rmax.")
     xp = array_api_compat.array_namespace(distance)
-    distance = xp.clip(distance, min=0.0, max=rmax)
+    distance = xp.where(distance < 0.0, xp.zeros_like(distance), distance)
+    distance = xp.where(distance > rmax, xp.full_like(distance, rmax), distance)
     C = 20
     a = C / rmin
     b = rmin
@@ -54,19 +75,23 @@ def compute_exp_sw(
 
 
 def _make_env_mat(
-    nlist,
-    coord,
+    nlist: Any,
+    coord: Any,
     rcut: float,
     ruct_smth: float,
     radial_only: bool = False,
     protection: float = 0.0,
     use_exp_switch: bool = False,
-):
+) -> tuple[Any, Any, Any]:
     """Make smooth environment matrix."""
     xp = array_api_compat.array_namespace(nlist)
     nf, nloc, nnei = nlist.shape
     # nf x nall x 3
-    coord = xp.reshape(coord, (nf, -1, 3))
+    # Callers may pass either (nf, nall*3) or (nf, nall, 3); normalise
+    # both to (nf, nall, 3) using shape-based inference so the concrete nf
+    # value is not baked into the reshape.
+    if coord.ndim == 2:
+        coord = xp.reshape(coord, (-1, coord.shape[1] // 3, 3))
     mask = nlist >= 0
     nlist = nlist * xp.astype(mask, nlist.dtype)
     # nf x (nloc x nnei) x 3
@@ -75,7 +100,7 @@ def _make_env_mat(
     # nf x nloc x nnei x 3
     coord_r = xp.reshape(coord_r, (nf, nloc, nnei, 3))
     # nf x nloc x 1 x 3
-    coord_l = xp.reshape(coord[:, :nloc, ...], (nf, -1, 1, 3))
+    coord_l = xp.reshape(xp_take_first_n(coord, 1, nloc), (nf, nloc, 1, 3))
     # nf x nloc x nnei x 3
     diff = coord_r - coord_l
     # nf x nloc x nnei
@@ -99,10 +124,28 @@ def _make_env_mat(
 
 
 class EnvMat(NativeOP):
+    r"""Construct radial or full local environment matrices.
+
+    For center atom :math:`i` and neighbor :math:`j`, let
+    :math:`\mathbf r_{ji}=\mathbf r_j-\mathbf r_i` and
+    :math:`r_{ji}=\lVert\mathbf r_{ji}\rVert`.  Before optional
+    type-dependent normalization, the full row is
+
+    .. math::
+
+       \mathcal R_{ij}=w(r_{ji})\left(
+       \frac{1}{r_{ji}+p},
+       \frac{\mathbf r_{ji}}{(r_{ji}+p)^2}\right),
+
+    where :math:`p` is ``protection``.  In radial-only mode only the first
+    component is returned.  If statistics are supplied, the final matrix is
+    :math:`(\mathcal R_{ij}-\mu_{t_i j})/\sigma_{t_i j}`.
+    """
+
     def __init__(
         self,
-        rcut,
-        rcut_smth,
+        rcut: float,
+        rcut_smth: float,
         protection: float = 0.0,
         use_exp_switch: bool = False,
     ) -> None:
@@ -113,19 +156,27 @@ class EnvMat(NativeOP):
 
     def call(
         self,
-        coord_ext: np.ndarray,
-        atype_ext: np.ndarray,
-        nlist: np.ndarray,
-        davg: Optional[np.ndarray] = None,
-        dstd: Optional[np.ndarray] = None,
+        coord_ext: Array,
+        atype_ext: Array,
+        nlist: Array,
+        davg: Array | None = None,
+        dstd: Array | None = None,
         radial_only: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Compute the environment matrix.
+    ) -> tuple[Array, Array, Array]:
+        r"""Compute the environment matrix.
+
+        This evaluates the :class:`EnvMat` equation for every neighbor-list
+        entry, masks padded neighbors, and applies the optional normalization
+        :math:`(\mathcal R-\mathrm{davg})/\mathrm{dstd}`.
 
         Parameters
         ----------
         nlist
-            The neighbor list. shape: nf x nloc x nnei
+            The neighbor list. shape: nf x nloc x nnei.  Entries equal to ``-1``
+            mark empty neighbor slots, and a virtual center (whose atom type is
+            negative) must have an entire neighbor row of ``-1``; the in-tree
+            builder (``deepmd.dpmodel.utils.nlist.build_neighbor_list``) fills
+            the full row of a virtual atom with ``-1`` by construction.
         coord_ext
             The extended coordinates of atoms. shape: nf x (nallx3)
         atype_ext
@@ -152,14 +203,40 @@ class EnvMat(NativeOP):
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         em, diff, sw = self._call(nlist, coord_ext, radial_only)
         nf, nloc, nnei = nlist.shape
-        atype = atype_ext[:, :nloc]
+        atype = xp_take_first_n(atype_ext, 1, nloc)
+        center_is_real = atype >= 0
+        # Virtual atoms use a negative type sentinel.  Never pass that sentinel to
+        # ``take``: NumPy treats -1 as the final real type, while stricter array
+        # namespaces may reject it.  Type zero is only a safe placeholder because
+        # the gathered rows are neutralized below.
+        safe_atype = xp.where(center_is_real, atype, xp.zeros_like(atype))
+        center_mask = xp.reshape(center_is_real, (nf, nloc, 1, 1))
+        # ``_make_env_mat`` already zeroes em, diff and sw wherever ``nlist < 0``,
+        # so a virtual center -- whose neighbor row is empty by the neighbor-list
+        # contract -- leaves this function at zero as long as normalization does
+        # not shift it.  Neutralizing the offset and the scale is therefore the
+        # whole fix; masking em/diff/sw again afterwards would make the
+        # descriptor depend on ``atype_ext``, which the compiled pt_expt DPA2
+        # lower miscompiles into wrong forces.
         if davg is not None:
-            em -= xp.reshape(xp.take(davg, xp.reshape(atype, (-1,)), axis=0), em.shape)
+            center_avg = xp.reshape(
+                xp.take(davg, xp.reshape(safe_atype, (-1,)), axis=0), em.shape
+            )
+            center_avg = xp.where(center_mask, center_avg, xp.zeros_like(center_avg))
+            em -= center_avg
         if dstd is not None:
-            em /= xp.reshape(xp.take(dstd, xp.reshape(atype, (-1,)), axis=0), em.shape)
+            center_std = xp.reshape(
+                xp.take(dstd, xp.reshape(safe_atype, (-1,)), axis=0), em.shape
+            )
+            # A neutral scale avoids hidden divide-by-zero/NaN values in the
+            # masked branch, which is important for differentiable backends.
+            center_std = xp.where(center_mask, center_std, xp.ones_like(center_std))
+            em /= center_std
         return em, diff, sw
 
-    def _call(self, nlist, coord_ext, radial_only):
+    def _call(
+        self, nlist: Any, coord_ext: Any, radial_only: bool
+    ) -> tuple[Any, Any, Any]:
         em, diff, ww = _make_env_mat(
             nlist,
             coord_ext,

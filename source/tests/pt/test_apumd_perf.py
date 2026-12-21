@@ -11,9 +11,7 @@ from pathlib import (
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-REF_DIR = ROOT / "source" / "tests" / "tf"
-CONFIG = REF_DIR / "apumd" / "ref" / "config_v1_cnn.npy"
-WEIGHT = REF_DIR / "nvnmd" / "ref" / "weight_v1_cnn.npy"
+REF_DIR = ROOT / "source" / "tests" / "pt" / "apumd" / "ref"
 
 
 def _build_time(conda: str, backend: str, output: Path) -> float:
@@ -34,8 +32,8 @@ def _build_time(conda: str, backend: str, output: Path) -> float:
             "python",
             "-c",
             script,
-            str(CONFIG),
-            str(WEIGHT),
+            str(REF_DIR / "config_v1_cnn.npy"),
+            str(REF_DIR / "weight_v1_cnn.npy"),
             str(output),
         ],
         cwd=ROOT,

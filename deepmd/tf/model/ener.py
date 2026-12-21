@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
-    Optional,
-    Union,
+    Any,
 )
 
 import numpy as np
 
+from deepmd.dpmodel.utils.batch import (
+    normalize_batch,
+)
+from deepmd.dpmodel.utils.stat import (
+    _restore_observed_type_from_file,
+    _save_observed_type_to_file,
+    collect_observed_types,
+    compute_output_stats,
+)
 from deepmd.tf.env import (
     MODEL_VERSION,
     global_cvt_2_ener_float,
@@ -24,6 +32,9 @@ from deepmd.tf.utils.spin import (
 from deepmd.tf.utils.type_embed import (
     TypeEmbedNet,
 )
+from deepmd.utils.path import (
+    DPPath,
+)
 
 from .model import (
     StandardModel,
@@ -32,6 +43,45 @@ from .model_stat import (
     make_stat_input,
     merge_sys_stat,
 )
+from .stat_file import (
+    add_type_map_to_stat_path,
+)
+
+
+def _pack_stat_batches(all_stat: dict) -> list[dict[str, Any]]:
+    """Pack TensorFlow statistics batches into backend-agnostic samples."""
+    first_key = next(iter(all_stat.keys()))
+    nsystems = len(all_stat[first_key])
+    sampled = []
+    for sys_idx in range(nsystems):
+        merged = {}
+        for key, values in all_stat.items():
+            sys_values = values[sys_idx]
+            if isinstance(sys_values[0], np.ndarray):
+                if sys_values[0].ndim >= 2:
+                    merged[key] = np.concatenate(sys_values, axis=0)
+                else:
+                    # 1-D arrays such as natoms_vec are per-system constants.
+                    merged[key] = sys_values[0]
+            else:
+                # Scalar flags such as find_*.
+                merged[key] = sys_values[0]
+        sampled.append(normalize_batch(merged))
+    return sampled
+
+
+def _save_observed_types_to_file(
+    stat_file_path: DPPath | None,
+    sampled: list[dict[str, Any]],
+    type_map: list[str] | None,
+) -> None:
+    """Save observed atom types using the backend-agnostic dpmodel helpers."""
+    if stat_file_path is None or type_map is None:
+        return
+    observed = _restore_observed_type_from_file(stat_file_path)
+    if observed is None:
+        observed = collect_observed_types(sampled, type_map)
+        _save_observed_type_to_file(stat_file_path, observed)
 
 
 @StandardModel.register("ener")
@@ -75,18 +125,18 @@ class EnerModel(StandardModel):
         self,
         descriptor: dict,
         fitting_net: dict,
-        type_embedding: Optional[Union[dict, TypeEmbedNet]] = None,
-        type_map: Optional[list[str]] = None,
+        type_embedding: dict | TypeEmbedNet | None = None,
+        type_map: list[str] | None = None,
         data_stat_nbatch: int = 10,
         data_stat_protect: float = 1e-2,
-        use_srtab: Optional[str] = None,
-        smin_alpha: Optional[float] = None,
-        sw_rmin: Optional[float] = None,
-        sw_rmax: Optional[float] = None,
+        use_srtab: str | None = None,
+        smin_alpha: float | None = 0.1,
+        sw_rmin: float | None = None,
+        sw_rmax: float | None = None,
         srtab_add_bias: bool = True,
-        spin: Optional[Spin] = None,
+        spin: Spin | None = None,
         data_bias_nsample: int = 10,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         """Constructor."""
         super().__init__(
@@ -111,20 +161,20 @@ class EnerModel(StandardModel):
         self.srtab_name = use_srtab
         if self.srtab_name is not None:
             self.srtab = PairTab(self.srtab_name, rcut=self.get_rcut())
-            self.smin_alpha = smin_alpha
+            self.smin_alpha = 0.1 if smin_alpha is None else smin_alpha
             self.sw_rmin = sw_rmin
             self.sw_rmax = sw_rmax
             self.srtab_add_bias = srtab_add_bias
         else:
             self.srtab = None
 
-    def get_rcut(self):
+    def get_rcut(self) -> float:
         return self.rcut
 
-    def get_ntypes(self):
+    def get_ntypes(self) -> int:
         return self.ntypes
 
-    def get_type_map(self):
+    def get_type_map(self) -> list:
         return self.type_map
 
     def get_numb_fparam(self) -> int:
@@ -135,16 +185,30 @@ class EnerModel(StandardModel):
         """Get the number of atomic parameters."""
         return self.numb_aparam
 
-    def data_stat(self, data) -> None:
+    def data_stat(
+        self, data: DeepmdDataSystem, stat_file_path: DPPath | None = None
+    ) -> None:
         all_stat = make_stat_input(data, self.data_stat_nbatch, merge_sys=False)
         m_all_stat = merge_sys_stat(all_stat)
+        stat_file_path = add_type_map_to_stat_path(stat_file_path, self.type_map)
         self._compute_input_stat(
-            m_all_stat, protection=self.data_stat_protect, mixed_type=data.mixed_type
+            m_all_stat,
+            protection=self.data_stat_protect,
+            mixed_type=data.mixed_type,
+            stat_file_path=stat_file_path,
         )
-        self._compute_output_stat(all_stat, mixed_type=data.mixed_type)
+        self._compute_output_stat(
+            all_stat, mixed_type=data.mixed_type, stat_file_path=stat_file_path
+        )
         # self.bias_atom_e = data.compute_energy_shift(self.rcond)
 
-    def _compute_input_stat(self, all_stat, protection=1e-2, mixed_type=False) -> None:
+    def _compute_input_stat(
+        self,
+        all_stat: dict,
+        protection: float = 1e-2,
+        mixed_type: bool = False,
+        stat_file_path: DPPath | None = None,
+    ) -> None:
         if mixed_type:
             self.descrpt.compute_input_stats(
                 all_stat["coord"],
@@ -155,6 +219,7 @@ class EnerModel(StandardModel):
                 all_stat,
                 mixed_type,
                 all_stat["real_natoms_vec"],
+                stat_file_path=stat_file_path,
             )
         else:
             self.descrpt.compute_input_stats(
@@ -164,34 +229,64 @@ class EnerModel(StandardModel):
                 all_stat["natoms_vec"],
                 all_stat["default_mesh"],
                 all_stat,
+                stat_file_path=stat_file_path,
             )
-        self.fitting.compute_input_stats(all_stat, protection=protection)
+        self.fitting.compute_input_stats(
+            all_stat, protection=protection, stat_file_path=stat_file_path
+        )
 
-    def _compute_output_stat(self, all_stat, mixed_type=False) -> None:
-        if mixed_type:
-            self.fitting.compute_output_stats(all_stat, mixed_type=mixed_type)
-        else:
-            self.fitting.compute_output_stats(all_stat)
+    def _compute_output_stat(
+        self,
+        all_stat: dict,
+        mixed_type: bool = False,
+        stat_file_path: DPPath | None = None,
+    ) -> None:
+        # Reuse the backend-agnostic dpmodel stat implementation instead of
+        # maintaining a TensorFlow copy of the same save/load/stat logic. This
+        # intentionally uses the dpmodel/PT per-frame energy-bias regression even
+        # when no stat file is provided, so TF computes the same initial bias it
+        # would later restore from a cross-backend stat file.
+        sampled = _pack_stat_batches(all_stat)
+        _save_observed_types_to_file(stat_file_path, sampled, self.type_map)
+        preset_bias = None
+        if len(self.fitting.atom_ener) > 0:
+            preset_bias = {"energy": self.fitting.atom_ener_v}
+        bias_out, _ = compute_output_stats(
+            sampled,
+            self.ntypes,
+            keys=["energy"],
+            stat_file_path=stat_file_path,
+            rcond=getattr(self.fitting, "rcond", None),
+            preset_bias=preset_bias,
+        )
+
+        if "energy" in bias_out:
+            # TensorFlow fitting code historically stores a 1-D bias vector,
+            # while stat files use the PyTorch-compatible (ntypes, 1) shape.
+            self.fitting.bias_atom_e = bias_out["energy"].ravel()
 
     def build(
         self,
-        coord_,
-        atype_,
-        natoms,
-        box,
-        mesh,
-        input_dict,
-        frz_model=None,
-        ckpt_meta: Optional[str] = None,
-        suffix="",
-        reuse=None,
-    ):
+        coord_: tf.Tensor,
+        atype_: tf.Tensor,
+        natoms: tf.Tensor,
+        box: tf.Tensor,
+        mesh: tf.Tensor,
+        input_dict: dict,
+        frz_model: str | None = None,
+        ckpt_meta: str | None = None,
+        suffix: str = "",
+        reuse: bool | None = None,
+    ) -> dict:
         if input_dict is None:
             input_dict = {}
         with tf.variable_scope("model_attr" + suffix, reuse=reuse):
             t_tmap = tf.constant(" ".join(self.type_map), name="tmap", dtype=tf.string)
             t_mt = tf.constant(self.model_type, name="model_type", dtype=tf.string)
             t_ver = tf.constant(MODEL_VERSION, name="model_version", dtype=tf.string)
+
+            # Initialize out_bias and out_std for energy models
+            self.init_out_stat(suffix=suffix)
 
             if self.srtab is not None:
                 tab_info, tab_data = self.srtab.get()
@@ -245,17 +340,20 @@ class EnerModel(StandardModel):
             reuse=reuse,
         )
 
+        atom_ener = self.fitting.build(
+            dout, natoms, input_dict, reuse=reuse, suffix=suffix
+        )
+
+        # Apply out_bias and out_std directly to atom energy
+        atom_ener = self._apply_out_bias_std(atom_ener, atype, natoms, coord)
+
+        self.atom_ener = atom_ener
+
         if self.srtab is not None:
             nlist, rij, sel_a, sel_r = self.descrpt.get_nlist()
             nnei_a = np.cumsum(sel_a)[-1]
             nnei_r = np.cumsum(sel_r)[-1]
 
-        atom_ener = self.fitting.build(
-            dout, natoms, input_dict, reuse=reuse, suffix=suffix
-        )
-        self.atom_ener = atom_ener
-
-        if self.srtab is not None:
             sw_lambda, sw_deriv = op_module.soft_min_switch(
                 atype,
                 rij,
@@ -290,42 +388,17 @@ class EnerModel(StandardModel):
             )
             atom_ener = tf.reshape(inv_sw_lambda, [-1]) * atom_ener
             energy_raw = tab_atom_ener + atom_ener
-        else:
-            energy_raw = atom_ener
 
-        nloc_atom = (
-            natoms[0]
-            if self.spin is None
-            else tf.reduce_sum(natoms[2 : 2 + len(self.spin.use_spin)])
-        )
-        energy_raw = tf.reshape(
-            energy_raw, [-1, nloc_atom], name="o_atom_energy" + suffix
-        )
-        energy = tf.reduce_sum(
-            global_cvt_2_ener_float(energy_raw), axis=1, name="o_energy" + suffix
-        )
-
-        force, virial, atom_virial = self.descrpt.prod_force_virial(atom_ener, natoms)
-
-        if self.srtab is not None:
+            # Differentiate only the switched neural energy. The table and
+            # the switching function supply their own force and virial terms.
+            force, virial, atom_virial = self.descrpt.prod_force_virial(
+                atom_ener, natoms
+            )
             sw_force = op_module.soft_min_force(
                 energy_diff, sw_deriv, nlist, natoms, n_a_sel=nnei_a, n_r_sel=nnei_r
             )
             force = force + sw_force + tab_force
 
-        force = tf.reshape(force, [-1, 3 * natoms[1]])
-        if self.spin is not None:
-            # split and concatenate force to compute local atom force and magnetic force
-            judge = tf.equal(natoms[0], natoms[1])
-            force = tf.cond(
-                judge,
-                lambda: self.natoms_match(force, natoms),
-                lambda: self.natoms_not_match(force, natoms, atype),
-            )
-
-        force = tf.reshape(force, [-1, 3 * natoms[1]], name="o_force" + suffix)
-
-        if self.srtab is not None:
             sw_virial, sw_atom_virial = op_module.soft_min_virial(
                 energy_diff,
                 sw_deriv,
@@ -341,6 +414,35 @@ class EnerModel(StandardModel):
                 + sw_virial
                 + tf.reduce_sum(tf.reshape(tab_atom_virial, [-1, natoms[1], 9]), axis=1)
             )
+        else:
+            energy_raw = atom_ener
+            force, virial, atom_virial = self.descrpt.prod_force_virial(
+                atom_ener, natoms
+            )
+
+        nloc_atom = (
+            natoms[0]
+            if self.spin is None
+            else tf.reduce_sum(natoms[2 : 2 + len(self.spin.use_spin)])
+        )
+        energy_raw = tf.reshape(
+            energy_raw, [-1, nloc_atom], name="o_atom_energy" + suffix
+        )
+        energy = tf.reduce_sum(
+            global_cvt_2_ener_float(energy_raw), axis=1, name="o_energy" + suffix
+        )
+
+        force = tf.reshape(force, [-1, 3 * natoms[1]])
+        if self.spin is not None:
+            # split and concatenate force to compute local atom force and magnetic force
+            judge = tf.equal(natoms[0], natoms[1])
+            force = tf.cond(
+                judge,
+                lambda: self.natoms_match(force, natoms),
+                lambda: self.natoms_not_match(force, natoms, atype),
+            )
+
+        force = tf.reshape(force, [-1, 3 * natoms[1]], name="o_force" + suffix)
 
         virial = tf.reshape(virial, [-1, 9], name="o_virial" + suffix)
         atom_virial = tf.reshape(
@@ -397,7 +499,7 @@ class EnerModel(StandardModel):
                 graph, graph_def, suffix=suffix, model_type=model_type
             )
 
-    def natoms_match(self, force, natoms):
+    def natoms_match(self, force: tf.Tensor, natoms: tf.Tensor) -> tf.Tensor:
         use_spin = self.spin.use_spin
         virtual_len = self.spin.virtual_len
         spin_norm = self.spin.spin_norm
@@ -439,7 +541,9 @@ class EnerModel(StandardModel):
         force = loc_force
         return force
 
-    def natoms_not_match(self, force, natoms, atype):
+    def natoms_not_match(
+        self, force: tf.Tensor, natoms: tf.Tensor, atype: tf.Tensor
+    ) -> tf.Tensor:
         # if ghost atoms exist, compute ghost atom force and magnetic force
         # compute ghost atom force and magnetic force
         use_spin = self.spin.use_spin

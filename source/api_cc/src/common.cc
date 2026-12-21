@@ -10,6 +10,9 @@
 #include <string>
 
 #include "AtomMap.h"
+#ifndef BUILD_TENSORFLOW
+#include "BackendPlugin.h"
+#endif
 #include "device.h"
 #if defined(_WIN32)
 #if defined(_WIN32_WINNT)
@@ -182,8 +185,14 @@ void deepmd::select_real_atoms_coord(std::vector<VALUETYPE>& dcoord,
   nloc_real = nall_real - nghost_real;
   dcoord.resize(static_cast<size_t>(nframes) * nall_real * 3);
   datype.resize(nall_real);
-  // fwd map
-  select_map<VALUETYPE>(dcoord, dcoord_, fwd_map, 3, nframes, nall_real, nall);
+  // Coordinate buffers can contain an extended atom set while aparam keeps
+  // the caller's original atom stride (for example DeepSpin virtual atoms).
+  // Infer the coordinate stride from its own frame-major buffer instead of
+  // reusing the aparam atom count supplied through ``nall``.
+  const int coord_nall = dcoord_.size() / static_cast<size_t>(nframes) / 3;
+  assert(static_cast<size_t>(nframes) * coord_nall * 3 == dcoord_.size());
+  select_map<VALUETYPE>(dcoord, dcoord_, fwd_map, 3, nframes, nall_real,
+                        coord_nall);
   select_map<int>(datype, datype_, fwd_map, 1);
   // aparam
   if (daparam > 0) {
@@ -283,6 +292,17 @@ void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
   }
 }
 
+std::vector<std::intptr_t> deepmd::pack_comm_sendlist_pointers(
+    int* const* sendlist, int nswap) {
+  std::vector<std::intptr_t> pointer_addresses;
+  pointer_addresses.reserve(nswap);
+  for (int iswap = 0; iswap < nswap; ++iswap) {
+    pointer_addresses.push_back(
+        reinterpret_cast<std::intptr_t>(sendlist[iswap]));
+  }
+  return pointer_addresses;
+}
+
 void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
                                                const int natoms) {
   const bool dense = natoms >= 0;
@@ -331,13 +351,13 @@ void deepmd::NeighborListData::shuffle(const AtomMap& map) {
 void deepmd::NeighborListData::shuffle(const std::vector<int>& fwd_map) {
   int nloc = fwd_map.size();
   for (unsigned ii = 0; ii < ilist.size(); ++ii) {
-    if (ilist[ii] < nloc) {
+    if (ilist[ii] >= 0 && ilist[ii] < nloc) {
       ilist[ii] = fwd_map[ilist[ii]];
     }
   }
   for (unsigned ii = 0; ii < jlist.size(); ++ii) {
     for (unsigned jj = 0; jj < jlist[ii].size(); ++jj) {
-      if (jlist[ii][jj] < nloc) {
+      if (jlist[ii][jj] >= 0 && jlist[ii][jj] < nloc) {
         jlist[ii][jj] = fwd_map[jlist[ii][jj]];
       }
     }
@@ -487,13 +507,7 @@ static inline void _load_single_op_library(std::string library_name) {
   _load_library_path(dso_path);
 }
 
-void deepmd::load_op_library() {
-#ifdef BUILD_TENSORFLOW
-  _load_single_op_library("deepmd_op");
-#endif
-#ifdef BUILD_PYTORCH
-  _load_single_op_library("deepmd_op_pt");
-#endif
+static inline void _load_customized_plugins() {
   // load customized plugins
   const char* env_customized_plugins = std::getenv("DP_PLUGIN_PATH");
   if (env_customized_plugins) {
@@ -511,6 +525,31 @@ void deepmd::load_op_library() {
       _load_library_path(plugin);
     }
   }
+}
+
+void deepmd::load_op_library() {
+#ifdef BUILD_TENSORFLOW
+  _load_single_op_library("deepmd_op");
+#endif
+#ifdef BUILD_PYTORCH
+  _load_single_op_library("deepmd_op_pt");
+#endif
+#ifdef BUILD_PADDLE
+  _load_single_op_library("deepmd_op_pd");
+#endif
+  _load_customized_plugins();
+}
+
+void deepmd::load_op_library(DPBackend backend) {
+  if (deepmd::DPBackend::TensorFlow == backend) {
+    _load_single_op_library("deepmd_op");
+  } else if (deepmd::DPBackend::PyTorch == backend ||
+             deepmd::DPBackend::PyTorchExportable == backend) {
+    _load_single_op_library("deepmd_op_pt");
+  } else if (deepmd::DPBackend::Paddle == backend) {
+    _load_single_op_library("deepmd_op_pd");
+  }
+  _load_customized_plugins();
 }
 
 std::string deepmd::name_prefix(const std::string& scope) {
@@ -1298,8 +1337,7 @@ void deepmd::convert_pbtxt_to_pb(std::string fn_pb_txt, std::string fn_pb) {
                       std::ios::out | std::ios::trunc | std::ios::binary);
   graph_def.SerializeToOstream(&output);
 #else
-  throw deepmd::deepmd_exception(
-      "convert_pbtxt_to_pb: TensorFlow backend is not enabled.");
+  convert_pbtxt_to_pb_from_plugin(fn_pb_txt, fn_pb);
 #endif
 }
 
@@ -1505,15 +1543,24 @@ void deepmd::print_summary(const std::string& pre) {
 }
 
 deepmd::DPBackend deepmd::get_backend(const std::string& model) {
+  auto has_suffix = [](const std::string& value, const std::string& suffix) {
+    return value.length() >= suffix.length() &&
+           value.substr(value.length() - suffix.length()) == suffix;
+  };
   if (model.length() >= 4 && model.substr(model.length() - 4) == ".pth") {
     return deepmd::DPBackend::PyTorch;
+  } else if (model.length() >= 4 &&
+             model.substr(model.length() - 4) == ".pt2") {
+    return deepmd::DPBackend::PyTorchExportable;
   } else if (model.length() >= 3 && model.substr(model.length() - 3) == ".pb") {
     return deepmd::DPBackend::TensorFlow;
-  } else if (model.length() >= 11 &&
-             model.substr(model.length() - 11) == ".savedmodel") {
+  } else if (has_suffix(model, ".savedmodel") ||
+             has_suffix(model, ".savedmodeltf")) {
     return deepmd::DPBackend::JAX;
   } else if ((model.length() >= 5 &&
-              model.substr(model.length() - 5) == ".json")) {
+              model.substr(model.length() - 5) == ".json") ||
+             (model.length() >= 8 &&
+              model.substr(model.length() - 8) == ".pdmodel")) {
     return deepmd::DPBackend::Paddle;
   }
   throw deepmd::deepmd_exception("Unsupported model file format");

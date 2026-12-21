@@ -1,9 +1,12 @@
-# new in 3.16: GET_RUNTIME_DEPENDENCIES, target_precompile_headers
-cmake_minimum_required(VERSION 3.16)
+# new in 3.25: RUN_OUTPUT_STDOUT_VARIABLE
+cmake_minimum_required(VERSION 3.25.2)
 project(DeePMD)
+include(CMakePackageConfigHelpers)
 
 option(ENABLE_TENSORFLOW "Enable TensorFlow interface" OFF)
 option(ENABLE_PYTORCH "Enable PyTorch interface" OFF)
+option(DEEPMD_BYPASS_TORCH_CUDA_CHECK
+       "Bypass PyTorch CUDA toolkit discovery when nvcc is unavailable" ON)
 option(ENABLE_JAX "Enable JAX interface" OFF)
 if(ENABLE_TENSORFLOW)
   # JAX requires TF C interface, contained in TF C++ library
@@ -11,6 +14,9 @@ if(ENABLE_TENSORFLOW)
 endif()
 option(ENABLE_PADDLE "Enable Paddle interface" OFF)
 option(BUILD_TESTING "Build test and enable coverage" OFF)
+option(ALLOW_NO_BACKEND
+       "Allow a backend-neutral C/C++ build without built-in backend plugins"
+       OFF)
 set(DEEPMD_C_ROOT
     ""
     CACHE PATH "Path to imported DeePMD-kit C library")
@@ -47,6 +53,8 @@ if(ENABLE_PADDLE)
         set(DOWNLOAD_URL
             "https://paddle-qa.bj.bcebos.com/paddle-pipeline/GITHUB_Docker_Compile_Test_Cuda118_cudnn897_Trt8616_D1/6ed5dd3833c32c3b21e14b1fb1a71f5a535a0fcc/paddle_inference.tgz"
         )
+        set(DOWNLOAD_SHA256
+            "89963f601a3469270080cca076327da1e6c5e8f0c0ee3aa5e0e0371b2b8c2cb7")
       elseif(CUDA_MAJOR_VERSION VERSION_EQUAL "12")
         message(
           STATUS
@@ -55,6 +63,8 @@ if(ENABLE_PADDLE)
         set(DOWNLOAD_URL
             "https://paddle-qa.bj.bcebos.com/paddle-pipeline/GITHUB_Docker_Compile_Test_Cuda126_cudnn951_Trt105018_D1/6ed5dd3833c32c3b21e14b1fb1a71f5a535a0fcc/paddle_inference.tgz"
         )
+        set(DOWNLOAD_SHA256
+            "5318eb879f4930d4b08e52c5e040c0b4b96d4afae62bf57bcae031fff0396551")
       else()
         message(
           FATAL_ERROR
@@ -69,13 +79,47 @@ if(ENABLE_PADDLE)
       set(DOWNLOAD_URL
           "https://paddle-qa.bj.bcebos.com/paddle-pipeline/GITHUB_Docker_Compile_Test_Cpu_Mkl_Avx_D1/6ed5dd3833c32c3b21e14b1fb1a71f5a535a0fcc/paddle_inference.tgz"
       )
+      set(DOWNLOAD_SHA256
+          "6adeccb3920e92ddea3e7f36eee770bc10f7b51bab63ed96b9bbade47951de30")
     endif()
     set(TGZ_FILE "${CMAKE_BINARY_DIR}/paddle_inference.tgz")
     set(EXTRACTED_DIR "${CMAKE_BINARY_DIR}/paddle_inference_install_dir")
-    file(DOWNLOAD ${DOWNLOAD_URL} ${TGZ_FILE})
+    file(
+      DOWNLOAD ${DOWNLOAD_URL} ${TGZ_FILE}
+      EXPECTED_HASH SHA256=${DOWNLOAD_SHA256}
+      STATUS PADDLE_DOWNLOAD_STATUS)
+    list(GET PADDLE_DOWNLOAD_STATUS 0 PADDLE_DOWNLOAD_STATUS_CODE)
+    list(GET PADDLE_DOWNLOAD_STATUS 1 PADDLE_DOWNLOAD_STATUS_MESSAGE)
+    if(NOT PADDLE_DOWNLOAD_STATUS_CODE EQUAL 0)
+      message(
+        FATAL_ERROR
+          "Failed to download Paddle inference library from ${DOWNLOAD_URL} (status ${PADDLE_DOWNLOAD_STATUS_CODE}): ${PADDLE_DOWNLOAD_STATUS_MESSAGE}"
+      )
+    endif()
+    # Some CMake versions report an EXPECTED_HASH mismatch separately from the
+    # transport status, so verify it explicitly before changing the cache.
+    file(SHA256 "${TGZ_FILE}" PADDLE_ACTUAL_SHA256)
+    if(NOT "${PADDLE_ACTUAL_SHA256}" STREQUAL "${DOWNLOAD_SHA256}")
+      message(
+        FATAL_ERROR
+          "SHA256 mismatch for ${TGZ_FILE}: expected ${DOWNLOAD_SHA256}, got ${PADDLE_ACTUAL_SHA256}"
+      )
+    endif()
     message(STATUS "Downloading finished, extracting...")
-    execute_process(COMMAND ${CMAKE_COMMAND} -E tar -xzvf ${TGZ_FILE}
-                    OUTPUT_QUIET)
+    execute_process(
+      COMMAND ${CMAKE_COMMAND} -E tar -xzvf ${TGZ_FILE}
+      OUTPUT_QUIET
+      ERROR_VARIABLE PADDLE_EXTRACT_ERROR
+      RESULT_VARIABLE PADDLE_EXTRACT_STATUS
+      WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+    if(NOT PADDLE_EXTRACT_STATUS STREQUAL "0")
+      message(
+        FATAL_ERROR
+          "Failed to extract ${TGZ_FILE} (status ${PADDLE_EXTRACT_STATUS}): ${PADDLE_EXTRACT_ERROR}"
+      )
+    endif()
+    # Cache the inferred location only after both steps succeed. Otherwise a
+    # failed configure would cause retries to skip this download block.
     file(REMOVE ${TGZ_FILE})
     set(PADDLE_INFERENCE_DIR
         ${EXTRACTED_DIR}
@@ -244,8 +288,14 @@ set(DP_VARIANT "cpu")
 
 # define USE_CUDA_TOOLKIT
 if(USE_CUDA_TOOLKIT)
-  cmake_minimum_required(VERSION 3.23)
+  cmake_minimum_required(VERSION 3.25.2)
   find_package(CUDAToolkit REQUIRED)
+  # CUDA 13.0+ requires C++17
+  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
+    set_if_higher(CMAKE_CXX_STANDARD 17)
+    message(
+      STATUS "CUDA ${CUDAToolkit_VERSION} detected, setting C++ standard to 17")
+  endif()
   if(NOT DEFINED CMAKE_CUDA_COMPILER)
     set(CMAKE_CUDA_COMPILER ${CUDAToolkit_NVCC_EXECUTABLE})
   endif()
@@ -261,7 +311,7 @@ endif(USE_CUDA_TOOLKIT)
 
 # define USE_ROCM_TOOLKIT
 if(USE_ROCM_TOOLKIT)
-  cmake_minimum_required(VERSION 3.21)
+  cmake_minimum_required(VERSION 3.25.2)
   include(CMakeDetermineHIPCompiler)
   list(APPEND CMAKE_PREFIX_PATH ${CMAKE_HIP_COMPILER_ROCM_ROOT})
   find_package(hip REQUIRED)
@@ -328,8 +378,36 @@ if(BUILD_CPP_IF
   list(APPEND CMAKE_PREFIX_PATH ${PYTORCH_CMAKE_PREFIX_PATH})
 endif()
 if(ENABLE_PYTORCH AND NOT DEEPMD_C_ROOT)
+  if(DEEPMD_BYPASS_TORCH_CUDA_CHECK AND NOT USE_CUDA_TOOLKIT)
+    find_package(CUDAToolkit QUIET)
+    if(CUDAToolkit_FOUND)
+      set(DEEPMD_NVCC_EXECUTABLE ${CUDAToolkit_NVCC_EXECUTABLE})
+    else()
+      set(DEEPMD_NVCC_EXECUTABLE "DEEPMD_NVCC_EXECUTABLE-NOTFOUND")
+    endif()
+    if(NOT DEEPMD_NVCC_EXECUTABLE AND NOT TARGET torch::cudart)
+      message(
+        STATUS
+          "CUDAToolkit/nvcc not found; bypassing PyTorch CUDA toolkit discovery for this CPU-only build"
+      )
+      add_library(torch::cudart INTERFACE IMPORTED)
+    endif()
+  endif()
   find_package(Torch REQUIRED)
-  if(NOT Torch_VERSION VERSION_LESS "2.1.0")
+  # TorchConfig populates TORCH_CUDA_LIBRARIES only when PyTorch itself was
+  # built with CUDA. The fused graph-lower operators in op/pt include ATen CUDA
+  # headers and link libtorch_cuda, so they can be compiled only against a
+  # CUDA-enabled PyTorch: a CPU-only wheel ships the ATen/c10 CUDA headers but
+  # neither the generated c10/cuda/impl/cuda_cmake_macros.h nor libtorch_cuda.
+  if(TORCH_CUDA_LIBRARIES)
+    set(DEEPMD_TORCH_HAS_CUDA TRUE)
+  else()
+    set(DEEPMD_TORCH_HAS_CUDA FALSE)
+  endif()
+  # PyTorch 2.14 raised the minimum C++ standard from C++17 to C++20.
+  if(NOT Torch_VERSION VERSION_LESS "2.14.0")
+    set_if_higher(CMAKE_CXX_STANDARD 20)
+  elseif(NOT Torch_VERSION VERSION_LESS "2.1.0")
     set_if_higher(CMAKE_CXX_STANDARD 17)
   elseif(NOT Torch_VERSION VERSION_LESS "1.5.0")
     set_if_higher(CMAKE_CXX_STANDARD 14)
@@ -373,7 +451,15 @@ if(ENABLE_PYTORCH AND NOT DEEPMD_C_ROOT)
   else()
     # Maybe in macos/windows
     if(NOT DEFINED OP_CXX_ABI)
-      set(OP_CXX_ABI 0)
+      if(UNIX
+         AND NOT APPLE
+         AND Torch_VERSION VERSION_GREATER_EQUAL "2.8.0")
+        # https://github.com/deepmodeling/deepmd-kit/issues/4877
+        # torch.compiled_with_cxx11_abi in PyTorch 2.8 always return True
+        set(OP_CXX_ABI 1)
+      else()
+        set(OP_CXX_ABI 0)
+      endif()
     endif()
     set(OP_CXX_ABI_PT "${OP_CXX_ABI}")
   endif()
@@ -423,7 +509,15 @@ if(NOT DEEPMD_C_ROOT)
      AND NOT ENABLE_JAX
      AND NOT ENABLE_PADDLE
      AND NOT BUILD_PY_IF)
-    message(FATAL_ERROR "No backend is enabled.")
+    if(ALLOW_NO_BACKEND)
+      message(STATUS "- none (backend-neutral C/C++ library only)")
+    else()
+      message(
+        FATAL_ERROR
+          "No backend is enabled. Enable at least one backend, or set "
+          "ALLOW_NO_BACKEND=ON for a backend-neutral C/C++ library that "
+          "loads backend plugins at runtime.")
+    endif()
   endif()
 endif()
 
@@ -472,11 +566,10 @@ if(BUILD_CPP_IF)
   if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 4.8)
     set(LIB_DEEPMD_NATIVE "deepmd_native_md")
     set(LIB_DEEPMD_IPI "deepmd_ipi")
-    set(LIB_DEEPMD_GROMACS "deepmd_gromacs")
   else()
     message(
       STATUS
-        "Your gcc/g++ version is ${CMAKE_CXX_COMPILER_VERSION}, so native MD, ipi and gromacs plugin are disabled. To enable them, use gcc/g++ >= 4.8."
+        "Your gcc/g++ version is ${CMAKE_CXX_COMPILER_VERSION}, so native MD and the i-PI driver are disabled. To enable them, use gcc/g++ >= 4.8."
     )
   endif()
 endif(BUILD_CPP_IF)
@@ -520,13 +613,16 @@ if(DEEPMD_C_ROOT)
 endif()
 
 if(NOT DEEPMD_C_ROOT)
+  add_subdirectory(lib/)
   if(ENABLE_TENSORFLOW)
     add_subdirectory(op/tf/)
   endif()
   if(ENABLE_PYTORCH)
     add_subdirectory(op/pt/)
   endif()
-  add_subdirectory(lib/)
+  if(ENABLE_PADDLE)
+    add_subdirectory(op/pd/)
+  endif()
 endif()
 if(BUILD_PY_IF)
   add_subdirectory(config/)
@@ -540,13 +636,10 @@ if(BUILD_CPP_IF)
   if(LAMMPS_VERSION OR NOT BUILD_PY_IF)
     add_subdirectory(lmp/)
   endif()
-  if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 4.8)
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 4.8)
     # add_subdirectory (md/)
     if(ENABLE_IPI OR NOT BUILD_PY_IF)
       add_subdirectory(ipi/)
-    endif()
-    if(NOT BUILD_PY_IF)
-      add_subdirectory(gmx/)
     endif()
   endif()
   if(BUILD_NODEJS_IF)
@@ -571,34 +664,35 @@ add_custom_target(lammps COMMAND ${CMAKE_COMMAND} -P
                                  ${CMAKE_CURRENT_BINARY_DIR}/cmake_lammps.cmake)
 
 # add configure file
-if(BUILD_CPP_IF
-   AND NOT BUILD_PY_IF
-   AND NOT DEEPMD_C_ROOT)
-  include(CMakePackageConfigHelpers)
+if(BUILD_CPP_IF AND NOT BUILD_PY_IF)
   set(targets_export_name
       ${CMAKE_PROJECT_NAME}Targets
       CACHE INTERNAL "")
   set(generated_dir
       "${CMAKE_CURRENT_BINARY_DIR}/generated"
       CACHE INTERNAL "")
-  set(cmake_files_install_dir
-      "${CMAKE_INSTALL_PREFIX}/lib/cmake/${CMAKE_PROJECT_NAME}")
+  set(cmake_files_install_dir "lib/cmake/${CMAKE_PROJECT_NAME}")
   set(version_file "${generated_dir}/${CMAKE_PROJECT_NAME}ConfigVersion.cmake")
   write_basic_package_version_file(
     ${version_file}
     VERSION $<IF:${GIT_SUMM}?${GIT_SUMM}:0.0.0>
     COMPATIBILITY AnyNewerVersion)
-  install(
-    EXPORT ${targets_export_name}
-    NAMESPACE ${CMAKE_PROJECT_NAME}::
-    DESTINATION ${cmake_files_install_dir})
   set(config_file "${generated_dir}/${CMAKE_PROJECT_NAME}Config.cmake")
   configure_package_config_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Config.cmake.in" "${config_file}"
     INSTALL_DESTINATION ${cmake_files_install_dir})
   install(FILES ${version_file} ${config_file}
           DESTINATION ${cmake_files_install_dir})
-endif(
-  BUILD_CPP_IF
-  AND NOT BUILD_PY_IF
-  AND NOT DEEPMD_C_ROOT)
+  if(DEEPMD_C_ROOT)
+    configure_file(
+      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/DeePMDImportedTargets.cmake.in"
+      "${generated_dir}/${targets_export_name}.cmake" @ONLY)
+    install(FILES "${generated_dir}/${targets_export_name}.cmake"
+            DESTINATION ${cmake_files_install_dir})
+  else()
+    install(
+      EXPORT ${targets_export_name}
+      NAMESPACE ${CMAKE_PROJECT_NAME}::
+      DESTINATION ${cmake_files_install_dir})
+  endif()
+endif()

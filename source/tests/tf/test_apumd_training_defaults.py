@@ -1,9 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import pytest
 
-from deepmd.tf.apumd.utils.config import (
-    ApumdConfig,
-)
+from deepmd.tf.apumd.utils.config import ApumdConfig
+from deepmd.tf.apumd.utils.fio import FioDic, FioTxt
+
+
+@pytest.mark.parametrize("suffix", [".json", ".npy", ".txt"])
+def test_missing_file_defaults_are_fresh(tmp_path, suffix):
+    reader = FioTxt() if suffix == ".txt" else FioDic()
+    path = str(tmp_path / ("absent" + suffix))
+    value = reader.load(path)
+    assert not value
+    assert reader.load(path) is not value
+    assert reader.load(path, None) is None
 
 
 @pytest.mark.parametrize(

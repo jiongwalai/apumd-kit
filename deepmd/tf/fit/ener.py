@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
 from typing import (
-    Optional,
+    Any,
 )
 
 import numpy as np
 
+from deepmd.dpmodel.utils.expert_route import (
+    reject_moe,
+)
 from deepmd.infer.deep_eval import (
     DeepEval,
 )
@@ -22,6 +25,13 @@ from deepmd.tf.env import (
 from deepmd.tf.fit.fitting import (
     Fitting,
 )
+from deepmd.tf.fit.stat import (
+    load_param_stats,
+    make_aparam_stats,
+    make_fparam_stats,
+    save_param_stats,
+    stats_avg_std,
+)
 from deepmd.tf.infer import (
     DeepPotential,
 )
@@ -33,14 +43,14 @@ from deepmd.tf.loss.ener import (
 from deepmd.tf.loss.loss import (
     Loss,
 )
-from deepmd.tf.apumd.fit.ener import (
-    one_layer_apumd,
-)
 from deepmd.tf.nvnmd.fit.ener import (
     one_layer_nvnmd,
 )
+from deepmd.tf.apumd.fit.ener import (
+    one_layer_apumd,
+)
 from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
+    get_model_config,
 )
 from deepmd.tf.nvnmd.utils.config import (
     nvnmd_cfg,
@@ -51,6 +61,9 @@ from deepmd.tf.utils.errors import (
 from deepmd.tf.utils.graph import (
     get_fitting_net_variables_from_graph_def,
     get_tensor_by_name_from_graph,
+)
+from deepmd.tf.utils.learning_rate import (
+    LearningRateExp,
 )
 from deepmd.tf.utils.network import one_layer as one_layer_deepmd
 from deepmd.tf.utils.network import (
@@ -67,6 +80,9 @@ from deepmd.utils.data_system import (
 )
 from deepmd.utils.out_stat import (
     compute_stats_from_redu,
+)
+from deepmd.utils.path import (
+    DPPath,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -170,23 +186,24 @@ class EnerFitting(Fitting):
         numb_fparam: int = 0,
         numb_aparam: int = 0,
         dim_case_embd: int = 0,
-        rcond: Optional[float] = None,
+        rcond: float | None = None,
         tot_ener_zero: bool = False,
-        trainable: Optional[list[bool]] = None,
-        seed: Optional[int] = None,
+        trainable: list[bool] | None = None,
+        seed: int | None = None,
         atom_ener: list[float] = [],
         activation_function: str = "tanh",
         precision: str = "default",
         uniform_seed: bool = False,
-        layer_name: Optional[list[Optional[str]]] = None,
+        layer_name: list[str | None] | None = None,
         use_aparam_as_mask: bool = False,
-        spin: Optional[Spin] = None,
+        spin: Spin | None = None,
         mixed_types: bool = False,
-        type_map: Optional[list[str]] = None,  # to be compat with input
-        default_fparam: Optional[list[float]] = None,  # to be compat with input
-        **kwargs,
+        type_map: list[str] | None = None,  # to be compat with input
+        default_fparam: list[float] | None = None,  # to be compat with input
+        **kwargs: Any,
     ) -> None:
         """Constructor."""
+        reject_moe(kwargs, "fitting network")
         # model param
         self.ntypes = ntypes
         self.dim_descrpt = dim_descrpt
@@ -287,7 +304,9 @@ class EnerFitting(Fitting):
             all_stat, rcond=self.rcond, mixed_type=mixed_type
         )
 
-    def _compute_output_stats(self, all_stat, rcond=1e-3, mixed_type=False):
+    def _compute_output_stats(
+        self, all_stat: dict[str, Any], rcond: float = 1e-3, mixed_type: bool = False
+    ) -> tuple:
         data = all_stat["energy"]
         # data[sys_idx][batch_idx][frame_idx]
         sys_ener = []
@@ -335,7 +354,12 @@ class EnerFitting(Fitting):
         )
         return energy_shift.ravel()
 
-    def compute_input_stats(self, all_stat: dict, protection: float = 1e-2) -> None:
+    def compute_input_stats(
+        self,
+        all_stat: dict,
+        protection: float = 1e-2,
+        stat_file_path: DPPath | None = None,
+    ) -> None:
         """Compute the input statistics.
 
         Parameters
@@ -346,54 +370,44 @@ class EnerFitting(Fitting):
             can be prepared by model.make_stat_input
         protection
             Divided-by-zero protection
+        stat_file_path
+            The path to the stat file.
         """
         # stat fparam
         if self.numb_fparam > 0:
-            cat_data = np.concatenate(all_stat["fparam"], axis=0)
-            cat_data = np.reshape(cat_data, [-1, self.numb_fparam])
-            self.fparam_avg = np.average(cat_data, axis=0)
-            self.fparam_std = np.std(cat_data, axis=0)
-            for ii in range(self.fparam_std.size):
-                if self.fparam_std[ii] < protection:
-                    self.fparam_std[ii] = protection
+            fparam_stats = load_param_stats(stat_file_path, "fparam", self.numb_fparam)
+            if fparam_stats is None:
+                fparam_stats = make_fparam_stats(all_stat, self.numb_fparam)
+                save_param_stats(stat_file_path, "fparam", fparam_stats)
+            self.fparam_avg, self.fparam_std = stats_avg_std(fparam_stats, protection)
             self.fparam_inv_std = 1.0 / self.fparam_std
         # stat aparam
         if self.numb_aparam > 0:
-            sys_sumv = []
-            sys_sumv2 = []
-            sys_sumn = []
-            for ss_ in all_stat["aparam"]:
-                ss = np.reshape(ss_, [-1, self.numb_aparam])
-                sys_sumv.append(np.sum(ss, axis=0))
-                sys_sumv2.append(np.sum(np.multiply(ss, ss), axis=0))
-                sys_sumn.append(ss.shape[0])
-            sumv = np.sum(sys_sumv, axis=0)
-            sumv2 = np.sum(sys_sumv2, axis=0)
-            sumn = np.sum(sys_sumn)
-            self.aparam_avg = (sumv) / sumn
-            self.aparam_std = self._compute_std(sumv2, sumv, sumn)
-            for ii in range(self.aparam_std.size):
-                if self.aparam_std[ii] < protection:
-                    self.aparam_std[ii] = protection
+            aparam_stats = load_param_stats(stat_file_path, "aparam", self.numb_aparam)
+            if aparam_stats is None:
+                aparam_stats = make_aparam_stats(all_stat, self.numb_aparam)
+                save_param_stats(stat_file_path, "aparam", aparam_stats)
+            self.aparam_avg, self.aparam_std = stats_avg_std(aparam_stats, protection)
             self.aparam_inv_std = 1.0 / self.aparam_std
 
-    def _compute_std(self, sumv2, sumv, sumn):
+    def _compute_std(self, sumv2: float, sumv: float, sumn: int) -> float:
         return np.sqrt(sumv2 / sumn - np.multiply(sumv / sumn, sumv / sumn))
 
     @cast_precision
     def _build_lower(
         self,
-        start_index,
-        natoms,
-        inputs,
-        fparam=None,
-        aparam=None,
-        bias_atom_e=0.0,
-        type_suffix="",
-        suffix="",
-        reuse=None,
-    ):
+        start_index: int,
+        natoms: tf.Tensor,
+        inputs: tf.Tensor,
+        fparam: tf.Tensor | None = None,
+        aparam: tf.Tensor | None = None,
+        bias_atom_e: float = 0.0,
+        type_suffix: str = "",
+        suffix: str = "",
+        reuse: bool | None = None,
+    ) -> tf.Tensor:
         # cut-out inputs
+        apumd_cfg = get_model_config()
         inputs_i = tf.slice(inputs, [0, start_index, 0], [-1, natoms, -1])
         inputs_i = tf.reshape(inputs_i, [-1, self.dim_descrpt])
         layer = inputs_i
@@ -418,7 +432,7 @@ class EnerFitting(Fitting):
             one_layer = one_layer_nvnmd
         else:
             one_layer = one_layer_deepmd
-        for ii in range(0, len(self.n_neuron)):
+        for ii in range(len(self.n_neuron)):
             if self.layer_name is not None and self.layer_name[ii] is not None:
                 layer_suffix = "share_" + self.layer_name[ii] + type_suffix
                 layer_reuse = tf.AUTO_REUSE
@@ -486,8 +500,8 @@ class EnerFitting(Fitting):
         self,
         inputs: tf.Tensor,
         natoms: tf.Tensor,
-        input_dict: Optional[dict] = None,
-        reuse: Optional[bool] = None,
+        input_dict: dict | None = None,
+        reuse: bool | None = None,
         suffix: str = "",
     ) -> tf.Tensor:
         """Build the computational graph for fitting net.
@@ -515,11 +529,12 @@ class EnerFitting(Fitting):
         ener
             The system energy
         """
+        apumd_cfg = get_model_config()
         if input_dict is None:
             input_dict = {}
         bias_atom_e = self.bias_atom_e
-        type_embedding = input_dict.get("type_embedding", None)
-        atype = input_dict.get("atype", None)
+        type_embedding = input_dict.get("type_embedding")
+        atype = input_dict.get("atype")
         if self.numb_fparam > 0:
             if self.fparam_avg is None:
                 self.fparam_avg = 0.0
@@ -555,8 +570,10 @@ class EnerFitting(Fitting):
             # fix the bug: CNN and QNN have different t_bias_atom_e.
             if "t_bias_atom_e" in apumd_cfg.weight.keys():
                 self.bias_atom_e = apumd_cfg.weight["t_bias_atom_e"]
-        elif nvnmd_cfg.enable and "t_bias_atom_e" in nvnmd_cfg.weight:
-            self.bias_atom_e = nvnmd_cfg.weight["t_bias_atom_e"]
+        if nvnmd_cfg.enable:
+            # fix the bug: CNN and QNN have different t_bias_atom_e.
+            if "t_bias_atom_e" in nvnmd_cfg.weight.keys():
+                self.bias_atom_e = nvnmd_cfg.weight["t_bias_atom_e"]
 
         with tf.variable_scope("fitting_attr" + suffix, reuse=reuse):
             t_dfparam = tf.constant(self.numb_fparam, name="dfparam", dtype=tf.int32)
@@ -655,18 +672,18 @@ class EnerFitting(Fitting):
             atype_filter = tf.cast(self.atype_nloc >= 0, GLOBAL_TF_FLOAT_PRECISION)
             self.atype_nloc = tf.reshape(self.atype_nloc, [-1])
         if (
+            nvnmd_cfg.enable
+            and nvnmd_cfg.quantize_descriptor
+            and nvnmd_cfg.restore_descriptor
+            and (nvnmd_cfg.version == 1)
+        ):
+            type_embedding = nvnmd_cfg.map["t_ebd"]
+        if (
             apumd_cfg.enable
             and apumd_cfg.quantize_descriptor
             and apumd_cfg.restore_descriptor
         ):
             type_embedding = apumd_cfg.map["t_ebd"]
-        elif (
-            nvnmd_cfg.enable
-            and nvnmd_cfg.quantize_descriptor
-            and nvnmd_cfg.restore_descriptor
-            and nvnmd_cfg.version == 1
-        ):
-            type_embedding = nvnmd_cfg.map["t_ebd"]
         if type_embedding is not None:
             # keep old behavior
             self.mixed_types = True
@@ -836,12 +853,12 @@ class EnerFitting(Fitting):
 
     def change_energy_bias(
         self,
-        data,
-        frozen_model,
-        origin_type_map,
-        full_type_map,
-        bias_adjust_mode="change-by-statistic",
-        ntest=10,
+        data: DeepmdDataSystem,
+        frozen_model: str,
+        origin_type_map: list,
+        full_type_map: list,
+        bias_adjust_mode: str = "change-by-statistic",
+        ntest: int = 10,
     ) -> None:
         dp = None
         if bias_adjust_mode == "change-by-statistic":
@@ -857,7 +874,7 @@ class EnerFitting(Fitting):
             ntest=ntest,
         )
 
-    def enable_mixed_precision(self, mixed_prec: Optional[dict] = None) -> None:
+    def enable_mixed_precision(self, mixed_prec: dict | None = None) -> None:
         """Receive the mixed precision setting.
 
         Parameters
@@ -868,14 +885,14 @@ class EnerFitting(Fitting):
         self.mixed_prec = mixed_prec
         self.fitting_precision = get_precision(mixed_prec["output_prec"])
 
-    def get_loss(self, loss: dict, lr) -> Loss:
+    def get_loss(self, loss: dict, lr: LearningRateExp) -> Loss:
         """Get the loss function.
 
         Parameters
         ----------
         loss : dict
             The loss function parameters.
-        lr : LearningRateExp
+        lr : LearningRateSchedule
             The learning rate.
 
         Returns
@@ -895,7 +912,7 @@ class EnerFitting(Fitting):
             raise RuntimeError("unknown loss type")
 
     @classmethod
-    def deserialize(cls, data: dict, suffix: str = ""):
+    def deserialize(cls, data: dict, suffix: str = "") -> "EnerFitting":
         """Deserialize the model.
 
         Parameters
@@ -909,7 +926,12 @@ class EnerFitting(Fitting):
             The deserialized model
         """
         data = data.copy()
-        check_version_compatibility(data.pop("@version", 1), 4, 1)
+        version = data.pop("@version", 1)
+        check_version_compatibility(version, 5, 1)
+        if version >= 5 and data.pop("vacuum_ref"):
+            raise NotImplementedError(
+                "vacuum_ref is not supported by the TensorFlow backend"
+            )
         fitting = cls(**data)
         fitting.fitting_net_variables = cls.deserialize_network(
             data["nets"],
@@ -935,7 +957,7 @@ class EnerFitting(Fitting):
         data = {
             "@class": "Fitting",
             "type": "ener",
-            "@version": 4,
+            "@version": 5,
             "var_name": "energy",
             "ntypes": self.ntypes,
             "dim_descrpt": self.dim_descrpt + self.tebd_dim,
@@ -950,6 +972,7 @@ class EnerFitting(Fitting):
             "rcond": self.rcond,
             "tot_ener_zero": self.tot_ener_zero,
             "trainable": self.trainable,
+            "vacuum_ref": False,
             "atom_ener": self.atom_ener_v,
             "activation_function": self.activation_function_name,
             "precision": self.fitting_precision.name,
@@ -970,6 +993,7 @@ class EnerFitting(Fitting):
                 activation_function=self.activation_function_name,
                 resnet_dt=self.resnet_dt,
                 variables=self.fitting_net_variables,
+                trainable=self.trainable,
                 suffix=suffix,
             ),
             "@variables": {
@@ -1009,9 +1033,9 @@ def change_energy_bias_lower(
     origin_type_map: list[str],
     full_type_map: list[str],
     bias_atom_e: np.ndarray,
-    bias_adjust_mode="change-by-statistic",
-    ntest=10,
-):
+    bias_adjust_mode: str = "change-by-statistic",
+    ntest: int = 10,
+) -> np.ndarray:
     """Change the energy bias according to the input data and the pretrained model.
 
     Parameters
@@ -1046,7 +1070,8 @@ def change_energy_bias_lower(
     for sys in data.data_systems:
         test_data = sys.get_test()
         nframes = test_data["box"].shape[0]
-        numb_test = min(nframes, ntest)
+        # ntest <= 0 means using all frames in the system
+        numb_test = nframes if ntest <= 0 else min(nframes, ntest)
         if mixed_type:
             atype = test_data["type"][:numb_test].reshape([numb_test, -1])
         else:

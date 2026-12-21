@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import os
-import subprocess as sp
-import sys
 from pathlib import (
     Path,
 )
@@ -10,6 +8,12 @@ import numpy as np
 import pytest
 from lammps import (
     PyLammps,
+)
+from lammps_test_utils import (
+    make_atomic_lammps,
+)
+from model_convert import (
+    ensure_converted_pb,
 )
 from write_lmp_data import (
     write_lmp_data,
@@ -244,15 +248,15 @@ type_HO = np.array([2, 1, 1, 2, 1, 1, 3])
 # https://github.com/lammps/lammps/blob/1e1311cf401c5fc2614b5d6d0ff3230642b76597/src/update.cpp#L193
 nktv2p = 1.6021765e6
 
-sp.check_output(
-    f"{sys.executable} -m deepmd convert-from pbtxt -i {pbtxt_file.resolve()} -o {pb_file.resolve()}".split()
-)
-sp.check_output(
-    f"{sys.executable} -m deepmd convert-from pbtxt -i {pbtxt_file2.resolve()} -o {pb_file2.resolve()}".split()
-)
-
 
 def setup_module() -> None:
+    if os.environ.get("ENABLE_TENSORFLOW", "1") != "1":
+        pytest.skip(
+            "Skip test because TensorFlow support is not enabled.",
+        )
+    ensure_converted_pb(pbtxt_file, pb_file)
+    ensure_converted_pb(pbtxt_file2, pb_file2)
+
     write_lmp_data(box, coord, type_OH, data_file)
     write_lmp_data(box, coord, type_HO, data_type_map_file)
 
@@ -263,19 +267,7 @@ def teardown_module() -> None:
 
 
 def _lammps(data_file) -> PyLammps:
-    lammps = PyLammps()
-    lammps.units("metal")
-    lammps.boundary("p p p")
-    lammps.atom_style("atomic")
-    lammps.neighbor("2.0 bin")
-    lammps.neigh_modify("every 10 delay 0 check no")
-    lammps.read_data(data_file.resolve())
-    lammps.mass("1 16")
-    lammps.mass("2 2")
-    lammps.mass("3 16")
-    lammps.timestep(0.0005)
-    lammps.fix("1 all nve")
-    return lammps
+    return make_atomic_lammps(data_file, masses=(16, 2, 16))
 
 
 @pytest.fixture
@@ -320,7 +312,7 @@ def test_pair_deepmd_virial(lammps) -> None:
         assert lammps.atoms[ii].force == pytest.approx(
             expected_f[lammps.atoms[ii].id - 1]
         )
-    idx_map = lammps.lmp.numpy.extract_atom("id") - 1
+    idx_map = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
     for ii in range(9):
         assert np.array(
             lammps.variables[f"virial{ii}"].value
@@ -371,7 +363,7 @@ def test_pair_deepmd_model_devi_virial(lammps) -> None:
         assert lammps.atoms[ii].force == pytest.approx(
             expected_f[lammps.atoms[ii].id - 1]
         )
-    idx_map = lammps.lmp.numpy.extract_atom("id") - 1
+    idx_map = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
     for ii in range(9):
         assert np.array(
             lammps.variables[f"virial{ii}"].value

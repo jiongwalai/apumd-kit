@@ -7,8 +7,12 @@ from typing import (
 from deepmd.dpmodel.common import (
     NativeOP,
 )
+from deepmd.dpmodel.utils.network import EmbeddingNet as EmbeddingNetDP
+from deepmd.dpmodel.utils.network import FittingNet as FittingNetDP
+from deepmd.dpmodel.utils.network import Identity as IdentityDP
 from deepmd.dpmodel.utils.network import LayerNorm as LayerNormDP
 from deepmd.dpmodel.utils.network import NativeLayer as NativeLayerDP
+from deepmd.dpmodel.utils.network import NativeNet as NativeNetDP
 from deepmd.dpmodel.utils.network import NetworkCollection as NetworkCollectionDP
 from deepmd.dpmodel.utils.network import (
     make_embedding_network,
@@ -16,7 +20,10 @@ from deepmd.dpmodel.utils.network import (
     make_multilayer_network,
 )
 from deepmd.jax.common import (
+    ArrayAPIMixin,
+    ArrayAPIVariable,
     flax_module,
+    register_dpmodel_mapping,
     to_jax_array,
 )
 from deepmd.jax.env import (
@@ -24,27 +31,25 @@ from deepmd.jax.env import (
 )
 
 
-class ArrayAPIParam(nnx.Param):
-    def __array__(self, *args, **kwargs):
-        return self.value.__array__(*args, **kwargs)
-
-    def __array_namespace__(self, *args, **kwargs):
-        return self.value.__array_namespace__(*args, **kwargs)
-
-    def __dlpack__(self, *args, **kwargs):
-        return self.value.__dlpack__(*args, **kwargs)
-
-    def __dlpack_device__(self, *args, **kwargs):
-        return self.value.__dlpack_device__(*args, **kwargs)
+class ArrayAPIParam(ArrayAPIMixin, nnx.Param):
+    """A trainable NNX variable exposing the array API."""
 
 
 @flax_module
 class NativeLayer(NativeLayerDP):
+    _jax_skip_auto_convert_attrs: ClassVar[set[str]] = {"w", "b", "idt"}
+
     def __setattr__(self, name: str, value: Any) -> None:
-        if name in {"w", "b", "idt"}:
+        # NNX graph reconstruction supplies typed variables before static
+        # attributes such as trainable. Those variables already carry the
+        # parameter policy and must retain their identity and metadata.
+        if name in {"w", "b", "idt"} and not isinstance(value, nnx.Variable):
             value = to_jax_array(value)
             if value is not None:
-                value = ArrayAPIParam(value)
+                if self.trainable:
+                    value = ArrayAPIParam(value)
+                else:
+                    value = ArrayAPIVariable(value)
         return super().__setattr__(name, value)
 
 
@@ -63,6 +68,8 @@ class FittingNet(make_fitting_network(EmbeddingNet, NativeNet, NativeLayer)):
 
 @flax_module
 class NetworkCollection(NetworkCollectionDP):
+    _jax_data_list_attrs: ClassVar[set[str]] = {"_networks"}
+
     NETWORK_TYPE_MAP: ClassVar[dict[str, type]] = {
         "network": NativeNet,
         "embedding_network": EmbeddingNet,
@@ -72,3 +79,44 @@ class NetworkCollection(NetworkCollectionDP):
 
 class LayerNorm(LayerNormDP, NativeLayer):
     pass
+
+
+@flax_module
+class Identity(IdentityDP):
+    pass
+
+
+register_dpmodel_mapping(
+    NativeNetDP,
+    lambda v: NativeNet.deserialize(v.serialize()),
+)
+
+register_dpmodel_mapping(
+    EmbeddingNetDP,
+    lambda v: EmbeddingNet.deserialize(v.serialize()),
+)
+
+register_dpmodel_mapping(
+    FittingNetDP,
+    lambda v: FittingNet.deserialize(v.serialize()),
+)
+
+register_dpmodel_mapping(
+    NativeLayerDP,
+    lambda v: NativeLayer.deserialize(v.serialize()),
+)
+
+register_dpmodel_mapping(
+    LayerNormDP,
+    lambda v: LayerNorm.deserialize(v.serialize()),
+)
+
+register_dpmodel_mapping(
+    NetworkCollectionDP,
+    lambda v: NetworkCollection.deserialize(v.serialize()),
+)
+
+register_dpmodel_mapping(
+    IdentityDP,
+    lambda v: Identity(),
+)

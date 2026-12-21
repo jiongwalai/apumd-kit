@@ -176,6 +176,11 @@ class DeepSpinTF : public DeepSpinBackend {
     assert(inited);
     return aparam_nall;
   };
+  /**
+   * @brief Check if the model has default frame parameters.
+   * @return Always false for TF backend.
+   **/
+  bool has_default_fparam() const { return false; };
 
   // forward to template class
   void computew(std::vector<double>& ener,
@@ -254,14 +259,16 @@ class DeepSpinTF : public DeepSpinBackend {
               const int nghost,
               const std::vector<VALUETYPE>& spin,
               const int numb_types,
-              const int numb_types_spin);
+              const int numb_types_spin,
+              const int nframes);
 
   template <typename VALUETYPE>
   void extend_nlist(std::vector<VALUETYPE>& extend_dcoord,
                     std::vector<int>& extend_atype,
                     const std::vector<VALUETYPE>& dcoord_,
                     const std::vector<VALUETYPE>& dspin_,
-                    const std::vector<int>& datype_);
+                    const std::vector<int>& datype_,
+                    const int nframes);
 
   void cum_sum(std::map<int, int>&, std::map<int, int>&);
 

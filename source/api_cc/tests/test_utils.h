@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 #include <cmath>
+#include <random>
 
 #include "SimulationRegion.h"
 #include "gtest/gtest.h"
@@ -14,7 +15,7 @@ typedef testing::Types<double, float> ValueTypes;
 template <typename VALUETYPE>
 inline void _fold_back(typename std::vector<VALUETYPE>::iterator out,
                        const typename std::vector<VALUETYPE>::const_iterator in,
-                       const std::vector<int> &mapping,
+                       const std::vector<int>& mapping,
                        const int nloc,
                        const int nall,
                        const int ndim,
@@ -35,9 +36,9 @@ inline void _fold_back(typename std::vector<VALUETYPE>::iterator out,
 }
 
 template <typename VALUETYPE>
-inline void _fold_back(std::vector<VALUETYPE> &out,
-                       const std::vector<VALUETYPE> &in,
-                       const std::vector<int> &mapping,
+inline void _fold_back(std::vector<VALUETYPE>& out,
+                       const std::vector<VALUETYPE>& in,
+                       const std::vector<int>& mapping,
                        const int nloc,
                        const int nall,
                        const int ndim,
@@ -48,14 +49,14 @@ inline void _fold_back(std::vector<VALUETYPE> &out,
 }
 
 template <typename VALUETYPE>
-inline void _build_nlist(std::vector<std::vector<int>> &nlist_data,
-                         std::vector<VALUETYPE> &coord_cpy,
-                         std::vector<int> &atype_cpy,
-                         std::vector<int> &mapping,
-                         const std::vector<VALUETYPE> &coord,
-                         const std::vector<int> &atype,
-                         const std::vector<VALUETYPE> &box,
-                         const float &rc) {
+inline void _build_nlist(std::vector<std::vector<int>>& nlist_data,
+                         std::vector<VALUETYPE>& coord_cpy,
+                         std::vector<int>& atype_cpy,
+                         std::vector<int>& mapping,
+                         const std::vector<VALUETYPE>& coord,
+                         const std::vector<int>& atype,
+                         const std::vector<VALUETYPE>& box,
+                         const float& rc) {
   // convert VALUETYPE to double, it looks like copy_coord only accepts double
   std::vector<double> coord_cpy_;
   std::vector<double> coord_(coord.begin(), coord.end());
@@ -84,19 +85,48 @@ inline void _build_nlist(std::vector<std::vector<int>> &nlist_data,
   coord_cpy.assign(coord_cpy_.begin(), coord_cpy_.end());
 }
 
+/**
+ * @brief Pad each atom's neighbor list with -1 entries and shuffle.
+ *
+ * Mimics the Python test_oversized_nlist approach: append n_extra
+ * padding entries (-1) to each row, then apply a deterministic
+ * permutation so that real neighbors are no longer at the front.
+ * This exercises the model's internal distance-sort + truncation.
+ */
+inline void _pad_shuffle_nlist(std::vector<std::vector<int>>& nlist_out,
+                               const std::vector<std::vector<int>>& nlist_in,
+                               int n_extra,
+                               unsigned int seed = 42) {
+  nlist_out.resize(nlist_in.size());
+  for (size_t ii = 0; ii < nlist_in.size(); ++ii) {
+    // copy original + pad with -1
+    nlist_out[ii] = nlist_in[ii];
+    for (int jj = 0; jj < n_extra; ++jj) {
+      nlist_out[ii].push_back(-1);
+    }
+    // deterministic shuffle (std::minstd_rand for reproducibility)
+    std::minstd_rand rng(seed + static_cast<unsigned int>(ii));
+    for (size_t jj = nlist_out[ii].size() - 1; jj > 0; --jj) {
+      size_t kk = rng() % (jj + 1);
+      std::swap(nlist_out[ii][jj], nlist_out[ii][kk]);
+    }
+  }
+}
+
 template <typename VALUETYPE>
 class EnergyModelTest {
+ protected:
   double hh = std::is_same<VALUETYPE, double>::value ? 1e-5 : 1e-2;
   double level =
       std::is_same<VALUETYPE, double>::value ? 1e-6 : 1e-2;  // expected?
  public:
-  virtual void compute(double &ener,
-                       std::vector<VALUETYPE> &force,
-                       std::vector<VALUETYPE> &virial,
-                       const std::vector<VALUETYPE> &coord,
-                       const std::vector<VALUETYPE> &box) = 0;
-  void test_f(const std::vector<VALUETYPE> &coord,
-              const std::vector<VALUETYPE> &box) {
+  virtual void compute(double& ener,
+                       std::vector<VALUETYPE>& force,
+                       std::vector<VALUETYPE>& virial,
+                       const std::vector<VALUETYPE>& coord,
+                       const std::vector<VALUETYPE>& box) = 0;
+  void test_f(const std::vector<VALUETYPE>& coord,
+              const std::vector<VALUETYPE>& box) {
     int ndof = coord.size();
     double ener;
     std::vector<VALUETYPE> force, virial;
@@ -114,8 +144,8 @@ class EnergyModelTest {
       EXPECT_LT(fabs(num - ana), level);
     }
   }
-  void test_v(const std::vector<VALUETYPE> &coord,
-              const std::vector<VALUETYPE> &box) {
+  void test_v(const std::vector<VALUETYPE>& coord,
+              const std::vector<VALUETYPE>& box) {
     std::vector<VALUETYPE> num_diff(9);
     double ener;
     std::vector<VALUETYPE> force, virial;

@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from typing import (
-    Optional,
-    Union,
-)
 
 import torch
 
@@ -16,13 +12,14 @@ from deepmd.pt.utils.region import (
 
 
 def extend_input_and_build_neighbor_list(
-    coord,
-    atype,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
     rcut: float,
     sel: list[int],
     mixed_types: bool = False,
-    box: Optional[torch.Tensor] = None,
-):
+    box: torch.Tensor | None = None,
+    cap_neighbors: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     nframes, nloc = atype.shape[:2]
     if box is not None:
         box_gpu = box.to(coord.device, non_blocking=True)
@@ -43,6 +40,7 @@ def extend_input_and_build_neighbor_list(
         rcut,
         sel,
         distinguish_types=(not mixed_types),
+        cap_neighbors=cap_neighbors,
     )
     extended_coord = extended_coord.view(nframes, -1, 3)
     return extended_coord, extended_atype, mapping, nlist
@@ -53,8 +51,9 @@ def build_neighbor_list(
     atype: torch.Tensor,
     nloc: int,
     rcut: float,
-    sel: Union[int, list[int]],
+    sel: int | list[int],
     distinguish_types: bool = True,
+    cap_neighbors: bool = True,
 ) -> torch.Tensor:
     """Build neighbor list for a single frame. keeps nsel neighbors.
 
@@ -76,6 +75,11 @@ def build_neighbor_list(
         types.
     distinguish_types : bool
         distinguish different types.
+    cap_neighbors : bool
+        If True (default), keep at most ``sum(sel)`` nearest neighbors per atom,
+        the historical fixed-width behavior. If False, keep every neighbor
+        within ``rcut`` and size the neighbor axis from the data so no neighbor
+        is dropped; supported only together with ``distinguish_types=False``.
 
     Returns
     -------
@@ -125,7 +129,14 @@ def build_neighbor_list(
     idx = torch.arange(diag_len, device=rr.device, dtype=torch.int)
     rr[:, idx, idx] -= 1.0
 
-    nsel = sum(sel)
+    if cap_neighbors:
+        nsel = sum(sel)
+    else:
+        # Keep every neighbor within ``rcut``: size the axis from the densest
+        # local environment. Each local atom counts itself once (its diagonal
+        # distance was decremented above), so subtract one to exclude self.
+        nsel = int((rr <= rcut).sum(dim=-1).max().item()) - 1
+        nsel = max(nsel, 1)
     nnei = rr.shape[-1]
     top_k = min(nsel + 1, nnei)
     rr, nlist = torch.topk(rr, top_k, largest=False)
@@ -135,7 +146,7 @@ def build_neighbor_list(
     nlist = nlist[:, :, 1:]
 
     return _trim_mask_distinguish_nlist(
-        is_vir, atype, rr, nlist, rcut, sel, distinguish_types
+        is_vir, atype, rr, nlist, rcut, sel, distinguish_types, nsel=nsel
     )
 
 
@@ -147,9 +158,11 @@ def _trim_mask_distinguish_nlist(
     rcut: float,
     sel: list[int],
     distinguish_types: bool,
+    nsel: int | None = None,
 ) -> torch.Tensor:
     """Trim the size of nlist, mask if any central atom is virtual, distinguish types if necessary."""
-    nsel = sum(sel)
+    if nsel is None:
+        nsel = sum(sel)
     # nloc x nsel
     batch_size, nloc, nnei = rr.shape
     assert batch_size == is_vir_cntl.shape[0]
@@ -192,7 +205,7 @@ def build_directional_neighbor_list(
     coord_neig: torch.Tensor,
     atype_neig: torch.Tensor,
     rcut: float,
-    sel: Union[int, list[int]],
+    sel: int | list[int],
     distinguish_types: bool = True,
 ) -> torch.Tensor:
     """Build directional neighbor list.
@@ -206,15 +219,15 @@ def build_directional_neighbor_list(
 
     Parameters
     ----------
-    coord_central : torch.Tensor
+    coord_cntl : torch.Tensor
         coordinates of central atoms. assumed to be local atoms.
         shape [batch_size, nloc_central x 3]
-    atype_central : torch.Tensor
+    atype_cntl : torch.Tensor
         atomic types of central atoms. shape [batch_size, nloc_central]
         if type < 0 the atom is treated as virtual atoms.
-    coord_neighbor : torch.Tensor
+    coord_neig : torch.Tensor
         extended coordinates of neighbors atoms. shape [batch_size, nall_neighbor x 3]
-    atype_central : torch.Tensor
+    atype_neig : torch.Tensor
         extended atomic types of neighbors atoms. shape [batch_size, nall_neighbor]
         if type < 0 the atom is treated as virtual atoms.
     rcut : float
@@ -292,7 +305,7 @@ def nlist_distinguish_types(
     nlist: torch.Tensor,
     atype: torch.Tensor,
     sel: list[int],
-):
+) -> torch.Tensor:
     """Given a nlist that does not distinguish atom types, return a nlist that
     distinguish atom types.
 
@@ -411,10 +424,10 @@ def build_multiple_neighbor_list(
 def extend_coord_with_ghosts(
     coord: torch.Tensor,
     atype: torch.Tensor,
-    cell: Optional[torch.Tensor],
+    cell: torch.Tensor | None,
     rcut: float,
-    cell_cpu: Optional[torch.Tensor] = None,
-):
+    cell_cpu: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Extend the coordinates of the atoms by appending peridoc images.
     The number of images is large enough to ensure all the neighbors
     within rcut are appended.

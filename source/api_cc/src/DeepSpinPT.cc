@@ -7,9 +7,9 @@
 #include <cstdint>
 
 #include "common.h"
+#include "commonPT.h"
 #include "device.h"
 #include "errors.h"
-#include "pt_comm.h"
 #include "pt_frame_inputs.h"
 
 using namespace deepmd;
@@ -32,22 +32,6 @@ void DeepSpinPT::translate_error(std::function<void()> f) {
   }
 }
 
-torch::Tensor createNlistTensor2(const std::vector<std::vector<int>>& data) {
-  size_t total_size = 0;
-  for (const auto& row : data) {
-    total_size += row.size();
-  }
-  std::vector<int> flat_data;
-  flat_data.reserve(total_size);
-  for (const auto& row : data) {
-    flat_data.insert(flat_data.end(), row.begin(), row.end());
-  }
-
-  torch::Tensor flat_tensor = torch::tensor(flat_data, torch::kInt32);
-  int nloc = data.size();
-  int nnei = nloc > 0 ? total_size / nloc : 0;
-  return flat_tensor.view({1, nloc, nnei});
-}
 DeepSpinPT::DeepSpinPT() : inited(false) {}
 DeepSpinPT::DeepSpinPT(const std::string& model,
                        const int& gpu_rank,
@@ -69,7 +53,7 @@ void DeepSpinPT::init(const std::string& model,
               << std::endl;
     return;
   }
-  deepmd::load_op_library();
+  deepmd::load_op_library(deepmd::DPBackend::PyTorch);
   int gpu_num = torch::cuda::device_count();
   if (gpu_num > 0) {
     gpu_id = gpu_rank % gpu_num;
@@ -119,6 +103,11 @@ void DeepSpinPT::init(const std::string& model,
   dfparam = module.run_method("get_dim_fparam").toInt();
   daparam = module.run_method("get_dim_aparam").toInt();
   aparam_nall = module.run_method("is_aparam_nall").toBool();
+  if (module.find_method("has_default_fparam")) {
+    has_default_fparam_ = module.run_method("has_default_fparam").toBool();
+  } else {
+    has_default_fparam_ = false;
+  }
   inited = true;
 }
 DeepSpinPT::~DeepSpinPT() {}
@@ -163,14 +152,16 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   auto int_option =
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kInt64);
   // select real atoms
-  std::vector<VALUETYPE> dcoord, dforce, dforce_mag, aparam_, datom_energy;
+  std::vector<VALUETYPE> dcoord, dforce, dforce_mag, aparam_, datom_energy,
+      datom_virial;
   std::vector<int> datype, fwd_map, bkw_map;
   int nghost_real, nall_real, nloc_real;
   int nall = natoms;
   select_real_atoms_coord(dcoord, datype, aparam_, nghost_real, fwd_map,
                           bkw_map, nall_real, nloc_real, coord, atype, aparam,
                           nghost, ntypes, 1, daparam, nall, aparam_nall);
-  const bool has_null_atoms = nall_real < nall;
+  // Detect whether any NULL-type atoms were filtered out.
+  bool has_null_atoms = (nall_real < nall);
   int nframes = 1;
   std::vector<VALUETYPE> coord_wrapped = dcoord;
   at::Tensor coord_wrapped_Tensor =
@@ -206,12 +197,13 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
         build_comm_dict(comm_dict, lmp_list, lmp_list.sendlist,
                         lmp_list.sendnum, lmp_list.recvnum);
       }
+      // DeepSpin-specific: signal spin model to the Python side
       comm_dict.insert_or_assign("has_spin", torch::tensor({1}, int32_option));
     }
     mapping_tensor =
         pt_input::compact_mapping(lmp_list.mapping, fwd_map, bkw_map, device);
   }
-  at::Tensor firstneigh = createNlistTensor2(nlist_data.jlist);
+  at::Tensor firstneigh = createNlistTensor(nlist_data.jlist);
   firstneigh_tensor = firstneigh.to(torch::kInt64).to(device);
   bool do_atom_virial_tensor = atomic;
   c10::optional<torch::Tensor> fparam_tensor;
@@ -228,7 +220,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
                                      {1, nparam, daparam}, options)
                         .to(device);
   }
-  c10::Dict<c10::IValue, c10::IValue> outputs =
+  auto outputs =
       (do_message_passing)
           ? module
                 .run_method("forward_lower", coord_wrapped_Tensor, atype_Tensor,
@@ -245,7 +237,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   c10::IValue energy_ = outputs.at("energy");
   c10::IValue force_ = outputs.at("extended_force");
   c10::IValue force_mag_ = outputs.at("extended_force_mag");
-  // Legacy spin models return forces and energies without virials.
+  bool has_virial = outputs.contains(c10::IValue("virial"));
   torch::Tensor flat_energy_ = energy_.toTensor().view({-1});
   torch::Tensor cpu_energy_ = flat_energy_.to(torch::kCPU);
   ener.assign(cpu_energy_.data_ptr<ENERGYTYPE>(),
@@ -260,6 +252,16 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   dforce_mag.assign(
       cpu_force_mag_.data_ptr<VALUETYPE>(),
       cpu_force_mag_.data_ptr<VALUETYPE>() + cpu_force_mag_.numel());
+
+  if (has_virial) {
+    c10::IValue virial_ = outputs.at("virial");
+    torch::Tensor flat_virial_ = virial_.toTensor().view({-1}).to(floatType);
+    torch::Tensor cpu_virial_ = flat_virial_.to(torch::kCPU);
+    virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
+                  cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
+  } else {
+    virial.clear();
+  }
 
   // bkw map
   force.assign(static_cast<size_t>(nframes) * fwd_map.size() * 3, 0.0);
@@ -281,6 +283,21 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
     atom_energy.assign(static_cast<size_t>(nframes) * fwd_map.size(), 0.0);
     select_map<VALUETYPE>(atom_energy, datom_energy, bkw_map, 1, nframes,
                           fwd_map.size(), nall_real);
+    if (outputs.contains(c10::IValue("extended_virial"))) {
+      c10::IValue atom_virial_ = outputs.at("extended_virial");
+      torch::Tensor flat_atom_virial_ =
+          atom_virial_.toTensor().view({-1}).to(floatType);
+      torch::Tensor cpu_atom_virial_ = flat_atom_virial_.to(torch::kCPU);
+      datom_virial.assign(
+          cpu_atom_virial_.data_ptr<VALUETYPE>(),
+          cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
+      atom_virial.assign(static_cast<size_t>(nframes) * fwd_map.size() * 9,
+                         0.0);
+      select_map<VALUETYPE>(atom_virial, datom_virial, bkw_map, 9, nframes,
+                            fwd_map.size(), nall_real);
+    } else {
+      atom_virial.clear();
+    }
   }
 }
 template void DeepSpinPT::compute<double, std::vector<ENERGYTYPE>>(
@@ -379,7 +396,7 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   c10::IValue energy_ = outputs.at("energy");
   c10::IValue force_ = outputs.at("force");
   c10::IValue force_mag_ = outputs.at("force_mag");
-  // Legacy spin models return forces and energies without virials.
+  bool has_virial = outputs.contains(c10::IValue("virial"));
   torch::Tensor flat_energy_ = energy_.toTensor().view({-1});
   torch::Tensor cpu_energy_ = flat_energy_.to(torch::kCPU);
   ener.assign(cpu_energy_.data_ptr<ENERGYTYPE>(),
@@ -394,6 +411,15 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
   force_mag.assign(
       cpu_force_mag_.data_ptr<VALUETYPE>(),
       cpu_force_mag_.data_ptr<VALUETYPE>() + cpu_force_mag_.numel());
+  if (has_virial) {
+    c10::IValue virial_ = outputs.at("virial");
+    torch::Tensor flat_virial_ = virial_.toTensor().view({-1}).to(floatType);
+    torch::Tensor cpu_virial_ = flat_virial_.to(torch::kCPU);
+    virial.assign(cpu_virial_.data_ptr<VALUETYPE>(),
+                  cpu_virial_.data_ptr<VALUETYPE>() + cpu_virial_.numel());
+  } else {
+    virial.clear();
+  }
   if (atomic) {
     c10::IValue atom_energy_ = outputs.at("atom_energy");
     torch::Tensor flat_atom_energy_ =
@@ -402,6 +428,17 @@ void DeepSpinPT::compute(ENERGYVTYPE& ener,
     atom_energy.assign(
         cpu_atom_energy_.data_ptr<VALUETYPE>(),
         cpu_atom_energy_.data_ptr<VALUETYPE>() + cpu_atom_energy_.numel());
+    if (outputs.contains(c10::IValue("atom_virial"))) {
+      c10::IValue atom_virial_ = outputs.at("atom_virial");
+      torch::Tensor flat_atom_virial_ =
+          atom_virial_.toTensor().view({-1}).to(floatType);
+      torch::Tensor cpu_atom_virial_ = flat_atom_virial_.to(torch::kCPU);
+      atom_virial.assign(
+          cpu_atom_virial_.data_ptr<VALUETYPE>(),
+          cpu_atom_virial_.data_ptr<VALUETYPE>() + cpu_atom_virial_.numel());
+    } else {
+      atom_virial.clear();
+    }
   }
 }
 
@@ -435,9 +472,12 @@ template void DeepSpinPT::compute<float, std::vector<ENERGYTYPE>>(
     const bool atomic);
 void DeepSpinPT::get_type_map(std::string& type_map) {
   auto ret = module.run_method("get_type_map").toList();
+  type_map.clear();
   for (const torch::IValue& element : ret) {
-    type_map += torch::str(element);  // Convert each element to a string
-    type_map += " ";                  // Add a space between elements
+    if (!type_map.empty()) {
+      type_map += " ";
+    }
+    type_map += torch::str(element);
   }
 }
 

@@ -15,7 +15,6 @@ from io import (
 from typing import (
     TYPE_CHECKING,
     Any,
-    Union,
 )
 
 from deepmd.main import (
@@ -30,7 +29,7 @@ if TYPE_CHECKING:
         from typing_extensions import TypedDict  # python<=3.7
 
     class DATA(TypedDict):
-        type: Union[type, tuple[type]]
+        type: type | tuple[type]
         value: Any
 
     TEST_DICT = dict[str, DATA]
@@ -322,6 +321,32 @@ class TestParserOutput(unittest.TestCase):
 
         self.run_test(command="test", mapping=ARGS)
 
+    def test_parser_test_train_data(self) -> None:
+        """Test test subparser with train-data."""
+        ARGS = {
+            "--model": {"type": str, "value": "MODEL.PB"},
+            "--train-data": {
+                "type": (str, type(None)),
+                "value": "INPUT.JSON",
+                "dest": "train_json",
+            },
+        }
+
+        self.run_test(command="test", mapping=ARGS)
+
+    def test_parser_test_valid_data(self) -> None:
+        """Test test subparser with valid-data."""
+        ARGS = {
+            "--model": {"type": str, "value": "MODEL.PB"},
+            "--valid-data": {
+                "type": (str, type(None)),
+                "value": "INPUT.JSON",
+                "dest": "valid_json",
+            },
+        }
+
+        self.run_test(command="test", mapping=ARGS)
+
     def test_parser_compress(self) -> None:
         """Test compress subparser."""
         ARGS = {
@@ -356,6 +381,25 @@ class TestParserOutput(unittest.TestCase):
         }
 
         self.run_test(command="model-devi", mapping=ARGS)
+
+    def test_parser_task_aliases(self) -> None:
+        """``--task``, ``--head`` and ``--model-branch`` name the same task."""
+        commands = {
+            "train": (["INPUT"], "model_branch"),
+            "freeze": ([], "head"),
+            "test": ([], "head"),
+            "eval-desc": ([], "head"),
+            "embed": ([], "head"),
+            "compress": ([], "head"),
+            "change-bias": (["INPUT"], "model_branch"),
+            "moe-merge": (["INPUT"], "head"),
+        }
+        for command, (argv, attribute) in commands.items():
+            for option in ("--task", "--head", "--model-branch"):
+                namespace = parse_args([command, *argv, option, "TASK"])
+                self.assertEqual(
+                    getattr(namespace, attribute), "TASK", msg=f"{command} {option}"
+                )
 
     def test_get_log_level(self) -> None:
         MAPPING = {

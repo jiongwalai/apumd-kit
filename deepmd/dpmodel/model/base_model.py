@@ -7,7 +7,6 @@ from abc import (
 )
 from typing import (
     Any,
-    Optional,
 )
 
 from deepmd.utils.data_system import (
@@ -36,14 +35,14 @@ def make_base_model() -> type[object]:
             BaseModel class for DPModel backend.
         """
 
-        def __new__(cls, *args, **kwargs):
+        def __new__(cls, *args: Any, **kwargs: Any) -> "BaseModel":
             if inspect.isabstract(cls):
                 # getting model type based on fitting type
                 model_type = kwargs.get("type", "standard")
                 if model_type == "standard":
                     model_type = kwargs.get("fitting", {}).get("type", "ener")
                 cls = cls.get_class_by_type(model_type)
-            return super().__new__(cls)
+            return object.__new__(cls)
 
         @abstractmethod
         def __call__(self, *args: Any, **kwds: Any) -> Any:
@@ -68,15 +67,15 @@ def make_base_model() -> type[object]:
             """Get the type map."""
 
         @abstractmethod
-        def get_rcut(self):
+        def get_rcut(self) -> float:
             """Get the cut-off radius."""
 
         @abstractmethod
-        def get_dim_fparam(self):
+        def get_dim_fparam(self) -> int:
             """Get the number (dimension) of frame parameters of this atomic model."""
 
         @abstractmethod
-        def get_dim_aparam(self):
+        def get_dim_aparam(self) -> int:
             """Get the number (dimension) of atomic parameters of this atomic model."""
 
         @abstractmethod
@@ -98,6 +97,63 @@ def make_base_model() -> type[object]:
         @abstractmethod
         def model_output_type(self) -> list[str]:
             """Get the output type for the model."""
+
+        def adam_route_patterns(self) -> list[str]:
+            """Return model-relative parameter name patterns for HybridMuon's AdamW path.
+
+            Each pattern is a substring of a parameter name. Compositions
+            prefix their children's patterns with the corresponding attribute
+            names and indices.
+            """
+            return []
+
+        def has_spin(self) -> bool:
+            """Returns whether the model has spin input and output.
+
+            Concrete default ``False`` so non-spin models across all backends
+            (which subclass this same base) need no change; spin-capable
+            model classes override this method to return ``True``.
+            """
+            return False
+
+        def has_chg_spin_ebd(self) -> bool:
+            """Return whether the model conditions on charge/spin embedding.
+
+            Concrete default ``False``; models wrapping an atomic model
+            override to delegate.
+            """
+            return False
+
+        def get_dim_chg_spin(self) -> int:
+            """Return the charge/spin condition width (0 if unsupported)."""
+            return 0
+
+        def get_default_chg_spin(self) -> list | None:
+            """Return default charge/spin conditions, or ``None`` if none
+            are configured. ``is not None`` is the support predicate.
+            """
+            return None
+
+        def get_var_name(self) -> str | None:
+            """Return the fitted property's variable name, or ``None`` if
+            this is not a property model. ``is not None`` is the support
+            predicate.
+            """
+            return None
+
+        def get_task_dim(self) -> int:
+            """Return the property output dimension (property models only).
+
+            Raises
+            ------
+            NotImplementedError
+                If the model is not a property model.
+            """
+            raise NotImplementedError("get_task_dim: property models only")
+
+        def get_intensive(self) -> bool:
+            """Return whether the fitted property is intensive."""
+            return False
 
         @abstractmethod
         def serialize(self) -> dict:
@@ -128,12 +184,20 @@ def make_base_model() -> type[object]:
                 model_type = data.get("type", "standard")
                 if model_type == "standard":
                     model_type = data.get("fitting", {}).get("type", "ener")
+                if model_type == "spin_ener":
+                    # SpinModel is not a BaseModel subclass and cannot be
+                    # registered via the plugin registry.  Dispatch directly.
+                    from deepmd.dpmodel.model.spin_model import (
+                        SpinModel,
+                    )
+
+                    return SpinModel.deserialize(data)
                 return cls.get_class_by_type(model_type).deserialize(data)
             raise NotImplementedError(f"Not implemented in class {cls.__name__}")
 
         model_def_script: str
         """The model definition script."""
-        min_nbor_dist: Optional[float]
+        min_nbor_dist: float | None
         """The minimum distance between two atoms. Used for model compression.
         None when skipping neighbor statistics.
         """
@@ -143,9 +207,10 @@ def make_base_model() -> type[object]:
             """Get the model definition script."""
             pass
 
-        def get_min_nbor_dist(self) -> Optional[float]:
+        @abstractmethod
+        def get_min_nbor_dist(self) -> float | None:
             """Get the minimum distance between two atoms."""
-            return self.min_nbor_dist
+            pass
 
         @abstractmethod
         def get_nnei(self) -> int:
@@ -163,9 +228,9 @@ def make_base_model() -> type[object]:
         def update_sel(
             cls,
             train_data: DeepmdDataSystem,
-            type_map: Optional[list[str]],
+            type_map: list[str] | None,
             local_jdata: dict,
-        ) -> tuple[dict, Optional[float]]:
+        ) -> tuple[dict, float | None]:
             """Update the selection and perform neighbor statistics.
 
             Parameters
@@ -190,6 +255,17 @@ def make_base_model() -> type[object]:
                 model_type = local_jdata.get("fitting", {}).get("type", "ener")
             cls = cls.get_class_by_type(model_type)
             return cls.update_sel(train_data, type_map, local_jdata)
+
+        @abstractmethod
+        def get_observed_type_list(self) -> list[str]:
+            """Get observed types (elements) of the model during data statistics.
+
+            Returns
+            -------
+            list[str]
+                A list of the observed type names in this model.
+            """
+            pass
 
         def enable_compression(
             self,
@@ -256,10 +332,4 @@ class BaseModel(make_base_model()):
         Backend-independent BaseModel class.
     """
 
-    def __init__(self) -> None:
-        self.model_def_script = ""
-        self.min_nbor_dist = None
-
-    def get_model_def_script(self) -> str:
-        """Get the model definition script."""
-        return self.model_def_script
+    pass

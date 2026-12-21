@@ -4,9 +4,6 @@ import unittest
 from pathlib import (
     Path,
 )
-from typing import (
-    Optional,
-)
 
 import numpy as np
 import paddle
@@ -29,7 +26,7 @@ class CheckSymmetry(DeepmdData):
     def __init__(
         self,
         sys_path: str,
-        type_map: Optional[list[str]] = None,
+        type_map: list[str] | None = None,
     ):
         super().__init__(sys_path=sys_path, type_map=type_map)
         self.add("energy", 1, atomic=False, must=False, high_prec=True)
@@ -38,7 +35,7 @@ class CheckSymmetry(DeepmdData):
 
     def get_rotation(self, index, rotation_matrix):
         for i in range(
-            0, len(self.dirs) + 1
+            len(self.dirs) + 1
         ):  # note: if different sets can be merged, prefix sum is unused to calculate
             if index < self.prefix_sum[i]:
                 break

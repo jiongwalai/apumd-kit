@@ -59,7 +59,6 @@ class TestNvnmdEntrypointsV0(tf.test.TestCase):
         # mapt
         mapObj = MapTable(config_file, weight_file, map_file)
         mapt = mapObj.build_map()
-        #
         N = 32
         x = np.reshape(np.arange(N) / N * (8.0**2), [-1, 1])
         pred = mapObj.mapping2(x, {"s": mapt["s"]}, mapt["cfg_u2s"])
@@ -131,7 +130,6 @@ class TestNvnmdEntrypointsV0(tf.test.TestCase):
             -0.37758207,
         ]
         np.testing.assert_almost_equal(pred, ref_dout, 8)
-        #
         N = 4
         x = np.reshape(np.arange(N) / N * 16, [-1, 1])
         pred = mapObj.mapping2(x, {"g": mapt["g"]}, mapt["cfg_s2g"])
@@ -459,7 +457,6 @@ class TestNvnmdEntrypointsV0(tf.test.TestCase):
             dic_ph["natoms_vec"]: natoms_vec_dat,
             dic_ph["default_mesh"]: mesh_dat,
         }
-        #
         sess = self.cached_session().__enter__()
         sess.run(tf.global_variables_initializer())
         # get tensordic
@@ -470,7 +467,7 @@ class TestNvnmdEntrypointsV0(tf.test.TestCase):
             tensordic[key] = graph.get_tensor_by_name(key + ":0")
         # get value
         valuelist = sess.run(list(tensordic.values()), feed_dict=feed_dict)
-        valuedic = dict(zip(tensordic.keys(), valuelist))
+        valuedic = dict(zip(tensordic.keys(), valuelist, strict=True))
         # test
         # o_descriptor
         idx = np.array([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192])
@@ -519,6 +516,7 @@ class TestNvnmdEntrypointsV0(tf.test.TestCase):
     def tearDown(self) -> None:
         # close
         nvnmd_cfg.enable = False
+        tf.reset_default_graph()
 
 
 class TestNvnmdEntrypointsV1(tf.test.TestCase):
@@ -531,7 +529,6 @@ class TestNvnmdEntrypointsV1(tf.test.TestCase):
         mapObj = MapTable(config_file, weight_file, map_file)
         mapObj.Gs_Gt_mode = 0
         mapt = mapObj.build_map()
-        #
         N = 32
         x = np.reshape(np.arange(N) / N * (8.0**2), [-1, 1])
         pred = mapObj.mapping2(x, {"s": mapt["s"]}, mapt["cfg_u2s"])
@@ -571,7 +568,6 @@ class TestNvnmdEntrypointsV1(tf.test.TestCase):
             0.00000000e00,
         ]
         np.testing.assert_almost_equal(pred, ref_dout, 8)
-        #
         N = 4
         x = np.reshape(np.arange(N) / N * 16, [-1, 1])
         pred = mapObj.mapping2(x, {"g": mapt["g"]}, mapt["cfg_s2g"])
@@ -775,7 +771,6 @@ class TestNvnmdEntrypointsV1(tf.test.TestCase):
             dic_ph["natoms_vec"]: natoms_vec_dat,
             dic_ph["default_mesh"]: mesh_dat,
         }
-        #
         sess = self.cached_session().__enter__()
         sess.run(tf.global_variables_initializer())
         # get tensordic
@@ -786,7 +781,7 @@ class TestNvnmdEntrypointsV1(tf.test.TestCase):
             tensordic[key] = graph.get_tensor_by_name(key + ":0")
         # get value
         valuelist = sess.run(list(tensordic.values()), feed_dict=feed_dict)
-        valuedic = dict(zip(tensordic.keys(), valuelist))
+        valuedic = dict(zip(tensordic.keys(), valuelist, strict=True))
         # test
         # o_descriptor
         idx = np.array([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192])
@@ -890,6 +885,7 @@ class TestNvnmdEntrypointsV1(tf.test.TestCase):
     def tearDown(self) -> None:
         # close
         nvnmd_cfg.enable = False
+        tf.reset_default_graph()
 
 
 if __name__ == "__main__":

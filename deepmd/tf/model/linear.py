@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import operator
 from enum import (
     Enum,
@@ -8,8 +9,7 @@ from functools import (
     reduce,
 )
 from typing import (
-    Optional,
-    Union,
+    Any,
 )
 
 from deepmd.tf.env import (
@@ -23,11 +23,17 @@ from deepmd.tf.fit.fitting import (
 from deepmd.tf.loss.loss import (
     Loss,
 )
+from deepmd.tf.utils.learning_rate import (
+    LearningRateExp,
+)
 from deepmd.utils.data import (
     DataRequirementItem,
 )
 from deepmd.utils.data_system import (
     DeepmdDataSystem,
+)
+from deepmd.utils.path import (
+    DPPath,
 )
 
 from .model import (
@@ -48,7 +54,7 @@ class LinearModel(Model):
         If "sum", the weights are set to be 1.
     """
 
-    def __init__(self, models: list[dict], weights: list[float], **kwargs) -> None:
+    def __init__(self, models: list[dict], weights: list[float], **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.models = [Model(**model) for model in models]
         if isinstance(weights, list):
@@ -64,22 +70,25 @@ class LinearModel(Model):
         else:
             raise ValueError(f"Invalid weights {weights}")
 
-    def get_fitting(self) -> Union[Fitting, dict]:
+    def get_fitting(self) -> Fitting | dict:
         """Get the fitting(s)."""
         return {
             f"model{ii}": model.get_fitting() for ii, model in enumerate(self.models)
         }
 
-    def get_loss(self, loss: dict, lr) -> Optional[Union[Loss, dict]]:
+    def get_loss(self, loss: dict, lr: LearningRateExp) -> Loss | dict | None:
         """Get the loss function(s)."""
-        # the first model that is not None, or None if all models are None
+        # Return the first submodel loss that is not None, or None if all
+        # submodels are non-trainable. Each submodel must receive the original
+        # loss config: frozen/table submodels return None, so consuming the
+        # return value would pass None to a later trainable submodel.
         for model in self.models:
-            loss = model.get_loss(loss, lr)
-            if loss is not None:
-                return loss
+            submodel_loss = model.get_loss(copy.deepcopy(loss), lr)
+            if submodel_loss is not None:
+                return submodel_loss
         return None
 
-    def get_rcut(self):
+    def get_rcut(self) -> float:
         return max([model.get_rcut() for model in self.models])
 
     @lru_cache(maxsize=1)
@@ -90,9 +99,14 @@ class LinearModel(Model):
                 raise ValueError("Models have different ntypes")
         return self.models[0].get_ntypes()
 
-    def data_stat(self, data) -> None:
-        for model in self.models:
-            model.data_stat(data)
+    def data_stat(
+        self, data: DeepmdDataSystem, stat_file_path: DPPath | None = None
+    ) -> None:
+        for ii, model in enumerate(self.models):
+            model_stat_path = (
+                None if stat_file_path is None else stat_file_path / f"model{ii}"
+            )
+            model.data_stat(data, stat_file_path=model_stat_path)
 
     def init_variables(
         self,
@@ -138,9 +152,9 @@ class LinearModel(Model):
     def update_sel(
         cls,
         train_data: DeepmdDataSystem,
-        type_map: Optional[list[str]],
+        type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[dict, Optional[float]]:
+    ) -> tuple[dict, float | None]:
         """Update the selection and perform neighbor statistics.
 
         Parameters
@@ -159,6 +173,14 @@ class LinearModel(Model):
         float
             The minimum distance between two atoms
         """
+        if any(sub.get("type") == "inner_potential" for sub in local_jdata["models"]):
+            # reject explicitly (and before any neighbor statistics run):
+            # the generic dispatch below would only report an obscure
+            # "unknown model type" for this child
+            raise NotImplementedError(
+                "`inner_potential` sub-models (analytical bridging) are "
+                "not supported in the TensorFlow backend."
+            )
         local_jdata_cpy = local_jdata.copy()
         new_list = []
         min_nbor_dist = None
@@ -194,10 +216,10 @@ class LinearEnergyModel(LinearModel):
         box: tf.Tensor,
         mesh: tf.Tensor,
         input_dict: dict,
-        frz_model: Optional[str] = None,
-        ckpt_meta: Optional[str] = None,
+        frz_model: str | None = None,
+        ckpt_meta: str | None = None,
         suffix: str = "",
-        reuse: Optional[Union[bool, Enum]] = None,
+        reuse: bool | Enum | None = None,
     ) -> dict:
         """Build the model.
 

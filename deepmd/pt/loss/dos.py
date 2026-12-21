@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from typing import (
+    Any,
+)
 
 import torch
 
+from deepmd.dpmodel.loss.reduction import (
+    masked_atom_mean,
+    masked_global_rmse,
+)
 from deepmd.pt.loss.loss import (
     TaskLoss,
 )
@@ -10,6 +17,9 @@ from deepmd.pt.utils import (
 )
 from deepmd.utils.data import (
     DataRequirementItem,
+)
+from deepmd.utils.version import (
+    check_version_compatibility,
 )
 
 
@@ -26,8 +36,8 @@ class DOSLoss(TaskLoss):
         limit_pref_ados: float = 0.0,
         start_pref_acdf: float = 0.0,
         limit_pref_acdf: float = 0.0,
-        inference=False,
-        **kwargs,
+        inference: bool = False,
+        **kwargs: Any,
     ) -> None:
         r"""Construct a loss for local and global tensors.
 
@@ -85,7 +95,15 @@ class DOSLoss(TaskLoss):
             )
         )
 
-    def forward(self, input_dict, model, label, natoms, learning_rate=0.0, mae=False):
+    def forward(
+        self,
+        input_dict: dict[str, torch.Tensor],
+        model: torch.nn.Module,
+        label: dict[str, torch.Tensor],
+        natoms: int,
+        learning_rate: float = 0.0,
+        mae: bool = False,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
         """Return loss on local and global tensors.
 
         Parameters
@@ -108,7 +126,7 @@ class DOSLoss(TaskLoss):
         more_loss: dict[str, torch.Tensor]
             Other losses for display.
         """
-        model_pred = model(**input_dict)
+        model_pred = self._inject_atom_mask(model(**input_dict), input_dict)
 
         coef = learning_rate / self.starter_learning_rate
         pref_dos = (
@@ -135,12 +153,17 @@ class DOSLoss(TaskLoss):
             local_tensor_label_dos = label["atom_dos"].reshape(
                 [-1, natoms, self.numb_dos]
             )
-            diff = (local_tensor_pred_dos - local_tensor_label_dos).reshape(
-                [-1, self.numb_dos]
-            )
+            diff = (
+                local_tensor_pred_dos - local_tensor_label_dos
+            )  # [nf, natoms, numb_dos]
             if "mask" in model_pred:
-                diff = diff[model_pred["mask"].reshape([-1]).bool()]
-            l2_local_loss_dos = torch.mean(torch.square(diff))
+                # Idiom 1 (per-atom masked mean, ncomp=numb_dos).
+                maskf = model_pred["mask"].to(diff.dtype)  # [nf, natoms]
+                l2_local_loss_dos = masked_atom_mean(
+                    torch.square(diff), maskf, self.numb_dos
+                )
+            else:
+                l2_local_loss_dos = torch.mean(torch.square(diff))
             if not self.inference:
                 more_loss["l2_local_dos_loss"] = self.display_if_exist(
                     l2_local_loss_dos.detach(), find_local
@@ -159,12 +182,17 @@ class DOSLoss(TaskLoss):
             local_tensor_label_cdf = torch.cumsum(
                 label["atom_dos"].reshape([-1, natoms, self.numb_dos]), dim=-1
             )
-            diff = (local_tensor_pred_cdf - local_tensor_label_cdf).reshape(
-                [-1, self.numb_dos]
-            )
+            diff = (
+                local_tensor_pred_cdf - local_tensor_label_cdf
+            )  # [nf, natoms, numb_dos]
             if "mask" in model_pred:
-                diff = diff[model_pred["mask"].reshape([-1]).bool()]
-            l2_local_loss_cdf = torch.mean(torch.square(diff))
+                # Idiom 1 (per-atom masked mean, ncomp=numb_dos).
+                maskf = model_pred["mask"].to(diff.dtype)  # [nf, natoms]
+                l2_local_loss_cdf = masked_atom_mean(
+                    torch.square(diff), maskf, self.numb_dos
+                )
+            else:
+                l2_local_loss_cdf = torch.mean(torch.square(diff))
             if not self.inference:
                 more_loss["l2_local_cdf_loss"] = self.display_if_exist(
                     l2_local_loss_cdf.detach(), find_local
@@ -180,23 +208,18 @@ class DOSLoss(TaskLoss):
             global_tensor_pred_dos = model_pred["dos"].reshape([-1, self.numb_dos])
             global_tensor_label_dos = label["dos"].reshape([-1, self.numb_dos])
             diff = global_tensor_pred_dos - global_tensor_label_dos
-            if "mask" in model_pred:
-                atom_num = model_pred["mask"].sum(-1, keepdim=True)
-                l2_global_loss_dos = torch.mean(
-                    torch.sum(torch.square(diff) * atom_num, dim=0) / atom_num.sum()
-                )
-                atom_num = torch.mean(atom_num.float())
-            else:
-                atom_num = natoms
-                l2_global_loss_dos = torch.mean(torch.square(diff))
+            # idiom 3: global dos is already padding-invariant; plain mean suffices
+            l2_global_loss_dos = torch.mean(torch.square(diff))
             if not self.inference:
                 more_loss["l2_global_dos_loss"] = self.display_if_exist(
                     l2_global_loss_dos.detach(), find_global
                 )
             loss += pref_dos * l2_global_loss_dos
-            rmse_global_dos = l2_global_loss_dos.sqrt() / atom_num
+            rmse_global_dos = masked_global_rmse(
+                diff.detach(), model_pred.get("mask"), natoms
+            )
             more_loss["rmse_global_dos"] = self.display_if_exist(
-                rmse_global_dos.detach(), find_global
+                rmse_global_dos, find_global
             )
         if self.has_cdf and "dos" in model_pred and "dos" in label:
             find_global = label.get("find_dos", 0.0)
@@ -208,25 +231,34 @@ class DOSLoss(TaskLoss):
                 label["dos"].reshape([-1, self.numb_dos]), dim=-1
             )
             diff = global_tensor_pred_cdf - global_tensor_label_cdf
-            if "mask" in model_pred:
-                atom_num = model_pred["mask"].sum(-1, keepdim=True)
-                l2_global_loss_cdf = torch.mean(
-                    torch.sum(torch.square(diff) * atom_num, dim=0) / atom_num.sum()
-                )
-                atom_num = torch.mean(atom_num.float())
-            else:
-                atom_num = natoms
-                l2_global_loss_cdf = torch.mean(torch.square(diff))
+            # idiom 3: global cdf is already padding-invariant; plain mean suffices
+            l2_global_loss_cdf = torch.mean(torch.square(diff))
             if not self.inference:
                 more_loss["l2_global_cdf_loss"] = self.display_if_exist(
                     l2_global_loss_cdf.detach(), find_global
                 )
             loss += pref_cdf * l2_global_loss_cdf
-            rmse_global_dos = l2_global_loss_cdf.sqrt() / atom_num
+            rmse_global_cdf = masked_global_rmse(
+                diff.detach(), model_pred.get("mask"), natoms
+            )
             more_loss["rmse_global_cdf"] = self.display_if_exist(
-                rmse_global_dos.detach(), find_global
+                rmse_global_cdf, find_global
             )
         return model_pred, loss, more_loss
+
+    @property
+    def training_metric_names(self) -> tuple[str, ...]:
+        """Return configured global and atomic DOS/CDF metrics."""
+        return tuple(
+            name
+            for name, enabled in (
+                ("rmse_global_dos", self.has_dos),
+                ("rmse_global_cdf", self.has_cdf),
+                ("rmse_local_dos", self.has_ados),
+                ("rmse_local_cdf", self.has_acdf),
+            )
+            if enabled
+        )
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:
@@ -253,3 +285,28 @@ class DOSLoss(TaskLoss):
                 )
             )
         return label_requirement
+
+    def serialize(self) -> dict:
+        """Serialize the loss module."""
+        return {
+            "@class": "DOSLoss",
+            "@version": 1,
+            "starter_learning_rate": self.starter_learning_rate,
+            "numb_dos": self.numb_dos,
+            "start_pref_dos": self.start_pref_dos,
+            "limit_pref_dos": self.limit_pref_dos,
+            "start_pref_cdf": self.start_pref_cdf,
+            "limit_pref_cdf": self.limit_pref_cdf,
+            "start_pref_ados": self.start_pref_ados,
+            "limit_pref_ados": self.limit_pref_ados,
+            "start_pref_acdf": self.start_pref_acdf,
+            "limit_pref_acdf": self.limit_pref_acdf,
+        }
+
+    @classmethod
+    def deserialize(cls, data: dict) -> "DOSLoss":
+        """Deserialize the loss module."""
+        data = data.copy()
+        check_version_compatibility(data.pop("@version"), 1, 1)
+        data.pop("@class")
+        return cls(**data)

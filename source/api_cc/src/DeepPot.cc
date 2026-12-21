@@ -5,19 +5,8 @@
 #include <stdexcept>
 
 #include "AtomMap.h"
+#include "BackendPlugin.h"
 #include "common.h"
-#ifdef BUILD_TENSORFLOW
-#include "DeepPotTF.h"
-#endif
-#ifdef BUILD_PYTORCH
-#include "DeepPotPT.h"
-#endif
-#if defined(BUILD_TENSORFLOW) || defined(BUILD_JAX)
-#include "DeepPotJAX.h"
-#endif
-#ifdef BUILD_PADDLE
-#include "DeepPotPD.h"
-#endif
 #include "device.h"
 
 using namespace deepmd;
@@ -43,35 +32,11 @@ void DeepPot::init(const std::string& model,
     return;
   }
   const DPBackend backend = get_backend(model);
-  if (deepmd::DPBackend::TensorFlow == backend) {
-#ifdef BUILD_TENSORFLOW
-    dp = std::make_shared<deepmd::DeepPotTF>(model, gpu_rank, file_content);
-#else
-    throw deepmd::deepmd_exception("TensorFlow backend is not built");
-#endif
-  } else if (deepmd::DPBackend::PyTorch == backend) {
-#ifdef BUILD_PYTORCH
-    dp = std::make_shared<deepmd::DeepPotPT>(model, gpu_rank, file_content);
-#else
-    throw deepmd::deepmd_exception("PyTorch backend is not built");
-#endif
-  } else if (deepmd::DPBackend::Paddle == backend) {
-#ifdef BUILD_PADDLE
-    dp = std::make_shared<deepmd::DeepPotPD>(model, gpu_rank, file_content);
-#else
-    throw deepmd::deepmd_exception("PaddlePaddle backend is not supported yet");
-#endif
-  } else if (deepmd::DPBackend::JAX == backend) {
-#if defined(BUILD_TENSORFLOW) || defined(BUILD_JAX)
-    dp = std::make_shared<deepmd::DeepPotJAX>(model, gpu_rank, file_content);
-#else
-    throw deepmd::deepmd_exception(
-        "TensorFlow backend is not built, which is used to load JAX2TF "
-        "SavedModels");
-#endif
-  } else {
+  if (deepmd::DPBackend::Unknown == backend) {
     throw deepmd::deepmd_exception("Unknown file type");
   }
+  dp = create_deeppot_backend_from_plugin(backend, model, gpu_rank,
+                                          file_content);
   inited = true;
   dpbase = dp;  // make sure the base funtions work
 }
@@ -84,11 +49,12 @@ void DeepPot::compute(ENERGYTYPE& dener,
                       const std::vector<int>& datype_,
                       const std::vector<VALUETYPE>& dbox,
                       const std::vector<VALUETYPE>& fparam_,
-                      const std::vector<VALUETYPE>& aparam_) {
+                      const std::vector<VALUETYPE>& aparam_,
+                      const std::vector<double>& charge_spin) {
   std::vector<ENERGYTYPE> dener_;
   std::vector<VALUETYPE> datom_energy_, datom_virial_;
   dp->computew(dener_, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, fparam_, aparam_, false);
+               datype_, dbox, fparam_, aparam_, charge_spin, false);
   dener = dener_[0];
 }
 
@@ -100,10 +66,11 @@ void DeepPot::compute(std::vector<ENERGYTYPE>& dener,
                       const std::vector<int>& datype_,
                       const std::vector<VALUETYPE>& dbox,
                       const std::vector<VALUETYPE>& fparam_,
-                      const std::vector<VALUETYPE>& aparam_) {
+                      const std::vector<VALUETYPE>& aparam_,
+                      const std::vector<double>& charge_spin) {
   std::vector<VALUETYPE> datom_energy_, datom_virial_;
   dp->computew(dener, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, fparam_, aparam_, false);
+               datype_, dbox, fparam_, aparam_, charge_spin, false);
 }
 
 template void DeepPot::compute<double>(ENERGYTYPE& dener,
@@ -113,7 +80,8 @@ template void DeepPot::compute<double>(ENERGYTYPE& dener,
                                        const std::vector<int>& datype_,
                                        const std::vector<double>& dbox,
                                        const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam);
+                                       const std::vector<double>& aparam,
+                                       const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<float>(ENERGYTYPE& dener,
                                       std::vector<float>& dforce_,
@@ -122,7 +90,8 @@ template void DeepPot::compute<float>(ENERGYTYPE& dener,
                                       const std::vector<int>& datype_,
                                       const std::vector<float>& dbox,
                                       const std::vector<float>& fparam,
-                                      const std::vector<float>& aparam);
+                                      const std::vector<float>& aparam,
+                                      const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<double>(std::vector<ENERGYTYPE>& dener,
                                        std::vector<double>& dforce_,
@@ -131,7 +100,8 @@ template void DeepPot::compute<double>(std::vector<ENERGYTYPE>& dener,
                                        const std::vector<int>& datype_,
                                        const std::vector<double>& dbox,
                                        const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam);
+                                       const std::vector<double>& aparam,
+                                       const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<float>(std::vector<ENERGYTYPE>& dener,
                                       std::vector<float>& dforce_,
@@ -140,7 +110,8 @@ template void DeepPot::compute<float>(std::vector<ENERGYTYPE>& dener,
                                       const std::vector<int>& datype_,
                                       const std::vector<float>& dbox,
                                       const std::vector<float>& fparam,
-                                      const std::vector<float>& aparam);
+                                      const std::vector<float>& aparam,
+                                      const std::vector<double>& charge_spin);
 
 template <typename VALUETYPE>
 void DeepPot::compute(ENERGYTYPE& dener,
@@ -153,11 +124,13 @@ void DeepPot::compute(ENERGYTYPE& dener,
                       const InputNlist& lmp_list,
                       const int& ago,
                       const std::vector<VALUETYPE>& fparam_,
-                      const std::vector<VALUETYPE>& aparam__) {
+                      const std::vector<VALUETYPE>& aparam__,
+                      const std::vector<double>& charge_spin) {
   std::vector<ENERGYTYPE> dener_;
   std::vector<VALUETYPE> datom_energy_, datom_virial_;
   dp->computew(dener_, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__, false);
+               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__,
+               charge_spin, false);
   dener = dener_[0];
 }
 
@@ -172,10 +145,12 @@ void DeepPot::compute(std::vector<ENERGYTYPE>& dener,
                       const InputNlist& lmp_list,
                       const int& ago,
                       const std::vector<VALUETYPE>& fparam_,
-                      const std::vector<VALUETYPE>& aparam__) {
+                      const std::vector<VALUETYPE>& aparam__,
+                      const std::vector<double>& charge_spin) {
   std::vector<VALUETYPE> datom_energy_, datom_virial_;
   dp->computew(dener, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__, false);
+               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__,
+               charge_spin, false);
 }
 
 template void DeepPot::compute<double>(ENERGYTYPE& dener,
@@ -188,7 +163,8 @@ template void DeepPot::compute<double>(ENERGYTYPE& dener,
                                        const InputNlist& lmp_list,
                                        const int& ago,
                                        const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam_);
+                                       const std::vector<double>& aparam_,
+                                       const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<float>(ENERGYTYPE& dener,
                                       std::vector<float>& dforce_,
@@ -200,7 +176,8 @@ template void DeepPot::compute<float>(ENERGYTYPE& dener,
                                       const InputNlist& lmp_list,
                                       const int& ago,
                                       const std::vector<float>& fparam,
-                                      const std::vector<float>& aparam_);
+                                      const std::vector<float>& aparam_,
+                                      const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<double>(std::vector<ENERGYTYPE>& dener,
                                        std::vector<double>& dforce_,
@@ -212,7 +189,8 @@ template void DeepPot::compute<double>(std::vector<ENERGYTYPE>& dener,
                                        const InputNlist& lmp_list,
                                        const int& ago,
                                        const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam_);
+                                       const std::vector<double>& aparam_,
+                                       const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<float>(std::vector<ENERGYTYPE>& dener,
                                       std::vector<float>& dforce_,
@@ -224,7 +202,8 @@ template void DeepPot::compute<float>(std::vector<ENERGYTYPE>& dener,
                                       const InputNlist& lmp_list,
                                       const int& ago,
                                       const std::vector<float>& fparam,
-                                      const std::vector<float>& aparam_);
+                                      const std::vector<float>& aparam_,
+                                      const std::vector<double>& charge_spin);
 
 template <typename VALUETYPE>
 void DeepPot::compute(ENERGYTYPE& dener,
@@ -236,10 +215,11 @@ void DeepPot::compute(ENERGYTYPE& dener,
                       const std::vector<int>& datype_,
                       const std::vector<VALUETYPE>& dbox,
                       const std::vector<VALUETYPE>& fparam_,
-                      const std::vector<VALUETYPE>& aparam_) {
+                      const std::vector<VALUETYPE>& aparam_,
+                      const std::vector<double>& charge_spin) {
   std::vector<ENERGYTYPE> dener_;
   dp->computew(dener_, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, fparam_, aparam_, true);
+               datype_, dbox, fparam_, aparam_, charge_spin, true);
   dener = dener_[0];
 }
 template <typename VALUETYPE>
@@ -252,9 +232,10 @@ void DeepPot::compute(std::vector<ENERGYTYPE>& dener,
                       const std::vector<int>& datype_,
                       const std::vector<VALUETYPE>& dbox,
                       const std::vector<VALUETYPE>& fparam_,
-                      const std::vector<VALUETYPE>& aparam_) {
+                      const std::vector<VALUETYPE>& aparam_,
+                      const std::vector<double>& charge_spin) {
   dp->computew(dener, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, fparam_, aparam_, true);
+               datype_, dbox, fparam_, aparam_, charge_spin, true);
 }
 
 template void DeepPot::compute<double>(ENERGYTYPE& dener,
@@ -266,7 +247,8 @@ template void DeepPot::compute<double>(ENERGYTYPE& dener,
                                        const std::vector<int>& datype_,
                                        const std::vector<double>& dbox,
                                        const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam);
+                                       const std::vector<double>& aparam,
+                                       const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<float>(ENERGYTYPE& dener,
                                       std::vector<float>& dforce_,
@@ -277,7 +259,8 @@ template void DeepPot::compute<float>(ENERGYTYPE& dener,
                                       const std::vector<int>& datype_,
                                       const std::vector<float>& dbox,
                                       const std::vector<float>& fparam,
-                                      const std::vector<float>& aparam);
+                                      const std::vector<float>& aparam,
+                                      const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<double>(std::vector<ENERGYTYPE>& dener,
                                        std::vector<double>& dforce_,
@@ -288,7 +271,8 @@ template void DeepPot::compute<double>(std::vector<ENERGYTYPE>& dener,
                                        const std::vector<int>& datype_,
                                        const std::vector<double>& dbox,
                                        const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam);
+                                       const std::vector<double>& aparam,
+                                       const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<float>(std::vector<ENERGYTYPE>& dener,
                                       std::vector<float>& dforce_,
@@ -299,7 +283,8 @@ template void DeepPot::compute<float>(std::vector<ENERGYTYPE>& dener,
                                       const std::vector<int>& datype_,
                                       const std::vector<float>& dbox,
                                       const std::vector<float>& fparam,
-                                      const std::vector<float>& aparam);
+                                      const std::vector<float>& aparam,
+                                      const std::vector<double>& charge_spin);
 
 template <typename VALUETYPE>
 void DeepPot::compute(ENERGYTYPE& dener,
@@ -314,10 +299,12 @@ void DeepPot::compute(ENERGYTYPE& dener,
                       const InputNlist& lmp_list,
                       const int& ago,
                       const std::vector<VALUETYPE>& fparam_,
-                      const std::vector<VALUETYPE>& aparam__) {
+                      const std::vector<VALUETYPE>& aparam__,
+                      const std::vector<double>& charge_spin) {
   std::vector<ENERGYTYPE> dener_;
   dp->computew(dener_, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__, true);
+               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__,
+               charge_spin, true);
   dener = dener_[0];
 }
 template <typename VALUETYPE>
@@ -333,9 +320,11 @@ void DeepPot::compute(std::vector<ENERGYTYPE>& dener,
                       const InputNlist& lmp_list,
                       const int& ago,
                       const std::vector<VALUETYPE>& fparam_,
-                      const std::vector<VALUETYPE>& aparam__) {
+                      const std::vector<VALUETYPE>& aparam__,
+                      const std::vector<double>& charge_spin) {
   dp->computew(dener, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__, true);
+               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__,
+               charge_spin, true);
 }
 
 template void DeepPot::compute<double>(ENERGYTYPE& dener,
@@ -350,7 +339,8 @@ template void DeepPot::compute<double>(ENERGYTYPE& dener,
                                        const InputNlist& lmp_list,
                                        const int& ago,
                                        const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam_);
+                                       const std::vector<double>& aparam_,
+                                       const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<float>(ENERGYTYPE& dener,
                                       std::vector<float>& dforce_,
@@ -364,7 +354,8 @@ template void DeepPot::compute<float>(ENERGYTYPE& dener,
                                       const InputNlist& lmp_list,
                                       const int& ago,
                                       const std::vector<float>& fparam,
-                                      const std::vector<float>& aparam_);
+                                      const std::vector<float>& aparam_,
+                                      const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<double>(std::vector<ENERGYTYPE>& dener,
                                        std::vector<double>& dforce_,
@@ -378,7 +369,8 @@ template void DeepPot::compute<double>(std::vector<ENERGYTYPE>& dener,
                                        const InputNlist& lmp_list,
                                        const int& ago,
                                        const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam_);
+                                       const std::vector<double>& aparam_,
+                                       const std::vector<double>& charge_spin);
 
 template void DeepPot::compute<float>(std::vector<ENERGYTYPE>& dener,
                                       std::vector<float>& dforce_,
@@ -392,7 +384,8 @@ template void DeepPot::compute<float>(std::vector<ENERGYTYPE>& dener,
                                       const InputNlist& lmp_list,
                                       const int& ago,
                                       const std::vector<float>& fparam,
-                                      const std::vector<float>& aparam_);
+                                      const std::vector<float>& aparam_,
+                                      const std::vector<double>& charge_spin);
 
 // mixed type
 template <typename VALUETYPE>
@@ -404,12 +397,13 @@ void DeepPot::compute_mixed_type(ENERGYTYPE& dener,
                                  const std::vector<int>& datype_,
                                  const std::vector<VALUETYPE>& dbox,
                                  const std::vector<VALUETYPE>& fparam_,
-                                 const std::vector<VALUETYPE>& aparam_) {
+                                 const std::vector<VALUETYPE>& aparam_,
+                                 const std::vector<double>& charge_spin) {
   std::vector<ENERGYTYPE> dener_;
   std::vector<VALUETYPE> datom_energy_, datom_virial_;
   dp->computew_mixed_type(dener_, dforce_, dvirial, datom_energy_,
                           datom_virial_, nframes, dcoord_, datype_, dbox,
-                          fparam_, aparam_, false);
+                          fparam_, aparam_, charge_spin, false);
   dener = dener_[0];
 }
 template <typename VALUETYPE>
@@ -421,11 +415,12 @@ void DeepPot::compute_mixed_type(std::vector<ENERGYTYPE>& dener,
                                  const std::vector<int>& datype_,
                                  const std::vector<VALUETYPE>& dbox,
                                  const std::vector<VALUETYPE>& fparam_,
-                                 const std::vector<VALUETYPE>& aparam_) {
+                                 const std::vector<VALUETYPE>& aparam_,
+                                 const std::vector<double>& charge_spin) {
   std::vector<VALUETYPE> datom_energy_, datom_virial_;
   dp->computew_mixed_type(dener, dforce_, dvirial, datom_energy_, datom_virial_,
                           nframes, dcoord_, datype_, dbox, fparam_, aparam_,
-                          false);
+                          charge_spin, false);
 }
 
 template void DeepPot::compute_mixed_type<double>(
@@ -437,7 +432,8 @@ template void DeepPot::compute_mixed_type<double>(
     const std::vector<int>& datype_,
     const std::vector<double>& dbox,
     const std::vector<double>& fparam,
-    const std::vector<double>& aparam);
+    const std::vector<double>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPot::compute_mixed_type<float>(
     ENERGYTYPE& dener,
@@ -448,7 +444,8 @@ template void DeepPot::compute_mixed_type<float>(
     const std::vector<int>& datype_,
     const std::vector<float>& dbox,
     const std::vector<float>& fparam,
-    const std::vector<float>& aparam);
+    const std::vector<float>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPot::compute_mixed_type<double>(
     std::vector<ENERGYTYPE>& dener,
@@ -459,7 +456,8 @@ template void DeepPot::compute_mixed_type<double>(
     const std::vector<int>& datype_,
     const std::vector<double>& dbox,
     const std::vector<double>& fparam,
-    const std::vector<double>& aparam);
+    const std::vector<double>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPot::compute_mixed_type<float>(
     std::vector<ENERGYTYPE>& dener,
@@ -470,7 +468,8 @@ template void DeepPot::compute_mixed_type<float>(
     const std::vector<int>& datype_,
     const std::vector<float>& dbox,
     const std::vector<float>& fparam,
-    const std::vector<float>& aparam);
+    const std::vector<float>& aparam,
+    const std::vector<double>& charge_spin);
 
 template <typename VALUETYPE>
 void DeepPot::compute_mixed_type(ENERGYTYPE& dener,
@@ -483,11 +482,12 @@ void DeepPot::compute_mixed_type(ENERGYTYPE& dener,
                                  const std::vector<int>& datype_,
                                  const std::vector<VALUETYPE>& dbox,
                                  const std::vector<VALUETYPE>& fparam_,
-                                 const std::vector<VALUETYPE>& aparam_) {
+                                 const std::vector<VALUETYPE>& aparam_,
+                                 const std::vector<double>& charge_spin) {
   std::vector<ENERGYTYPE> dener_;
   dp->computew_mixed_type(dener_, dforce_, dvirial, datom_energy_,
                           datom_virial_, nframes, dcoord_, datype_, dbox,
-                          fparam_, aparam_, true);
+                          fparam_, aparam_, charge_spin, true);
   dener = dener_[0];
 }
 template <typename VALUETYPE>
@@ -501,10 +501,11 @@ void DeepPot::compute_mixed_type(std::vector<ENERGYTYPE>& dener,
                                  const std::vector<int>& datype_,
                                  const std::vector<VALUETYPE>& dbox,
                                  const std::vector<VALUETYPE>& fparam_,
-                                 const std::vector<VALUETYPE>& aparam_) {
+                                 const std::vector<VALUETYPE>& aparam_,
+                                 const std::vector<double>& charge_spin) {
   dp->computew_mixed_type(dener, dforce_, dvirial, datom_energy_, datom_virial_,
                           nframes, dcoord_, datype_, dbox, fparam_, aparam_,
-                          true);
+                          charge_spin, true);
 }
 
 template void DeepPot::compute_mixed_type<double>(
@@ -518,7 +519,8 @@ template void DeepPot::compute_mixed_type<double>(
     const std::vector<int>& datype_,
     const std::vector<double>& dbox,
     const std::vector<double>& fparam,
-    const std::vector<double>& aparam);
+    const std::vector<double>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPot::compute_mixed_type<float>(
     ENERGYTYPE& dener,
@@ -531,7 +533,8 @@ template void DeepPot::compute_mixed_type<float>(
     const std::vector<int>& datype_,
     const std::vector<float>& dbox,
     const std::vector<float>& fparam,
-    const std::vector<float>& aparam);
+    const std::vector<float>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPot::compute_mixed_type<double>(
     std::vector<ENERGYTYPE>& dener,
@@ -544,7 +547,8 @@ template void DeepPot::compute_mixed_type<double>(
     const std::vector<int>& datype_,
     const std::vector<double>& dbox,
     const std::vector<double>& fparam,
-    const std::vector<double>& aparam);
+    const std::vector<double>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPot::compute_mixed_type<float>(
     std::vector<ENERGYTYPE>& dener,
@@ -557,7 +561,265 @@ template void DeepPot::compute_mixed_type<float>(
     const std::vector<int>& datype_,
     const std::vector<float>& dbox,
     const std::vector<float>& fparam,
-    const std::vector<float>& aparam);
+    const std::vector<float>& aparam,
+    const std::vector<double>& charge_spin);
+
+void DeepPotBackend::compute_edges_gpu(double* d_atom_energy,
+                                       double* d_force,
+                                       double* d_atom_virial,
+                                       const double* d_coord,
+                                       const int* d_atype,
+                                       const int* d_edge_index,
+                                       const double* d_edge_vec,
+                                       const int nloc,
+                                       const int nedge) {
+  (void)d_atom_energy;
+  (void)d_force;
+  (void)d_atom_virial;
+  (void)d_coord;
+  (void)d_atype;
+  (void)d_edge_index;
+  (void)d_edge_vec;
+  (void)nloc;
+  (void)nedge;
+  throw deepmd::deepmd_exception(
+      "compute_edges_gpu (GPU-resident edge inference) is only supported by "
+      "the PyTorch Exportable (.pt2) backend.");
+}
+
+void DeepPotBackend::compute_edges_gpu(double* d_atom_energy,
+                                       double* d_force,
+                                       double* d_atom_virial,
+                                       const double* d_coord,
+                                       const int* d_atype,
+                                       const int* d_edge_index,
+                                       const double* d_edge_vec,
+                                       const int nloc,
+                                       const int nedge,
+                                       const std::vector<double>& fparam,
+                                       const std::vector<double>& aparam,
+                                       const int nall_nodes,
+                                       const InputNlist* comm_nlist) {
+  if (fparam.empty() && aparam.empty() &&
+      (nall_nodes == 0 || nall_nodes == nloc) && comm_nlist == nullptr) {
+    compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord, d_atype,
+                      d_edge_index, d_edge_vec, nloc, nedge);
+    return;
+  }
+  (void)d_atom_energy;
+  (void)d_force;
+  (void)d_atom_virial;
+  (void)d_coord;
+  (void)d_atype;
+  (void)d_edge_index;
+  (void)d_edge_vec;
+  (void)comm_nlist;
+  (void)nloc;
+  (void)nedge;
+  (void)fparam;
+  (void)aparam;
+  (void)nall_nodes;
+  throw deepmd::deepmd_exception(
+      "compute_edges_gpu (GPU-resident edge inference) is only supported by "
+      "the "
+      "PyTorch Exportable (.pt2) backend.");
+}
+
+void DeepPotBackend::compute_edges_gpu(double* d_atom_energy,
+                                       double* d_force,
+                                       double* d_atom_virial,
+                                       const double* d_coord,
+                                       const int* d_atype,
+                                       const int* d_edge_index,
+                                       const float* d_edge_vec,
+                                       const int nloc,
+                                       const int nedge,
+                                       const std::vector<double>& fparam,
+                                       const std::vector<double>& aparam,
+                                       const int nall_nodes,
+                                       const InputNlist* comm_nlist) {
+  (void)d_atom_energy;
+  (void)d_force;
+  (void)d_atom_virial;
+  (void)d_coord;
+  (void)d_atype;
+  (void)d_edge_index;
+  (void)d_edge_vec;
+  (void)comm_nlist;
+  (void)nloc;
+  (void)nedge;
+  (void)fparam;
+  (void)aparam;
+  (void)nall_nodes;
+  throw deepmd::deepmd_exception(
+      "compute_edges_gpu with float32 edge vectors is only supported by a "
+      "compatible PyTorch Exportable (.pt2) backend.");
+}
+
+void DeepPotBackend::compute_canonical_graph_gpu(
+    double* d_atom_energy,
+    double* d_force,
+    double* d_virial,
+    double* d_atom_virial,
+    const std::int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const std::int64_t* d_destination_row_ptr,
+    const std::int64_t* d_source_row_ptr,
+    const std::int64_t* d_source_order,
+    const double* d_coord,
+    void* world,
+    const DP_HaloExchange* halo,
+    const double* box,
+    const std::int64_t nloc,
+    const std::int64_t nall_nodes,
+    const std::int64_t edge_storage,
+    void* stream) {
+  (void)d_atom_energy;
+  (void)d_force;
+  (void)d_virial;
+  (void)d_atom_virial;
+  (void)d_atype;
+  (void)d_source;
+  (void)d_edge_vec;
+  (void)d_destination_row_ptr;
+  (void)d_source_row_ptr;
+  (void)d_source_order;
+  (void)d_coord;
+  (void)world;
+  (void)halo;
+  (void)box;
+  (void)nloc;
+  (void)nall_nodes;
+  (void)edge_storage;
+  (void)stream;
+  throw deepmd::deepmd_exception(
+      "compact canonical graph inference is only supported by a compatible "
+      "PyTorch Exportable backend.");
+}
+
+bool DeepPotBackend::uses_fp32_edge_vectors() const { return false; }
+
+bool DeepPotBackend::canonical_graph_requires_source_csr() const {
+  return false;
+}
+
+bool DeepPotBackend::canonical_graph_requires_halo() const { return false; }
+
+bool DeepPotBackend::supports_device_edge_inference() const { return false; }
+
+bool DeepPotBackend::uses_canonical_graph_inference() const { return false; }
+
+bool DeepPotBackend::has_long_range() const { return false; }
+
+void DeepPot::compute_edges_gpu(double* d_atom_energy,
+                                double* d_force,
+                                double* d_atom_virial,
+                                const double* d_coord,
+                                const int* d_atype,
+                                const int* d_edge_index,
+                                const double* d_edge_vec,
+                                const int nloc,
+                                const int nedge) {
+  dp->compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord, d_atype,
+                        d_edge_index, d_edge_vec, nloc, nedge);
+}
+
+void DeepPot::compute_edges_gpu(double* d_atom_energy,
+                                double* d_force,
+                                double* d_atom_virial,
+                                const double* d_coord,
+                                const int* d_atype,
+                                const int* d_edge_index,
+                                const double* d_edge_vec,
+                                const int nloc,
+                                const int nedge,
+                                const std::vector<double>& fparam,
+                                const std::vector<double>& aparam,
+                                const int nall_nodes,
+                                const InputNlist* comm_nlist) {
+  // Backend-agnostic dispatch: backends that implement device edge inference
+  // override ``compute_edges_gpu``, while the others inherit the throwing
+  // default. ``libdeepmd_cc`` does not link any backend, so the dispatch stays
+  // virtual rather than casting to a concrete backend type.
+  dp->compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord, d_atype,
+                        d_edge_index, d_edge_vec, nloc, nedge, fparam, aparam,
+                        nall_nodes, comm_nlist);
+}
+
+void DeepPot::compute_edges_gpu(double* d_atom_energy,
+                                double* d_force,
+                                double* d_atom_virial,
+                                const double* d_coord,
+                                const int* d_atype,
+                                const int* d_edge_index,
+                                const float* d_edge_vec,
+                                const int nloc,
+                                const int nedge,
+                                const std::vector<double>& fparam,
+                                const std::vector<double>& aparam,
+                                const int nall_nodes,
+                                const InputNlist* comm_nlist) {
+  dp->compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord, d_atype,
+                        d_edge_index, d_edge_vec, nloc, nedge, fparam, aparam,
+                        nall_nodes, comm_nlist);
+}
+
+void DeepPot::compute_canonical_graph_gpu(
+    double* d_atom_energy,
+    double* d_force,
+    double* d_virial,
+    double* d_atom_virial,
+    const std::int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const std::int64_t* d_destination_row_ptr,
+    const std::int64_t* d_source_row_ptr,
+    const std::int64_t* d_source_order,
+    const double* d_coord,
+    void* world,
+    const DP_HaloExchange* halo,
+    const double* box,
+    const std::int64_t nloc,
+    const std::int64_t nall_nodes,
+    const std::int64_t edge_storage,
+    void* stream) {
+  dp->compute_canonical_graph_gpu(
+      d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
+      index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
+      d_source_order, d_coord, world, halo, box, nloc, nall_nodes, edge_storage,
+      stream);
+}
+
+bool DeepPot::uses_fp32_edge_vectors() const {
+  return dp->uses_fp32_edge_vectors();
+}
+
+bool DeepPot::supports_device_edge_inference() const {
+  return dp->supports_device_edge_inference();
+}
+
+bool DeepPot::uses_canonical_graph_inference() const {
+  return dp->uses_canonical_graph_inference();
+}
+
+bool DeepPot::canonical_graph_requires_source_csr() const {
+  return dp->canonical_graph_requires_source_csr();
+}
+
+bool DeepPot::canonical_graph_requires_halo() const {
+  return dp->canonical_graph_requires_halo();
+}
+
+bool DeepPot::has_long_range() const { return dp->has_long_range(); }
+
+int DeepPot::dim_chg_spin() const { return dp->dim_chg_spin(); }
+
+void DeepPot::set_charge_spin(const std::vector<double>& charge_spin) {
+  dp->set_charge_spin(charge_spin);
+}
 
 DeepPotModelDevi::DeepPotModelDevi() {
   inited = false;
@@ -607,7 +869,8 @@ void DeepPotModelDevi::compute(std::vector<ENERGYTYPE>& all_energy,
                                const std::vector<int>& datype_,
                                const std::vector<VALUETYPE>& dbox,
                                const std::vector<VALUETYPE>& fparam,
-                               const std::vector<VALUETYPE>& aparam_) {
+                               const std::vector<VALUETYPE>& aparam_,
+                               const std::vector<double>& charge_spin) {
   // without nlist
   if (numb_models == 0) {
     return;
@@ -617,7 +880,7 @@ void DeepPotModelDevi::compute(std::vector<ENERGYTYPE>& all_energy,
   all_virial.resize(numb_models);
   for (unsigned ii = 0; ii < numb_models; ++ii) {
     dps[ii]->compute(all_energy[ii], all_force[ii], all_virial[ii], dcoord_,
-                     datype_, dbox, fparam, aparam_);
+                     datype_, dbox, fparam, aparam_, charge_spin);
   }
 }
 
@@ -629,7 +892,8 @@ template void DeepPotModelDevi::compute<double>(
     const std::vector<int>& datype_,
     const std::vector<double>& dbox,
     const std::vector<double>& fparam,
-    const std::vector<double>& aparam);
+    const std::vector<double>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPotModelDevi::compute<float>(
     std::vector<ENERGYTYPE>& all_energy,
@@ -639,7 +903,8 @@ template void DeepPotModelDevi::compute<float>(
     const std::vector<int>& datype_,
     const std::vector<float>& dbox,
     const std::vector<float>& fparam,
-    const std::vector<float>& aparam);
+    const std::vector<float>& aparam,
+    const std::vector<double>& charge_spin);
 
 template <typename VALUETYPE>
 void DeepPotModelDevi::compute(
@@ -652,7 +917,8 @@ void DeepPotModelDevi::compute(
     const std::vector<int>& datype_,
     const std::vector<VALUETYPE>& dbox,
     const std::vector<VALUETYPE>& fparam,
-    const std::vector<VALUETYPE>& aparam_) {
+    const std::vector<VALUETYPE>& aparam_,
+    const std::vector<double>& charge_spin) {
   if (numb_models == 0) {
     return;
   }
@@ -664,7 +930,7 @@ void DeepPotModelDevi::compute(
   for (unsigned ii = 0; ii < numb_models; ++ii) {
     dps[ii]->compute(all_energy[ii], all_force[ii], all_virial[ii],
                      all_atom_energy[ii], all_atom_virial[ii], dcoord_, datype_,
-                     dbox, fparam, aparam_);
+                     dbox, fparam, aparam_, charge_spin);
   }
 }
 
@@ -678,7 +944,8 @@ template void DeepPotModelDevi::compute<double>(
     const std::vector<int>& datype_,
     const std::vector<double>& dbox,
     const std::vector<double>& fparam,
-    const std::vector<double>& aparam);
+    const std::vector<double>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPotModelDevi::compute<float>(
     std::vector<ENERGYTYPE>& all_energy,
@@ -690,7 +957,27 @@ template void DeepPotModelDevi::compute<float>(
     const std::vector<int>& datype_,
     const std::vector<float>& dbox,
     const std::vector<float>& fparam,
-    const std::vector<float>& aparam);
+    const std::vector<float>& aparam,
+    const std::vector<double>& charge_spin);
+
+// LAMMPS hands a model with a long-range module no cell for a non-periodic
+// system, whereas the neighbor-list entries of other models, such as those of
+// the TensorFlow backend, read the cell of the region.
+template <typename VALUETYPE>
+void DeepPotModelDevi::check_ensemble_box(
+    const std::vector<VALUETYPE>& dbox) const {
+  if (!dbox.empty() || !has_long_range()) {
+    return;
+  }
+  for (const auto& model : dps) {
+    if (!model->has_long_range()) {
+      throw deepmd::deepmd_exception(
+          "an ensemble that holds a model with a long-range module evaluates "
+          "a non-periodic system only when every model carries one; use "
+          "models with long-range modules throughout, or a periodic system.");
+    }
+  }
+}
 
 template <typename VALUETYPE>
 void DeepPotModelDevi::compute(std::vector<ENERGYTYPE>& all_energy,
@@ -703,16 +990,19 @@ void DeepPotModelDevi::compute(std::vector<ENERGYTYPE>& all_energy,
                                const InputNlist& lmp_list,
                                const int& ago,
                                const std::vector<VALUETYPE>& fparam,
-                               const std::vector<VALUETYPE>& aparam_) {
+                               const std::vector<VALUETYPE>& aparam_,
+                               const std::vector<double>& charge_spin) {
   if (numb_models == 0) {
     return;
   }
+  check_ensemble_box(dbox);
   all_energy.resize(numb_models);
   all_force.resize(numb_models);
   all_virial.resize(numb_models);
   for (unsigned ii = 0; ii < numb_models; ++ii) {
     dps[ii]->compute(all_energy[ii], all_force[ii], all_virial[ii], dcoord_,
-                     datype_, dbox, nghost, lmp_list, ago, fparam, aparam_);
+                     datype_, dbox, nghost, lmp_list, ago, fparam, aparam_,
+                     charge_spin);
   }
 }
 
@@ -727,7 +1017,8 @@ template void DeepPotModelDevi::compute<double>(
     const InputNlist& lmp_list,
     const int& ago,
     const std::vector<double>& fparam,
-    const std::vector<double>& aparam);
+    const std::vector<double>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPotModelDevi::compute<float>(
     std::vector<ENERGYTYPE>& all_energy,
@@ -740,7 +1031,8 @@ template void DeepPotModelDevi::compute<float>(
     const InputNlist& lmp_list,
     const int& ago,
     const std::vector<float>& fparam,
-    const std::vector<float>& aparam);
+    const std::vector<float>& aparam,
+    const std::vector<double>& charge_spin);
 
 template <typename VALUETYPE>
 void DeepPotModelDevi::compute(
@@ -756,7 +1048,8 @@ void DeepPotModelDevi::compute(
     const InputNlist& lmp_list,
     const int& ago,
     const std::vector<VALUETYPE>& fparam,
-    const std::vector<VALUETYPE>& aparam_) {
+    const std::vector<VALUETYPE>& aparam_,
+    const std::vector<double>& charge_spin) {
   if (numb_models == 0) {
     return;
   }
@@ -765,10 +1058,11 @@ void DeepPotModelDevi::compute(
   all_virial.resize(numb_models);
   all_atom_energy.resize(numb_models);
   all_atom_virial.resize(numb_models);
+  check_ensemble_box(dbox);
   for (unsigned ii = 0; ii < numb_models; ++ii) {
     dps[ii]->compute(all_energy[ii], all_force[ii], all_virial[ii],
                      all_atom_energy[ii], all_atom_virial[ii], dcoord_, datype_,
-                     dbox, nghost, lmp_list, ago, fparam, aparam_);
+                     dbox, nghost, lmp_list, ago, fparam, aparam_, charge_spin);
   }
 }
 
@@ -785,7 +1079,8 @@ template void DeepPotModelDevi::compute<double>(
     const InputNlist& lmp_list,
     const int& ago,
     const std::vector<double>& fparam,
-    const std::vector<double>& aparam);
+    const std::vector<double>& aparam,
+    const std::vector<double>& charge_spin);
 
 template void DeepPotModelDevi::compute<float>(
     std::vector<ENERGYTYPE>& all_energy,
@@ -800,4 +1095,5 @@ template void DeepPotModelDevi::compute<float>(
     const InputNlist& lmp_list,
     const int& ago,
     const std::vector<float>& fparam,
-    const std::vector<float>& aparam);
+    const std::vector<float>& aparam,
+    const std::vector<double>& charge_spin);

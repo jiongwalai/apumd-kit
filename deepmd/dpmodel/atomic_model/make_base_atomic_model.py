@@ -4,7 +4,7 @@ from abc import (
     abstractmethod,
 )
 from typing import (
-    Optional,
+    Any,
 )
 
 from deepmd.dpmodel.output_def import (
@@ -17,9 +17,9 @@ from deepmd.utils.plugin import (
 
 
 def make_base_atomic_model(
-    t_tensor,
+    t_tensor: type,
     fwd_method_name: str = "forward_atomic",
-):
+) -> type:
     """Make the base class for the atomic model.
 
     Parameters
@@ -34,6 +34,10 @@ def make_base_atomic_model(
 
     class BAM(ABC, PluginVariant, make_plugin_registry("atomic model")):
         """Base Atomic Model provides the interfaces of an atomic model."""
+
+        def adam_route_patterns(self) -> list[str]:
+            """Return atomic-model-relative parameter name patterns for HybridMuon's AdamW path."""
+            return []
 
         @abstractmethod
         def fitting_output_def(self) -> FittingOutputDef:
@@ -83,6 +87,14 @@ def make_base_atomic_model(
         def get_nnei(self) -> int:
             """Returns the total number of selected neighboring atoms in the cut-off radius."""
             return self.get_nsel()
+
+        def get_pair_exclude_types(self) -> list[tuple[int, int]]:
+            """Return the excluded atom-type pairs of this atomic model.
+
+            Always set by ``__init__`` (empty list when no exclusion is
+            configured); an empty return means the pair-exclusion mask is off.
+            """
+            return self.pair_exclude_types
 
         @abstractmethod
         def get_dim_fparam(self) -> int:
@@ -135,9 +147,10 @@ def make_base_atomic_model(
             extended_coord: t_tensor,
             extended_atype: t_tensor,
             nlist: t_tensor,
-            mapping: Optional[t_tensor] = None,
-            fparam: Optional[t_tensor] = None,
-            aparam: Optional[t_tensor] = None,
+            mapping: t_tensor | None = None,
+            fparam: t_tensor | None = None,
+            aparam: t_tensor | None = None,
+            charge_spin: t_tensor | None = None,
         ) -> dict[str, t_tensor]:
             pass
 
@@ -147,12 +160,12 @@ def make_base_atomic_model(
 
         @classmethod
         @abstractmethod
-        def deserialize(cls, data: dict):
+        def deserialize(cls, data: dict) -> Any:
             pass
 
         @abstractmethod
         def change_type_map(
-            self, type_map: list[str], model_with_new_type_stat=None
+            self, type_map: list[str], model_with_new_type_stat: Any | None = None
         ) -> None:
             pass
 
@@ -181,6 +194,17 @@ def make_base_atomic_model(
             """
             raise NotImplementedError("This atomi model doesn't support compression!")
 
+        def compression_needs_min_nbor_dist(self) -> bool:
+            """Whether :meth:`enable_compression` consumes ``min_nbor_dist``.
+
+            Returns
+            -------
+            bool
+                Concrete default ``True``, so a model that does not report
+                otherwise keeps the neighbor-statistics pass.
+            """
+            return True
+
         def make_atom_mask(
             self,
             atype: t_tensor,
@@ -205,7 +229,7 @@ def make_base_atomic_model(
 
         def do_grad_r(
             self,
-            var_name: Optional[str] = None,
+            var_name: str | None = None,
         ) -> bool:
             """Tell if the output variable `var_name` is r_differentiable.
             if var_name is None, returns if any of the variable is r_differentiable.
@@ -222,7 +246,7 @@ def make_base_atomic_model(
 
         def do_grad_c(
             self,
-            var_name: Optional[str] = None,
+            var_name: str | None = None,
         ) -> bool:
             """Tell if the output variable `var_name` is c_differentiable.
             if var_name is None, returns if any of the variable is c_differentiable.

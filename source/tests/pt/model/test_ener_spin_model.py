@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
+import io
 import unittest
 
 import numpy as np
@@ -111,11 +112,15 @@ class SpinTest:
         torch.testing.assert_close(result["force"].shape, [nframes, nloc, 3])
         torch.testing.assert_close(result["force_mag"].shape, [nframes, nloc, 3])
 
+    def test_export_lower_input_kind(self) -> None:
+        """Virtual-atom spin models retain the dense export ABI."""
+        self.assertEqual(self.model.export_lower_input_kind(), "nlist")
+
     def test_input_output_process(self) -> None:
         nframes, nloc = self.coord.shape[:2]
         self.real_ntypes = self.model.spin.get_ntypes_real()
         # 1. test forward input process
-        coord_updated, atype_updated = self.model.process_spin_input(
+        coord_updated, atype_updated, _ = self.model.process_spin_input(
             self.coord, self.atype, self.spin
         )
         # compare atypes of real and virtual atoms
@@ -174,6 +179,7 @@ class SpinTest:
             extended_atype_updated,
             nlist_updated,
             mapping_updated,
+            _,
         ) = self.model.process_spin_input_lower(
             extended_coord, extended_atype, extended_spin, nlist, mapping=mapping
         )
@@ -313,7 +319,7 @@ class SpinTest:
             return
         dp_model = DPSpinModel.deserialize(self.model.serialize())
         # test call
-        dp_ret = dp_model.call(
+        dp_ret = dp_model.call_common(
             to_numpy_array(self.coord),
             to_numpy_array(self.atype),
             to_numpy_array(self.spin),
@@ -355,7 +361,7 @@ class SpinTest:
         extended_spin = torch.gather(
             self.spin, index=mapping.unsqueeze(-1).tile((1, 1, 3)), dim=1
         )
-        dp_ret_lower = dp_model.call_lower(
+        dp_ret_lower = dp_model.call_common_lower(
             to_numpy_array(extended_coord),
             to_numpy_array(extended_atype),
             to_numpy_array(extended_spin),
@@ -392,6 +398,16 @@ class TestEnergyModelSpinSeA(unittest.TestCase, SpinTest):
         self.nsel = sum(model_params["descriptor"]["sel"])
         self.type_map = model_params["type_map"]
         self.model = get_model(model_params).to(env.DEVICE)
+
+    def test_jit_public_methods(self) -> None:
+        scripted = torch.jit.script(self.model)
+        archive = io.BytesIO()
+        torch.jit.save(scripted, archive)
+        archive.seek(0)
+        restored = torch.jit.load(archive, map_location=env.DEVICE)
+        self.assertEqual(restored.get_type_map(), self.type_map)
+        self.assertEqual(restored.get_ntypes(), len(self.type_map))
+        self.assertFalse(hasattr(restored, "adam_route_patterns"))
 
 
 class TestEnergyModelSpinDPA1(unittest.TestCase, SpinTest):

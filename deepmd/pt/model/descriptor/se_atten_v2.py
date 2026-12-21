@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from typing import (
-    Optional,
-    Union,
+    Any,
 )
 
 import torch
@@ -40,7 +39,7 @@ class DescrptSeAttenV2(DescrptDPA1):
         self,
         rcut: float,
         rcut_smth: float,
-        sel: Union[list[int], int],
+        sel: list[int] | int,
         ntypes: int,
         neuron: list = [25, 50, 100],
         axis_neuron: int = 16,
@@ -56,21 +55,22 @@ class DescrptSeAttenV2(DescrptDPA1):
         exclude_types: list[tuple[int, int]] = [],
         env_protection: float = 0.0,
         scaling_factor: int = 1.0,
-        normalize=True,
-        temperature=None,
+        normalize: bool = True,
+        temperature: float | None = None,
         concat_output_tebd: bool = True,
         trainable: bool = True,
         trainable_ln: bool = True,
-        ln_eps: Optional[float] = 1e-5,
+        ln_eps: float | None = 1e-5,
         type_one_side: bool = False,
-        stripped_type_embedding: Optional[bool] = None,
-        seed: Optional[Union[int, list[int]]] = None,
+        stripped_type_embedding: bool | None = None,
+        seed: int | list[int] | None = None,
         use_econf_tebd: bool = False,
         use_tebd_bias: bool = False,
-        type_map: Optional[list[str]] = None,
+        type_map: list[str] | None = None,
         # not implemented
-        spin=None,
-        type: Optional[str] = None,
+        spin: Any | None = None,
+        type: str | None = None,
+        lmax: int = 1,
     ) -> None:
         r"""Construct smooth version of embedding net of type `se_atten_v2`.
 
@@ -89,6 +89,9 @@ class DescrptSeAttenV2(DescrptDPA1):
             Number of neurons in each hidden layers of the embedding net :math:`\mathcal{N}`
         axis_neuron : int
             Number of the axis neuron :math:`M_2` (number of columns of the sub-matrix of the embedding matrix)
+        lmax : int
+            Maximum angular degree of the aggregated moment basis. Supported
+            values are 1 through 4.
         tebd_dim : int
             Dimension of the type embedding
         set_davg_zero : bool
@@ -161,6 +164,7 @@ class DescrptSeAttenV2(DescrptDPA1):
             ntypes,
             neuron=neuron,
             axis_neuron=axis_neuron,
+            lmax=lmax,
             tebd_dim=tebd_dim,
             tebd_input_mode="strip",
             set_davg_zero=set_davg_zero,
@@ -197,7 +201,7 @@ class DescrptSeAttenV2(DescrptDPA1):
         data = {
             "@class": "Descriptor",
             "type": "se_atten_v2",
-            "@version": 2,
+            "@version": 4 if obj.lmax != 1 else 2,
             "rcut": obj.rcut,
             "rcut_smth": obj.rcut_smth,
             "sel": obj.sel,
@@ -238,12 +242,18 @@ class DescrptSeAttenV2(DescrptDPA1):
             "trainable": self.trainable,
             "spin": None,
         }
+        if obj.adam_degree_gain_raw is not None:
+            data["@variables"]["degree_gain_raw"] = (
+                obj.adam_degree_gain_raw.detach().cpu().numpy()
+            )
+        if obj.lmax != 1:
+            data["lmax"] = obj.lmax
         return data
 
     @classmethod
     def deserialize(cls, data: dict) -> "DescrptSeAttenV2":
         data = data.copy()
-        check_version_compatibility(data.pop("@version"), 2, 1)
+        check_version_compatibility(data.pop("@version"), 4, 1)
         data.pop("@class")
         data.pop("type")
         variables = data.pop("@variables")
@@ -252,12 +262,14 @@ class DescrptSeAttenV2(DescrptDPA1):
         attention_layers = data.pop("attention_layers")
         data.pop("env_mat")
         embeddings_strip = data.pop("embeddings_strip")
+        data.pop("compress", None)  # pt uses state_dict for compression
         # compat with version 1
         if "use_tebd_bias" not in data:
             data["use_tebd_bias"] = True
+        data.setdefault("lmax", 1)
         obj = cls(**data)
 
-        def t_cvt(xx):
+        def t_cvt(xx: Any) -> torch.Tensor:
             return torch.tensor(xx, dtype=obj.se_atten.prec, device=env.DEVICE)
 
         obj.type_embedding.embedding = TypeEmbedNetConsistent.deserialize(
@@ -265,6 +277,10 @@ class DescrptSeAttenV2(DescrptDPA1):
         )
         obj.se_atten["davg"] = t_cvt(variables["davg"])
         obj.se_atten["dstd"] = t_cvt(variables["dstd"])
+        if obj.se_atten.adam_degree_gain_raw is not None:
+            obj.se_atten.adam_degree_gain_raw.data.copy_(
+                t_cvt(variables["degree_gain_raw"])
+            )
         obj.se_atten.filter_layers = NetworkCollection.deserialize(embeddings)
         obj.se_atten.filter_layers_strip = NetworkCollection.deserialize(
             embeddings_strip

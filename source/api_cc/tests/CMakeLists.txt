@@ -1,59 +1,39 @@
-cmake_minimum_required(VERSION 3.9)
+cmake_minimum_required(VERSION 3.25.2)
 project(deepmd_api_test)
 
-file(GLOB TEST_SRC RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" test_*.cc)
-
-# These release fixtures load a model unconditionally. Only register them
-# when the corresponding backend is built into the C++ API.
-if(ENABLE_PYTORCH AND "${OP_CXX_ABI_PT}" EQUAL "${OP_CXX_ABI}")
-  set(TEST_WITH_PYTORCH ON)
-else()
-  set(TEST_WITH_PYTORCH OFF)
-  list(REMOVE_ITEM TEST_SRC
-       test_deeppot_pt.cc
-       test_deeppot_a_fparam_aparam_pt.cc
-       test_deeppot_dpa_pt.cc
-       test_deeppot_dpa_pt_spin.cc
-       test_deepspin_model_devi.cc
-       test_pt_frame_inputs.cc)
-endif()
-if(NOT ENABLE_TENSORFLOW)
-  list(REMOVE_ITEM TEST_SRC
-       test_deepdipole.cc
-       test_deeppolar.cc
-       test_deeppot_a.cc
-       test_deeppot_a_fparam_aparam.cc
-       test_deeppot_a_fparam_aparam_nframes.cc
-       test_deeppot_a_nframes.cc
-       test_deeppot_model_devi.cc
-       test_deeppot_model_devi_fparam_aparam.cc
-       test_deeppot_r.cc
-       test_deeppot_tf_spin.cc
-       test_dipolecharge.cc
-       test_mixed_type.cc)
-endif()
-if(NOT ENABLE_JAX)
-  list(REMOVE_ITEM TEST_SRC test_deeppot_dpa_jax.cc test_deeppot_jax.cc)
-endif()
-if(NOT ENABLE_PADDLE)
-  list(REMOVE_ITEM TEST_SRC test_deeppot_pd.cc)
-endif()
+file(GLOB TEST_SRC test_*.cc)
 
 add_executable(runUnitTests_cc ${TEST_SRC})
 target_link_libraries(runUnitTests_cc GTest::gtest_main ${LIB_DEEPMD_CC}
                       coverage_config)
 if(ENABLE_TENSORFLOW)
   target_compile_definitions(runUnitTests_cc PRIVATE BUILD_TENSORFLOW)
-  # The session lifecycle tests instantiate TensorFlow graphs directly.
-  target_link_libraries(runUnitTests_cc TensorFlow::tensorflow_cc
-                        TensorFlow::tensorflow_framework)
+  # Lifecycle tests instantiate the backend classes directly, so they need both
+  # the backend symbols and TensorFlow's public header search path.
+  target_link_libraries(
+    runUnitTests_cc deepmd_backend_tf TensorFlow::tensorflow_cc
+    TensorFlow::tensorflow_framework)
+endif()
+if(ENABLE_PYTORCH AND "${OP_CXX_ABI_PT}" EQUAL "${OP_CXX_ABI}")
+  target_compile_definitions(runUnitTests_cc PRIVATE BUILD_PYTORCH)
+  # Link torch so __has_include(<torch/csrc/inductor/...>) succeeds and
+  # BUILD_PT_EXPT is set for the test binary; otherwise pt_expt tests all
+  # GTEST_SKIP() with "PyTorch support is not enabled".
+  target_link_libraries(runUnitTests_cc "${TORCH_LIBRARIES}")
+  # The device-resident cases order their work on a caller's stream through the
+  # c10 CUDA stream API, which the backend uses under the same condition.
+  if(USE_CUDA_TOOLKIT AND DEEPMD_TORCH_HAS_CUDA)
+    target_compile_definitions(runUnitTests_cc PRIVATE DEEPMD_TORCH_HAS_CUDA)
+  endif()
 endif()
 if(ENABLE_JAX)
   target_compile_definitions(runUnitTests_cc PRIVATE BUILD_JAX)
+  # DeepPotJAX lifecycle tests instantiate the backend directly to exercise
+  # cleanup without relying on the dlopen plugin facade.
+  target_link_libraries(runUnitTests_cc deepmd_backend_jax)
 endif()
-if(TEST_WITH_PYTORCH)
-  target_compile_definitions(runUnitTests_cc PRIVATE BUILD_PYTORCH)
-  target_link_libraries(runUnitTests_cc "${TORCH_LIBRARIES}")
+if(ENABLE_PADDLE)
+  target_compile_definitions(runUnitTests_cc PRIVATE BUILD_PADDLE)
 endif()
 
 if(UNIX AND NOT APPLE)
@@ -68,6 +48,8 @@ add_test(
   NAME runUnitTest_cc
   COMMAND runUnitTests_cc
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(runUnitTest_cc PROPERTIES ENVIRONMENT
+                                               "TF_DISABLE_MLIR_BRIDGE=1")
 set_target_properties(runUnitTests_cc PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
 target_compile_definitions(runUnitTests_cc PUBLIC ${prec_def})
 install(TARGETS runUnitTests_cc DESTINATION bin/)
