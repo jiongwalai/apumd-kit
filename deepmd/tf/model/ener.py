@@ -340,11 +340,6 @@ class EnerModel(StandardModel):
             reuse=reuse,
         )
 
-        if self.srtab is not None:
-            nlist, rij, sel_a, sel_r = self.descrpt.get_nlist()
-            nnei_a = np.cumsum(sel_a)[-1]
-            nnei_r = np.cumsum(sel_r)[-1]
-
         atom_ener = self.fitting.build(
             dout, natoms, input_dict, reuse=reuse, suffix=suffix
         )
@@ -355,6 +350,10 @@ class EnerModel(StandardModel):
         self.atom_ener = atom_ener
 
         if self.srtab is not None:
+            nlist, rij, sel_a, sel_r = self.descrpt.get_nlist()
+            nnei_a = np.cumsum(sel_a)[-1]
+            nnei_r = np.cumsum(sel_r)[-1]
+
             sw_lambda, sw_deriv = op_module.soft_min_switch(
                 atype,
                 rij,
@@ -389,42 +388,17 @@ class EnerModel(StandardModel):
             )
             atom_ener = tf.reshape(inv_sw_lambda, [-1]) * atom_ener
             energy_raw = tab_atom_ener + atom_ener
-        else:
-            energy_raw = atom_ener
 
-        nloc_atom = (
-            natoms[0]
-            if self.spin is None
-            else tf.reduce_sum(natoms[2 : 2 + len(self.spin.use_spin)])
-        )
-        energy_raw = tf.reshape(
-            energy_raw, [-1, nloc_atom], name="o_atom_energy" + suffix
-        )
-        energy = tf.reduce_sum(
-            global_cvt_2_ener_float(energy_raw), axis=1, name="o_energy" + suffix
-        )
-
-        force, virial, atom_virial = self.descrpt.prod_force_virial(atom_ener, natoms)
-
-        if self.srtab is not None:
+            # Differentiate only the switched neural energy. The table and
+            # the switching function supply their own force and virial terms.
+            force, virial, atom_virial = self.descrpt.prod_force_virial(
+                atom_ener, natoms
+            )
             sw_force = op_module.soft_min_force(
                 energy_diff, sw_deriv, nlist, natoms, n_a_sel=nnei_a, n_r_sel=nnei_r
             )
             force = force + sw_force + tab_force
 
-        force = tf.reshape(force, [-1, 3 * natoms[1]])
-        if self.spin is not None:
-            # split and concatenate force to compute local atom force and magnetic force
-            judge = tf.equal(natoms[0], natoms[1])
-            force = tf.cond(
-                judge,
-                lambda: self.natoms_match(force, natoms),
-                lambda: self.natoms_not_match(force, natoms, atype),
-            )
-
-        force = tf.reshape(force, [-1, 3 * natoms[1]], name="o_force" + suffix)
-
-        if self.srtab is not None:
             sw_virial, sw_atom_virial = op_module.soft_min_virial(
                 energy_diff,
                 sw_deriv,
@@ -440,6 +414,35 @@ class EnerModel(StandardModel):
                 + sw_virial
                 + tf.reduce_sum(tf.reshape(tab_atom_virial, [-1, natoms[1], 9]), axis=1)
             )
+        else:
+            energy_raw = atom_ener
+            force, virial, atom_virial = self.descrpt.prod_force_virial(
+                atom_ener, natoms
+            )
+
+        nloc_atom = (
+            natoms[0]
+            if self.spin is None
+            else tf.reduce_sum(natoms[2 : 2 + len(self.spin.use_spin)])
+        )
+        energy_raw = tf.reshape(
+            energy_raw, [-1, nloc_atom], name="o_atom_energy" + suffix
+        )
+        energy = tf.reduce_sum(
+            global_cvt_2_ener_float(energy_raw), axis=1, name="o_energy" + suffix
+        )
+
+        force = tf.reshape(force, [-1, 3 * natoms[1]])
+        if self.spin is not None:
+            # split and concatenate force to compute local atom force and magnetic force
+            judge = tf.equal(natoms[0], natoms[1])
+            force = tf.cond(
+                judge,
+                lambda: self.natoms_match(force, natoms),
+                lambda: self.natoms_not_match(force, natoms, atype),
+            )
+
+        force = tf.reshape(force, [-1, 3 * natoms[1]], name="o_force" + suffix)
 
         virial = tf.reshape(virial, [-1, 9], name="o_virial" + suffix)
         atom_virial = tf.reshape(
