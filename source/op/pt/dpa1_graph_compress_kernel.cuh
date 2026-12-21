@@ -190,6 +190,8 @@ struct EdgeEnvironment {
   float radial;
   float basis[BasisDim];
   float switch_factor;
+  float gate_switch_factor;
+  float gate_switch_gradient;
   float x;
   float y;
   float z;
@@ -203,6 +205,7 @@ __device__ __forceinline__ EdgeEnvironment<BasisDim> load_environment(
     int center_type,
     int ntypes,
     bool one_side,
+    bool apumd,
     float rcut,
     float rcut_smooth,
     float protection,
@@ -235,6 +238,27 @@ __device__ __forceinline__ EdgeEnvironment<BasisDim> load_environment(
   environment.radial =
       (environment.switch_factor * inverse_denominator - center_average[0]) *
       center_inverse_stddev[0];
+  environment.gate_switch_factor = environment.switch_factor;
+  environment.gate_switch_gradient =
+      switch_derivative(environment.radius, rcut_smooth, rcut);
+  if (apumd) {
+    const float recovered =
+        environment.radial / center_inverse_stddev[0] + center_average[0];
+    const float argument = 1.0f - rcut_smooth * recovered;
+    const float value = 1.0f - argument * argument * argument;
+    if (value <= 0.0f || value >= 1.0f) {
+      environment.gate_switch_factor = value <= 0.0f ? 0.0f : 1.0f;
+      environment.gate_switch_gradient = 0.0f;
+    } else {
+      const float radial_derivative =
+          switch_derivative(environment.radius, rcut_smooth, rcut) *
+              inverse_denominator -
+          environment.switch_factor * inverse_denominator * inverse_denominator;
+      environment.gate_switch_factor = value;
+      environment.gate_switch_gradient =
+          3.0f * rcut_smooth * argument * argument * radial_derivative;
+    }
+  }
   environment.basis[0] = environment.radial * inverse_neighbors;
   environment.basis[1] = (environment.x * radial_scale - center_average[1]) *
                          center_inverse_stddev[1] * inverse_neighbors;
@@ -267,6 +291,10 @@ __device__ __forceinline__ EdgeEnvironment<BasisDim> broadcast_environment(
     value.basis[k] = __shfl_sync(mask, value.basis[k], source_lane);
   }
   value.switch_factor = __shfl_sync(mask, value.switch_factor, source_lane);
+  value.gate_switch_factor =
+      __shfl_sync(mask, value.gate_switch_factor, source_lane);
+  value.gate_switch_gradient =
+      __shfl_sync(mask, value.gate_switch_gradient, source_lane);
   value.x = __shfl_sync(mask, value.x, source_lane);
   value.y = __shfl_sync(mask, value.y, source_lane);
   value.z = __shfl_sync(mask, value.z, source_lane);
@@ -323,7 +351,7 @@ __device__ __forceinline__ void store_edge_gradient(
        directional * inverse_denominator * inverse_denominator *
            (switch_gradient -
             2.0f * environment.switch_factor * inverse_denominator) +
-       partial_switch * switch_gradient) *
+       partial_switch * environment.gate_switch_gradient) *
       inverse_length;
   const float vector_scale =
       environment.switch_factor * inverse_denominator * inverse_denominator;
@@ -379,6 +407,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
     long node_count,
     int ntypes,
     bool one_side,
+    bool apumd,
     bool smooth,
     int axis,
     bool concatenate_type_embedding,
@@ -439,7 +468,8 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
       TableLocation location{};
       if (half_lane == 0) {
         environment = load_environment<BasisDim>(
-            edge, center_type, ntypes, one_side, rcut, rcut_smooth, protection,
+            edge, center_type, ntypes, one_side, apumd, rcut, rcut_smooth,
+            protection,
             inverse_neighbors, edge_vec, edge_index, atype, average,
             inverse_stddev);
         location = locate_table(environment.radial, lower, upper, table_max,
@@ -457,7 +487,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
             __ldg(gate_table +
                   static_cast<long>(environment.pair_index) * Width + channel);
         const float effective_gate =
-            smooth ? gate * environment.switch_factor : gate;
+            smooth ? gate * environment.gate_switch_factor : gate;
         const float embedding = table_value * (1.0f + effective_gate);
 #pragma unroll
         for (int k = 0; k < BasisDim; ++k) {
@@ -485,7 +515,8 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
       TableLocation location{};
       if (lane == 0) {
         environment = load_environment<BasisDim>(
-            edge, center_type, ntypes, one_side, rcut, rcut_smooth, protection,
+            edge, center_type, ntypes, one_side, apumd, rcut, rcut_smooth,
+            protection,
             inverse_neighbors, edge_vec, edge_index, atype, average,
             inverse_stddev);
         location = locate_table(environment.radial, lower, upper, table_max,
@@ -503,7 +534,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
               gate_table + static_cast<long>(environment.pair_index) * Width +
               channel);
           const float effective_gate =
-              smooth ? gate * environment.switch_factor : gate;
+              smooth ? gate * environment.gate_switch_factor : gate;
           const float embedding = table_value * (1.0f + effective_gate);
 #pragma unroll
           for (int k = 0; k < BasisDim; ++k) {
@@ -551,8 +582,22 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         float value = 0.0f;
 #pragma unroll
         for (int k = 0; k < BasisDim; ++k) {
-          const float axis_value =
+          const int paired_channel = (channel + axis_channel) % Width;
+          float axis_value =
               __shfl_sync(kWarpMask, accumulator[k][0], axis_channel);
+          if (apumd) {
+            axis_value = 0.0f;
+#pragma unroll
+            for (int paired_group = 0; paired_group < kGroups;
+                 ++paired_group) {
+              const float candidate =
+                  __shfl_sync(kWarpMask, accumulator[k][paired_group],
+                              paired_channel % 16);
+              if (paired_channel / 16 == paired_group) {
+                axis_value = candidate;
+              }
+            }
+          }
           const float weight =
               BasisDim == 4 ? 1.0f
                             : deepmd::dpa1::degree_weight(k, degree_gain_raw);
@@ -577,8 +622,22 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         float value = 0.0f;
 #pragma unroll
         for (int k = 0; k < BasisDim; ++k) {
-          const float axis_value =
+          const int paired_channel = (channel + axis_channel) % Width;
+          float axis_value =
               __shfl_sync(kWarpMask, accumulator[k][0], axis_channel);
+          if (apumd) {
+            axis_value = 0.0f;
+#pragma unroll
+            for (int paired_group = 0; paired_group < kGroups;
+                 ++paired_group) {
+              const float candidate =
+                  __shfl_sync(kWarpMask, accumulator[k][paired_group],
+                              paired_channel % 32);
+              if (paired_channel / 32 == paired_group) {
+                axis_value = candidate;
+              }
+            }
+          }
           const float weight =
               BasisDim == 4 ? 1.0f
                             : deepmd::dpa1::degree_weight(k, degree_gain_raw);
@@ -617,6 +676,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
     long edge_count,
     int ntypes,
     bool one_side,
+    bool apumd,
     bool smooth,
     int axis,
     int descriptor_stride,
@@ -670,37 +730,67 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
 #pragma unroll
   for (int group = 0; group < kGradientGroups; ++group) {
     const int channel = group * 32 + lane;
-    for (int axis_channel = 0; axis_channel < axis; ++axis_channel) {
-      float axis_value[BasisDim];
-#pragma unroll
-      for (int k = 0; k < BasisDim; ++k) {
-        axis_value[k] = __shfl_sync(kWarpMask, axis_moment[k], axis_channel);
-      }
+    if (apumd) {
       if (channel < Width) {
-        const float value =
-            __ldg(node_descriptor_gradient + channel * axis + axis_channel);
+        for (int axis_channel = 0; axis_channel < axis; ++axis_channel) {
+          const int next_channel = (channel + axis_channel) % Width;
+          const int previous_channel =
+              (channel - axis_channel + Width) % Width;
+          const float next_gradient =
+              __ldg(node_descriptor_gradient +
+                    channel * axis + axis_channel);
+          const float previous_gradient =
+              __ldg(node_descriptor_gradient +
+                    previous_channel * axis + axis_channel);
 #pragma unroll
-        for (int k = 0; k < BasisDim; ++k) {
-          gradient[k][group] = fmaf(value, axis_value[k], gradient[k][group]);
+          for (int k = 0; k < BasisDim; ++k) {
+            gradient[k][group] =
+                fmaf(next_gradient,
+                     __ldg(moment + moment_base + k * Width + next_channel),
+                     gradient[k][group]);
+            gradient[k][group] =
+                fmaf(previous_gradient,
+                     __ldg(moment + moment_base + k * Width + previous_channel),
+                     gradient[k][group]);
+          }
         }
       }
-    }
-    if (channel < axis) {
-      for (int input = 0; input < Width; ++input) {
-        const float value =
-            __ldg(node_descriptor_gradient + input * axis + channel);
+    } else {
+      for (int axis_channel = 0; axis_channel < axis; ++axis_channel) {
+        float axis_value[BasisDim];
 #pragma unroll
         for (int k = 0; k < BasisDim; ++k) {
-          gradient[k][group] =
-              fmaf(value, __ldg(moment + moment_base + k * Width + input),
-                   gradient[k][group]);
+          axis_value[k] = __shfl_sync(kWarpMask, axis_moment[k], axis_channel);
+        }
+        if (channel < Width) {
+          const float value =
+              __ldg(node_descriptor_gradient + channel * axis + axis_channel);
+#pragma unroll
+          for (int k = 0; k < BasisDim; ++k) {
+            gradient[k][group] =
+                fmaf(value, axis_value[k], gradient[k][group]);
+          }
+        }
+      }
+      if (channel < axis) {
+        for (int input = 0; input < Width; ++input) {
+          const float value =
+              __ldg(node_descriptor_gradient + input * axis + channel);
+#pragma unroll
+          for (int k = 0; k < BasisDim; ++k) {
+            gradient[k][group] =
+                fmaf(value, __ldg(moment + moment_base + k * Width + input),
+                     gradient[k][group]);
+          }
         }
       }
     }
     if constexpr (BasisDim > 4) {
 #pragma unroll
       for (int k = 0; k < BasisDim; ++k) {
-        gradient[k][group] *= deepmd::dpa1::degree_weight(k, degree_gain_raw);
+        if (!apumd) {
+          gradient[k][group] *= deepmd::dpa1::degree_weight(k, degree_gain_raw);
+        }
       }
     }
     if (rotation_gradient != nullptr && channel < Width) {
@@ -757,7 +847,8 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
       TableLocation location{};
       if (half_lane == 0) {
         environment = load_environment<BasisDim>(
-            edge, center_type, ntypes, one_side, rcut, rcut_smooth, protection,
+            edge, center_type, ntypes, one_side, apumd, rcut, rcut_smooth,
+            protection,
             inverse_neighbors, edge_vec, edge_index, atype, average,
             inverse_stddev);
         location = locate_table(environment.radial, lower, upper, table_max,
@@ -785,7 +876,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
             __ldg(gate_table +
                   static_cast<long>(environment.pair_index) * Width + channel);
         const float effective_gate =
-            smooth ? gate * environment.switch_factor : gate;
+            smooth ? gate * environment.gate_switch_factor : gate;
         const float embedding = table_value.x * (1.0f + effective_gate);
         if (smooth) {
           partial_switch =
@@ -835,7 +926,8 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
       TableLocation location{};
       if (lane == 0) {
         environment = load_environment<BasisDim>(
-            edge, center_type, ntypes, one_side, rcut, rcut_smooth, protection,
+            edge, center_type, ntypes, one_side, apumd, rcut, rcut_smooth,
+            protection,
             inverse_neighbors, edge_vec, edge_index, atype, average,
             inverse_stddev);
         location = locate_table(environment.radial, lower, upper, table_max,
@@ -862,7 +954,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
               gate_table + static_cast<long>(environment.pair_index) * Width +
               channel);
           const float effective_gate =
-              smooth ? gate * environment.switch_factor : gate;
+              smooth ? gate * environment.gate_switch_factor : gate;
           const float embedding = table_value.x * (1.0f + effective_gate);
           if (smooth) {
             partial_switch =
@@ -932,8 +1024,8 @@ void launch_forward_variant(const Arguments& arguments,
       static_cast<int>((node_count + warps_per_block - 1) / warps_per_block);
   compressed_forward_kernel<Width, BasisDim, Canonical, Masked, index_t,
                             MinimumBlocks><<<blocks, threads, 0, stream>>>(
-      node_count, arguments.type_count, arguments.one_side, arguments.smooth,
-      arguments.axis, arguments.concatenate_type_embedding,
+      node_count, arguments.type_count, arguments.one_side, arguments.apumd,
+      arguments.smooth, arguments.axis, arguments.concatenate_type_embedding,
       arguments.write_rotation, arguments.type_embedding_dim, arguments.rcut,
       arguments.rcut_smooth, arguments.protection, arguments.inverse_neighbors,
       arguments.lower, arguments.upper, arguments.table_max, arguments.stride0,
@@ -964,7 +1056,8 @@ cudaError_t launch_forward(const Arguments& arguments, cudaStream_t stream) {
       static_cast<int>(sizeof(index_t)),
       (arguments.one_side ? 1 : 0) | (arguments.smooth ? 2 : 0) |
           (arguments.concatenate_type_embedding ? 4 : 0) |
-          (arguments.write_rotation ? 8 : 0) | (Masked ? 16 : 0),
+          (arguments.write_rotation ? 8 : 0) | (Masked ? 16 : 0) |
+          (arguments.apumd ? 32 : 0),
       arguments.concatenate_type_embedding ? arguments.type_embedding_dim : 0,
       type_count_class(arguments.type_count),
       workload_size_class(arguments.node_count,
@@ -1002,7 +1095,7 @@ void launch_backward_variant(const Arguments& arguments,
   compressed_backward_kernel<Width, BasisDim, Canonical, Masked, index_t,
                              MinimumBlocks><<<blocks, threads, 0, stream>>>(
       node_count, arguments.edge_count, arguments.type_count,
-      arguments.one_side, arguments.smooth, arguments.axis,
+      arguments.one_side, arguments.apumd, arguments.smooth, arguments.axis,
       arguments.descriptor_stride, arguments.rcut, arguments.rcut_smooth,
       arguments.protection, arguments.inverse_neighbors, arguments.lower,
       arguments.upper, arguments.table_max, arguments.stride0,
@@ -1032,7 +1125,8 @@ cudaError_t launch_backward(const Arguments& arguments, cudaStream_t stream) {
       Canonical ? 1 : 0,
       static_cast<int>(sizeof(index_t)),
       (arguments.one_side ? 1 : 0) | (arguments.smooth ? 2 : 0) |
-          (arguments.rotation_gradient != nullptr ? 8 : 0) | (Masked ? 16 : 0),
+          (arguments.rotation_gradient != nullptr ? 8 : 0) |
+          (Masked ? 16 : 0) | (arguments.apumd ? 32 : 0),
       arguments.descriptor_stride,
       type_count_class(arguments.type_count),
       workload_size_class(arguments.node_count,

@@ -294,6 +294,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
         lmax: int = 1,
         apumd_enable: bool = False,
         apumd_two_side_strip: bool = False,
+        apumd_pad_slots: bool = False,
     ) -> None:
         r"""Construct an embedding net of type `se_atten`.
 
@@ -471,6 +472,15 @@ class DescrptBlockSeAtten(DescriptorBlock):
             and apumd_cfg.version == 1
             and self.tebd_input_mode in ["strip"]
         )
+        # The empty neighbor slots of the TF backend (``apumd_pad_slots``):
+        # every slot of the neighbor list beyond the real neighbors of a
+        # center adds to the moment; see the padding block of ``forward``.
+        self._apumd_pad_slots: bool = bool(apumd_pad_slots)
+        if self._apumd_pad_slots and not (self._apumd_enable and self.smooth):
+            raise ValueError(
+                "apumd_pad_slots is defined for an APUMD descriptor with a "
+                "smooth type-embedding switch only"
+            )
         # Pre-compute GR2D index for APUMD (M1xM1 full matmul + index_select)
         if self._apumd_enable:
             m1 = self.filter_neuron[-1]
@@ -1135,6 +1145,20 @@ class DescrptBlockSeAtten(DescriptorBlock):
             raise NotImplementedError
 
         moment = moment / self.nnei
+        if self._apumd_pad_slots:
+            # The empty neighbor slots of the TF backend: every slot of the
+            # list beyond the real neighbors of the center adds the
+            # environment of a raw zero, -mean / std, scaled by 1 / nnei and
+            # paired with the output of the geometric net there. The term has
+            # no coordinate derivative, like the autograd of the TF graph.
+            pad_type = torch.where(atype >= 0, atype, torch.zeros_like(atype)).reshape(
+                -1
+            )
+            n_pad = self.nnei - nlist_mask_flat.sum(-1).to(moment.dtype)
+            pad_env = -self.mean[:, 0, :] / self.stddev[:, 0, :]
+            pad_gg = self.filter_layers.networks[0](pad_env[:, None, :1])[:, 0, :]
+            pad_row = pad_env[:, :, None] / self.nnei * pad_gg[:, None, :]
+            moment = moment + pad_row[pad_type] * n_pad[:, None, None]
         moment_t = moment.permute(0, 2, 1)
         rot_mat = moment_t[:, :, 1:4]
         moment_axis = moment[:, :, 0 : self.axis_neuron]

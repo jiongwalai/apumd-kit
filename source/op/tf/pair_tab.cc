@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <type_traits>
+
 #include "pair_tab.h"
 
 #include "custom_op.h"
@@ -149,16 +151,25 @@ class PairTabOp : public OpKernel {
     assert(static_cast<int64_t>(ntypes) * ntypes * tab_stride ==
            table_data_tensor.shape().dim_size(0));
     std::vector<double> d_table_info(4);
-    std::vector<double> d_table_data(static_cast<size_t>(ntypes) * ntypes *
-                                     tab_stride);
+    std::vector<double> d_table_data;
     for (unsigned ii = 0; ii < d_table_info.size(); ++ii) {
       d_table_info[ii] = table_info(ii);
     }
-    for (unsigned ii = 0; ii < d_table_data.size(); ++ii) {
-      d_table_data[ii] = table_data(ii);
-    }
     const double* p_table_info = &(d_table_info[0]);
-    const double* p_table_data = &(d_table_data[0]);
+    const double* p_table_data;
+#if GOOGLE_CUDA
+    if (std::is_same<Device, GPUDevice>::value) {
+      // the table is read on the device only, so it stays in device memory
+      p_table_data = table_data_tensor.flat<double>().data();
+    } else
+#endif  // GOOGLE_CUDA
+    {
+      d_table_data.resize(static_cast<size_t>(ntypes) * ntypes * tab_stride);
+      for (unsigned ii = 0; ii < d_table_data.size(); ++ii) {
+        d_table_data[ii] = table_data(ii);
+      }
+      p_table_data = &(d_table_data[0]);
+    }
 
     std::vector<int> t_sel_a(sel_a.size()), t_sel_r(sel_r.size());
     for (int ii = 0; ii < sel_a.size(); ++ii) {
@@ -168,6 +179,20 @@ class PairTabOp : public OpKernel {
       t_sel_r[ii] = sel_r[ii];
     }
     // loop over samples
+#if GOOGLE_CUDA
+    if (std::is_same<Device, GPUDevice>::value) {
+      if (nframes > 0) {
+        deepmd::pair_tab_gpu<FPTYPE>(
+            energy_tensor->flat<FPTYPE>().data(),
+            force_tensor->flat<FPTYPE>().data(),
+            virial_tensor->flat<FPTYPE>().data(), p_table_info, p_table_data,
+            rij_tensor.flat<FPTYPE>().data(), scale_tensor.flat<FPTYPE>().data(),
+            type_tensor.flat<int>().data(), nlist_tensor.flat<int>().data(),
+            natoms_tensor.flat<int>().data(), nframes, t_sel_a, t_sel_r);
+      }
+      return;
+    }
+#endif  // GOOGLE_CUDA
 #pragma omp parallel for
     for (int kk = 0; kk < nframes; ++kk) {
       deepmd::pair_tab_cpu<FPTYPE>(&energy(kk, 0), &force(kk, 0),
@@ -199,3 +224,16 @@ class PairTabOp : public OpKernel {
       PairTabOp<CPUDevice, T>);
 REGISTER_CPU(float);
 REGISTER_CPU(double);
+
+#if GOOGLE_CUDA
+// Register the GPU kernels. The table info and the number of atoms are read
+// on the host, so they are kept in host memory.
+#define REGISTER_GPU(T)                                                   \
+  REGISTER_KERNEL_BUILDER(                                                \
+      Name("PairTab").Device(DEVICE_GPU).TypeConstraint<T>("T")           \
+          .HostMemory("table_info")                                       \
+          .HostMemory("natoms"),                                          \
+      PairTabOp<GPUDevice, T>);
+REGISTER_GPU(float);
+REGISTER_GPU(double);
+#endif  // GOOGLE_CUDA

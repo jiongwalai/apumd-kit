@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
+// Generated instantiation shard of the compressed DPA1 descriptor (P2b.4).
+// The maintained kernels live in dpa1_graph_compress_kernel.cuh; CMake
+// selects the channel width of each generated source so that nvcc compiles
+// the width specializations -- forward, backward and fixed-point fold, with
+// their launch-bound, row-split and gate-slot variants -- in parallel, one
+// translation unit per width. The generated sources define exactly the
+// symbols the hand-written dpa1_graph_compress_c*.cu TUs defined.
+
+#include "dpa1_graph_compress_kernel.cuh"
+
+namespace deepmd_dpa1_compress {
+
+@DPA1_SHARD_INSTANTIATIONS@
+}  // namespace deepmd_dpa1_compress

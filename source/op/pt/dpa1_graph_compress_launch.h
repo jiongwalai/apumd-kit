@@ -33,6 +33,7 @@ struct Arguments {
   int type_embedding_dim = 0;
   int descriptor_stride = 0;
   bool one_side = false;
+  bool apumd = false;
   bool smooth = false;
   bool canonical = false;
   bool masked = false;

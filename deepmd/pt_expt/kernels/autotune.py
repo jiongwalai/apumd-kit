@@ -5,7 +5,8 @@ Custom-kernel families register a tuner through :func:`register_autotuner`; a
 model-freezing entry point calls :func:`run_autotune` once, before tracing, so
 the exported artifact bakes launch choices tuned for the exact deployment
 shapes and GPU: the Triton launch configurations of the DPA1 kernels, and the
-fitting routes of the fused energy-force operator of compressed DPA4C. A tuner
+fitting routes of the fused energy-force operator of compressed DPA4C and of
+compressed DPA1. A tuner
 measures only the keys its kernels need that are not already covered, keeping
 repeat freezes cheap.
 

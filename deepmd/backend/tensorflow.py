@@ -116,8 +116,22 @@ class TensorFlowBackend(Backend):
         from deepmd.tf.utils.serialization import (
             serialize_from_file,
         )
+        from deepmd.utils.tf_apumd_graph import (
+            is_tf_apumd_graph,
+        )
 
-        return serialize_from_file
+        def hook(model_file: str) -> dict:
+            # Importing the converter initializes PyTorch, which is optional
+            # for ordinary TensorFlow graphs.
+            if is_tf_apumd_graph(model_file):
+                from deepmd.pt.apumd.entrypoints.tf2pt import (
+                    tf_apumd_model_data,
+                )
+
+                return tf_apumd_model_data(model_file)
+            return serialize_from_file(model_file)
+
+        return hook
 
     @property
     def deserialize_hook(self) -> Callable[[str, dict], None]:
