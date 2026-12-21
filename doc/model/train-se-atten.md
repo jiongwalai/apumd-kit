@@ -198,6 +198,9 @@ The `concat` path requires an enabled graph lower, `attn_layer=0`,
 excluded type pairs, and tanh or SiLU embedding activations. It supports
 float32 and float64. Set `DP_TRITON_INFER=1` **during export** to fuse the
 per-neighbor lookup and moment reduction on a Triton-enabled GPU.
+The concat table format cannot represent APUMD's wrapped moment contraction
+or forced two-sided type embeddings. Both `apumd_enable` and
+`apumd_two_side_strip` must be false when building or loading these tables.
 
 ```bash
 DP_TRITON_INFER=1 dp --pt-expt compress -i model.pt2 -o tabulated.pt2 -t input.json
