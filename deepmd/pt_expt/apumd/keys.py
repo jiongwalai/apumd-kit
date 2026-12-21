@@ -43,6 +43,10 @@ def convert_ptexpt_name_to_apumd(name: str) -> str | None:
         return "descrpt_attr.t_std"
     if "bias_atom_e" in norm:
         return "fitting_attr.t_bias_atom_e"
+    if norm.endswith(".fparam_avg"):
+        return "fitting_attr.t_fparam_avg"
+    if norm.endswith(".fparam_inv_std"):
+        return "fitting_attr.t_fparam_istd"
     # V1 type embedding network (TypeEmbedNet embedding_net)
     m = re.search(r"type_embedding.*embedding_net.*layers\.(\d+)\.(w|b|idt)$", norm)
     if m is not None:

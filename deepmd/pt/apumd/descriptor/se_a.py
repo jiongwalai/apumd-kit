@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -101,11 +102,20 @@ def filter_lower_R42GR_pt(inputs_i: torch.Tensor, type_i: int = 0) -> torch.Tens
     return matmul_flt2fix_apumd(x2.transpose(1, 2), g, 23)
 
 
-def filter_GR2D_pt(xyz_scatter_1: torch.Tensor):
-    nix = apumd_cfg.dscp["NIX"]
-    m1 = apumd_cfg.dscp["M1"]
-    m2 = apumd_cfg.dscp["M2"]
-    nbit_data_fl = apumd_cfg.nbit["NBIT_FIXD_FL"]
+class DescriptorTables(NamedTuple):
+    dscp: dict
+    nbit: dict
+    map: dict
+
+
+def filter_GR2D_pt(
+    xyz_scatter_1: torch.Tensor, *, tables: DescriptorTables | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cfg = apumd_cfg if tables is None else tables
+    nix = cfg.dscp["NIX"]
+    m1 = cfg.dscp["M1"]
+    m2 = cfg.dscp["M2"]
+    nbit_data_fl = cfg.nbit["NBIT_FIXD_FL"]
     gr = flt_apumd((xyz_scatter_1.reshape(-1, 4 * m1)) * (1.0 / nix)).reshape(-1, 4, m1)
     qmat = gr[:, 1:4, :].transpose(1, 2)
     res = matmul_flt_apumd(gr.transpose(1, 2), gr, 16, 16).reshape(-1, m1 * m1)

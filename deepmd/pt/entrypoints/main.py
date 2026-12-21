@@ -343,6 +343,13 @@ class SummaryPrinter(BaseSummaryPrinter):
         return None
 
 
+def _init_training_process_group() -> None:
+    """Initialize torchrun once, including CPU-only builds without NCCL."""
+    if os.environ.get("LOCAL_RANK") is not None and not dist.is_initialized():
+        backend = "gloo" if DEVICE.type == "cpu" else "cuda:nccl,cpu:gloo"
+        dist.init_process_group(backend=backend)
+
+
 def train(
     input_file: str,
     init_model: str | None,
@@ -439,9 +446,7 @@ def train(
     with open(output, "w") as fp:
         json.dump(config, fp, indent=4)
 
-    # Initialize DDP
-    if os.environ.get("LOCAL_RANK") is not None:
-        dist.init_process_group(backend="cuda:nccl,cpu:gloo")
+    _init_training_process_group()
 
     trainer = get_trainer(
         config,

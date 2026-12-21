@@ -6,6 +6,9 @@ compare the loss against hand-derived analytic values and require PyTorch.
 """
 
 import ast
+from collections.abc import (
+    Iterator,
+)
 from pathlib import (
     Path,
 )
@@ -77,11 +80,7 @@ class TestLossSchema:
 
 
 def _torch():
-    torch = pytest.importorskip("torch", reason="needs PyTorch")
-    # ``source/tests/pt/__init__.py`` pins the default device to a cuda index
-    # that does not exist, so a test must never rely on it.
-    torch.set_default_device("cpu")
-    return torch
+    return pytest.importorskip("torch", reason="needs PyTorch")
 
 
 def _np(tensor):
@@ -91,6 +90,11 @@ def _np(tensor):
 
 class TestEnerStdLossMaeNorm:
     """Analytic checks of the mae / f_use_norm branches."""
+
+    @pytest.fixture(autouse=True)
+    def _cpu_device(self) -> Iterator[None]:
+        with _torch().device("cpu"):
+            yield
 
     natoms = 3
     pref_e = 0.5

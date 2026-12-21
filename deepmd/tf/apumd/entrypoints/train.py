@@ -16,6 +16,13 @@ from deepmd.tf.apumd.entrypoints.mapt import (
 from deepmd.tf.apumd.entrypoints.wrap import (
     wrap,
 )
+from deepmd.tf.apumd.utils.config import (
+    ApumdConfig,
+    apumd_cfg,
+)
+from deepmd.tf.apumd.utils.fio import (
+    FioDic,
+)
 from deepmd.tf.entrypoints.freeze import (
     freeze,
 )
@@ -28,13 +35,6 @@ from deepmd.tf.env import (
 from deepmd.utils.argcheck_apumd import (
     ZBL_MODEL_KEYS,
     validate_apumd_target_type_map,
-)
-
-from deepmd.tf.apumd.utils.config import (
-    apumd_cfg,
-)
-from deepmd.tf.apumd.utils.fio import (
-    FioDic,
 )
 
 log = logging.getLogger(__name__)
@@ -59,14 +59,34 @@ jdata_cmd_freeze = {
 }
 
 
-def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> str:
+def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> dict:
     r"""Normalize a input script file for continuous neural network."""
     f = FioDic()
     jdata = f.load(fn, copy.deepcopy(jdata_deepmd_input_tmp))
+    derive_apumd_model(jdata, fn, CONFIG_CNN, apumd_cfg)
+    # training
+    jdata_train = f.get(jdata, "training", {})
+    jdata_train["disp_training"] = True
+    jdata_train["time_training"] = True
+    jdata_train["profiling"] = False
+    jdata_train["disp_file"] = os.path.join(
+        PATH_CNN, os.path.basename(jdata_train.get("disp_file", "lcurve.out"))
+    )
+    jdata_train["save_ckpt"] = os.path.join(
+        PATH_CNN, os.path.basename(jdata_train.get("save_ckpt", "model.ckpt"))
+    )
+    return jdata
+
+
+def derive_apumd_model(
+    jdata: dict, fn: str, config_file: str, config: ApumdConfig
+) -> None:
+    """Expand the APUMD model in place without changing training paths."""
+    f = FioDic()
     # apumd
     jdata_apumd = copy.deepcopy(jdata_deepmd_input_tmp["apumd"])
     jdata_apumd["enable"] = True
-    jdata_apumd["config_file"] = CONFIG_CNN
+    jdata_apumd["config_file"] = config_file
     jdata_apumd_ = f.get(jdata, "apumd", jdata_apumd)
     jdata_apumd = f.update(jdata_apumd_, jdata_apumd)
     jdata_apumd["enable"] = True
@@ -102,24 +122,12 @@ def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> str:
     }
     apumd_type_map = effective_apumd.get("type_map", [])
     model_type_map = user_model.get("type_map") or []
-    validate_apumd_target_type_map(apumd_type_map)
-    validate_apumd_target_type_map(model_type_map)
     jdata_model["type_map"] = apumd_type_map or model_type_map
-    apumd_cfg.init_from_jdata(jdata_apumd)
-    apumd_cfg.init_from_deepmd_input(jdata_model)
-    apumd_cfg.init_train_mode("cnn")
-    # training
-    jdata_train = f.get(jdata, "training", {})
-    jdata_train["disp_training"] = True
-    jdata_train["time_training"] = True
-    jdata_train["profiling"] = False
-    jdata_train["disp_file"] = os.path.join(
-        PATH_CNN, os.path.basename(jdata_train.get("disp_file", "lcurve.out"))
-    )
-    jdata_train["save_ckpt"] = os.path.join(
-        PATH_CNN, os.path.basename(jdata_train.get("save_ckpt", "model.ckpt"))
-    )
-    model = apumd_cfg.get_model_jdata()
+    validate_apumd_target_type_map(jdata_model["type_map"])
+    config.init_from_jdata(jdata_apumd)
+    config.init_from_deepmd_input(jdata_model)
+    config.init_train_mode("cnn")
+    model = config.get_model_jdata()
     zbl = {key: user_model[key] for key in ZBL_MODEL_KEYS if key in user_model}
     if "use_srtab" in zbl:
         table = zbl["use_srtab"]
@@ -138,8 +146,7 @@ def normalized_input(fn: str, PATH_CNN: str, CONFIG_CNN: str) -> str:
         zbl["use_srtab"] = table
     model.update(zbl)
     jdata["model"] = model
-    jdata["apumd"] = apumd_cfg.get_apumd_jdata()
-    return jdata
+    jdata["apumd"] = config.get_apumd_jdata()
 
 
 def normalized_input_qnn(

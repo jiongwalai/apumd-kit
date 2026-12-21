@@ -303,6 +303,20 @@ def _save_regular_checkpoint(trainer, step):
         trainer.save_checkpoint(step)
 
 
+@pytest.mark.parametrize("apumd", [None, False, True])
+def test_pt_checkpoint_step_convention_for_live_and_ema(apumd, tmp_path):
+    """Unconfigured writers follow PT. Only APUMD resumes at the next batch."""
+    trainer = _make_trainer("pt", tmp_path)
+    if apumd is not None:
+        trainer._apumd_training = apumd
+    trainer.nonfinite_grad_guard.update(torch.tensor(1.0, device="cpu"))
+    trainer._save_training_checkpoint(step=2, display_step=3, lr=1e-3)
+    for store in (trainer.ckpt_store, trainer.ema_ckpt_store):
+        snapshot = torch.load(store.path_for(3), map_location="cpu", weights_only=True)
+        info = snapshot["model"]["_extra_state"]["train_infos"]
+        assert info["step"] == (3 if apumd else 2)
+
+
 @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
 def test_regular_checkpoint_checks_once_for_live_and_ema(backend, tmp_path):
     trainer = _make_trainer(backend, tmp_path)

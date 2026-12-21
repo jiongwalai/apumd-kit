@@ -390,10 +390,14 @@ def update_deepmd_input_for_compression(
     sections.  The legacy input detector otherwise treats such a script as a
     v0.x input and expects the unrelated ``use_smooth`` field.
     """
-    if "model" not in jdata and "apumd" in jdata:
-        type_map = (jdata.get("apumd") or {}).get("type_map") or []
-        jdata["model"] = {"type_map": list(type_map)}
-        return jdata
+    if "apumd" in jdata:
+        if "model" not in jdata:
+            type_map = (jdata.get("apumd") or {}).get("type_map") or []
+            jdata["model"] = {"type_map": list(type_map)}
+        if "systems" in jdata.get("training", {}):
+            # The v1 converter checks for decay_rate even when compression
+            # only needs the data paths and no learning rate was supplied.
+            jdata.setdefault("learning_rate", {})
     return update_deepmd_input(jdata, warning=warning)
 
 

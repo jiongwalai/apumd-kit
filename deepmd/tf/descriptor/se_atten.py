@@ -729,15 +729,20 @@ class DescrptSeAtten(DescrptSeA):
         )  ## lammps will have error without this
         self._identity_tensors(suffix=suffix)
         if self.smooth:
+            # Excluded pairs need the center-type average in both modes.
+            self.sliced_avg = tf.reshape(
+                tf.slice(
+                    tf.reshape(self.t_avg, [self.ntypes, -1, 4]),
+                    [0, 0, 0],
+                    [-1, 1, 1],
+                ),
+                [self.ntypes, 1],
+            )
+            self.avg_looked_up = tf.reshape(
+                tf.nn.embedding_lookup(self.sliced_avg, self.atype_nloc),
+                [-1, natoms[0], 1],
+            )
             if not (apumd_cfg.enable and apumd_cfg.quantize_descriptor):
-                self.sliced_avg = tf.reshape(
-                    tf.slice(
-                        tf.reshape(self.t_avg, [self.ntypes, -1, 4]),
-                        [0, 0, 0],
-                        [-1, 1, 1],
-                    ),
-                    [self.ntypes, 1],
-                )
                 self.sliced_std = tf.reshape(
                     tf.slice(
                         tf.reshape(self.t_std, [self.ntypes, -1, 4]),
@@ -745,10 +750,6 @@ class DescrptSeAtten(DescrptSeA):
                         [-1, 1, 1],
                     ),
                     [self.ntypes, 1],
-                )
-                self.avg_looked_up = tf.reshape(
-                    tf.nn.embedding_lookup(self.sliced_avg, self.atype_nloc),
-                    [-1, natoms[0], 1],
                 )
                 self.std_looked_up = tf.reshape(
                     tf.nn.embedding_lookup(self.sliced_std, self.atype_nloc),

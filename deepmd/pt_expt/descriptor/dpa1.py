@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import dataclasses
+import math
 from typing import (
     Any,
 )
@@ -14,6 +15,7 @@ from deepmd.dpmodel.descriptor.dpa1 import (
     apply_apumd_gr2d,
     build_dpa1_degree_weights,
     build_dpa1_moment_basis,
+    mask_apumd_cnn_env,
 )
 from deepmd.dpmodel.utils.env_mat_stat import (
     merge_env_stat,
@@ -22,6 +24,7 @@ from deepmd.dpmodel.utils.type_embed import (
     remap_atype_to_padding,
 )
 from deepmd.pt_expt.common import (
+    BufferList,
     register_buffer_replacing_slot,
     torch_module,
 )
@@ -114,7 +117,7 @@ def _env_mat(
     Returns ``(nf, nloc, nnei, ng, nfnl, rr, moment_basis, ss, sw,
     nlist_masked, type_embedding)``. ``rr`` is the four-component environment
     matrix, while ``moment_basis`` has four or nine components according to
-    ``lmax``. Excluded and padding edges are zeroed in both tensors.
+    ``lmax``. APUMD retains the radial offset of padding at real centers.
     """
     se = desc.se_atten
     nf, nloc, nnei = nlist.shape
@@ -159,7 +162,7 @@ def _env_mat(
     )
     rr = rr.view(nfnl, nnei, 4) * exclude_mask[:, :, None].to(rr.dtype)
     if getattr(se, "_apumd_enable", False):
-        rr = rr * nlist_mask[:, :, None].to(rr.dtype)
+        rr = mask_apumd_cnn_env(rr, nlist_mask, atype_ext[:, :nloc])
     if getattr(se, "_apumd_enable", False) and se.smooth:
         center_type = atype_ext_for_env[:, :nloc].reshape(-1)
         avg = se.mean[:, 0, 0][center_type].view(nfnl, 1, 1)
@@ -394,6 +397,97 @@ class DescrptDPA1(DescrptDPA1DP):
         obj._promote_degree_gain()
         return obj
 
+    def _check_concat_compression(self) -> None:
+        """Only one-sided, attention-free descriptors have this table layout."""
+        se = self.se_atten
+        # APUMD can override the input width and the moment contraction even
+        # when the public descriptor configuration says type_one_side=True.
+        if se._apumd_enable or se._apumd_force_two_side_strip:
+            raise RuntimeError(
+                "DPA1 concat compression requires standard type embeddings and "
+                "moment contraction. APUMD descriptor overrides are unsupported."
+            )
+        if (
+            self._graph_lower_disabled
+            or se.mean.dtype not in (torch.float32, torch.float64)
+            or not se.type_one_side
+            or se.attn_layer != 0
+            or se.lmax != 1
+            or not se.set_davg_zero
+            or se.exclude_types
+            or se.resnet_dt
+            or se.env_protection != 0
+            or se.env_mat.use_exp_switch
+        ):
+            raise RuntimeError(
+                "DPA1 concat compression requires the graph lower, type_one_side=True, "
+                "attn_layer=0, lmax=1, set_davg_zero=True with zero means, no excluded "
+                "pairs, resnet_dt=False, float32 or float64 precision and the "
+                "default environment matrix."
+            )
+
+    def _store_concat_tables(
+        self, table: torch.Tensor, info: torch.Tensor, types: torch.Tensor
+    ) -> None:
+        """Store the per-neighbor splines in the DPA1 compression archive slots."""
+        se = self.se_atten
+        if (
+            table.ndim != 4
+            or table.shape[0] != se.ntypes
+            or table.shape[2:] != (6, se.neuron[-1])
+            or info.shape != (3,)
+            or types.shape != (se.ntypes + 1, se.tebd_dim)
+        ):
+            raise ValueError("Invalid DPA1 concat compression table dimensions.")
+        # Cache the grid outside make_fx. Extracting Python scalars from proxy
+        # tensors in call_graph would introduce data-dependent guards.
+        fine, step, coarse = info.tolist()
+        if not (
+            0 < fine <= table.shape[1]
+            and fine == int(fine)
+            and step > 0
+            and math.isfinite(step)
+            and coarse > 0
+            and math.isfinite(coarse)
+        ):
+            raise ValueError("Invalid DPA1 concat compression grid.")
+        self.concat_grid = (int(fine), step, coarse)
+        self.compress_data = BufferList([table.detach().to(se.mean).contiguous()])
+        self.compress_info = BufferList([info.detach().to(se.mean.device)])
+        register_buffer_replacing_slot(
+            self, "type_embd_data", types.detach().to(se.mean)
+        )
+        self.compress = self.geo_compress = True
+
+    def _load_compress_data(self, compress: dict) -> None:
+        """Restore concat tables without activating the strip type-pair gate."""
+        if self.se_atten.tebd_input_mode != "concat":
+            super()._load_compress_data(compress)
+            return
+        self._check_concat_compression()
+        if not compress.get("geo_compress"):
+            raise ValueError("DPA1 concat compression requires geometric tables.")
+        variables = compress["@variables"]
+        (table,) = variables["compress_data"]
+        (info,) = variables["compress_info"]
+        self._store_concat_tables(
+            torch.as_tensor(table),
+            torch.as_tensor(info, dtype=torch.float64),
+            torch.as_tensor(variables["type_embd_data"]),
+        )
+
+    def uses_graph_lower(self) -> bool:
+        """Keep the compressed concat model on the graph export path."""
+        if self.geo_compress and self.se_atten.tebd_input_mode == "concat":
+            return not self._graph_lower_disabled
+        return super().uses_graph_lower()
+
+    def graph_edge_dtype(self) -> str:
+        """Preserve the uncompressed concat graph's edge-vector ABI."""
+        if self.geo_compress and self.se_atten.tebd_input_mode == "concat":
+            return "float64"
+        return super().graph_edge_dtype()
+
     def disable_graph_lower(self) -> None:
         """Persisted variant of the dpmodel escape hatch (see base class).
 
@@ -417,7 +511,9 @@ class DescrptDPA1(DescrptDPA1DP):
         # the buffer; default to the fresh module's value (graph enabled)
         # instead of failing the strict load.
         key = prefix + "graph_lower_disabled"
-        if key not in state_dict:
+        # A QNN initialized from a CNN checkpoint still requires the nlist
+        # layout selected before the checkpoint load.
+        if key not in state_dict or getattr(self, "_apumd_quantize_descriptor", False):
             state_dict[key] = self.graph_lower_disabled.detach().clone()
         else:
             # Re-sync the dpmodel-side routing bool from the RESTORED value
@@ -484,6 +580,22 @@ class DescrptDPA1(DescrptDPA1DP):
 
         if self.compress:
             raise ValueError("Compression is already enabled.")
+        if self.se_atten.tebd_input_mode == "concat":
+            from deepmd.pt_expt.descriptor.concat_table import (
+                build_tables,
+            )
+
+            self._check_concat_compression()
+            table, info = build_tables(
+                self,
+                min_nbor_dist,
+                table_extrapolate,
+                table_stride_1,
+                table_stride_2,
+                check_frequency,
+            )
+            self._store_concat_tables(table, info, self.type_embedding.call())
+            return
         if self.se_atten.tebd_input_mode != "strip":
             raise RuntimeError("Type embedding compression only works in strip mode")
         if self.se_atten.resnet_dt:
@@ -602,6 +714,12 @@ class DescrptDPA1(DescrptDPA1DP):
             )
         # Compressed descriptors take the tabulated dense path.
         if self.compress:
+            if self.se_atten.tebd_input_mode == "concat":
+                from deepmd.pt_expt.descriptor.concat_table import (
+                    call_dense,
+                )
+
+                return call_dense(self, coord_ext, atype_ext, nlist)
             return self._call_compressed(coord_ext, atype_ext, nlist)
         # Fused Triton convolution (strip / concat) for inference when eligible.
         if (
@@ -645,6 +763,8 @@ class DescrptDPA1(DescrptDPA1DP):
         environment matrix runs at the model precision. Force / virial precision
         is decided downstream by the model output transform, not here.
         """
+        if getattr(self, "_apumd_quantize_descriptor", False):
+            raise NotImplementedError("APUMD QNN requires a dense neighbor list")
         # Fused kernels apply to inference with a type embedding; backend
         # capability is decided by :meth:`_fused_eligible`, and this method only
         # routes among the eligible implementations.
@@ -673,6 +793,14 @@ class DescrptDPA1(DescrptDPA1DP):
         prec = self.se_atten.mean.dtype
         if graph.edge_vec.dtype != prec:
             graph = dataclasses.replace(graph, edge_vec=graph.edge_vec.to(prec))
+        if self.geo_compress and self.se_atten.tebd_input_mode == "concat":
+            from deepmd.pt_expt.descriptor.concat_table import (
+                call_graph,
+            )
+
+            if type_embedding is None:
+                type_embedding = self.type_embd_data
+            return call_graph(self, graph, atype, type_embedding)
         # Triton edge convolution: serves the uncompressed concat / strip lower;
         # a tabulated (geo_compress) descriptor stays on the table path below.
         # Descriptor-level exclusions stay on the reference path: the fused
@@ -702,8 +830,8 @@ class DescrptDPA1(DescrptDPA1DP):
         )
 
     def supports_graph_export(self) -> bool:
-        """Compressed DPA1 must trace its fused opaque operator."""
-        if not self.geo_compress:
+        """Only compressed strip needs the opaque CUDA table operator."""
+        if not self.geo_compress or hasattr(self, "concat_grid"):
             return True
         # the flag is read through getattr: a stand-in block that is not the
         # dpmodel se_atten (as in the capability-seam tests) is not APUMD

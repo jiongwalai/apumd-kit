@@ -12,6 +12,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from deepmd.dpmodel.descriptor.dpa1 import (
+    build_apumd_gr2d_index,
+)
 from deepmd.dpmodel.utils.seed import (
     child_seed,
 )
@@ -68,11 +71,6 @@ from deepmd.pt.utils.utils import (
 )
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
-)
-from deepmd.pt.apumd.descriptor.se_a import (
-    descrpt2r4_pt,
-    filter_GR2D_pt,
-    filter_lower_R42GR_pt,
 )
 
 from .base_descriptor import (
@@ -485,12 +483,10 @@ class DescrptSeA(BaseDescriptor, torch.nn.Module):
 @DescriptorBlock.register("se_e2_a")
 class DescrptBlockSeA(DescriptorBlock):
     ndescrpt: Final[int]
-    # These flags are fixed at construction. TorchScript can then discard
-    # the eager APUMD table lookups when scripting an ordinary descriptor.
+    # These flags are fixed at construction, including when scripting.
     __constants__: ClassVar[list] = [
         "ndescrpt",
         "_apumd_enable",
-        "_apumd_quantize_descriptor",
     ]
 
     def __init__(
@@ -570,9 +566,20 @@ class DescrptBlockSeA(DescriptorBlock):
         self.filter_layers = filter_layers
         self.stats = None
         self._apumd_enable: bool = apumd_cfg.building_model
-        self._apumd_quantize_descriptor: bool = (
-            self._apumd_enable and apumd_cfg.quantize_descriptor
-        )
+        if self._apumd_enable and apumd_cfg.quantize_descriptor:
+            # The v1 QNN tables require the raw se_atten environment. The
+            # normalized se_e2_a matrix cannot be used as (r², x, y, z).
+            raise ValueError("APUMD QNN does not support se_e2_a. Use se_atten.")
+        if self._apumd_enable:
+            self._apumd_nix = int(apumd_cfg.dscp["NIX"])
+            self.register_buffer(
+                "_apumd_gr2d_idx",
+                torch.as_tensor(
+                    build_apumd_gr2d_index(self.filter_neuron[-1], self.axis_neuron),
+                    device=mean.device,
+                ),
+                persistent=False,
+            )
         # set trainable
         self.trainable = trainable
         for param in self.parameters():
@@ -799,12 +806,6 @@ class DescrptBlockSeA(DescriptorBlock):
             protection=self.env_protection,
             training=self.training,
         )
-        if self._apumd_enable and self._apumd_quantize_descriptor:
-            dmatrix = descrpt2r4_pt(
-                dmatrix.reshape(-1, self.nnei * 4),
-                nlist.new_tensor([nloc, nloc, *self.sel]),
-            ).reshape(dmatrix.shape[0], dmatrix.shape[1], dmatrix.shape[2], 4)
-
         dmatrix = dmatrix.view(-1, self.nnei, 4)
         nfnl = dmatrix.shape[0]
         # pre-allocate a shape to pass jit
@@ -853,8 +854,6 @@ class DescrptBlockSeA(DescriptorBlock):
                     rr.contiguous(),
                     self.filter_neuron[-1],
                 )[0]
-            elif self._apumd_enable and self._apumd_quantize_descriptor:
-                gr = filter_lower_R42GR_pt(rr.reshape(rr.shape[0], -1), ii)
             else:
                 # nfnl x nt x ng
                 gg = ll.forward(ss)
@@ -866,12 +865,17 @@ class DescrptBlockSeA(DescriptorBlock):
             else:
                 xyz_scatter += gr
 
-        xyz_scatter /= self.nnei
         if self._apumd_enable:
-            result, qmat = filter_GR2D_pt(xyz_scatter)
-            result = result.view(nf, nloc, -1)
-            rot_mat = qmat.view([nf, nloc] + list(qmat.shape[1:]))  # noqa:RUF005
+            # TF's CNN contraction divides by NIX once and stays floating point.
+            moment = xyz_scatter / self._apumd_nix
+            moment_t = moment.transpose(1, 2)
+            full = torch.matmul(moment_t, moment).flatten(1)
+            result = full.index_select(1, self._apumd_gr2d_idx).view(
+                nf, nloc, self.filter_neuron[-1] * self.axis_neuron
+            )
+            rot_mat = moment_t[:, :, 1:4].reshape(nf, nloc, self.filter_neuron[-1], 3)
         else:
+            xyz_scatter /= self.nnei
             xyz_scatter_1 = xyz_scatter.permute(0, 2, 1)
             rot_mat = xyz_scatter_1[:, :, 1:4]
             xyz_scatter_2 = xyz_scatter[:, :, 0 : self.axis_neuron]

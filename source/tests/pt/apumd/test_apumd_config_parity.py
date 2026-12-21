@@ -126,7 +126,7 @@ def test_saved_config_has_no_numpy_scalars(tmp_path):
     """All saved leaves are plain python objects (TF writes python types)."""
     cfg = _make_cfg()
     cfg.dscp["ntype"] = 2
-    cfg.apply_min_nbor_dist({})
+    cfg.apply_min_nbor_dist({"train_attr.min_nbor_dist": 0.8})
     cfg.get_s_range(np.ones((2, 8)), np.ones((2, 8)))
     out = tmp_path / "config.npy"
     cfg.save(str(out))
@@ -266,11 +266,13 @@ def test_get_s_range_derives_smin_smax_from_dmin():
     cfg.get_s_range(davg, dstd)
     assert cfg.dscp["smax"] == pytest.approx((2.0 - 1.0) / 0.5)
 
-    # dmin == 0 (template default): s0 = 0
+    # A template without a weight statistic cannot define a mapping range.
     cfg.dscp["dmin"] = 0
-    cfg.get_s_range(davg, dstd)
+    with pytest.raises(ValueError, match="dmin"):
+        cfg.get_s_range(davg, dstd)
+    # Failed derivation must not replace the previous range with s0 = 0.
     assert cfg.dscp["smin"] == pytest.approx(-2.0)
-    assert cfg.dscp["smax"] == pytest.approx(-2.0)
+    assert cfg.dscp["smax"] == pytest.approx((2.0 - 1.0) / 0.5)
 
 
 def test_get_s_range_matches_r2s_of_the_switch_function():

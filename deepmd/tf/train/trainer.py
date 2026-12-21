@@ -109,8 +109,8 @@ def _is_subdir(path: str, directory: str) -> bool:
 class DPTrainer:
     def __init__(self, jdata: dict, run_opt: Any, is_compress: bool = False) -> None:
         self.run_opt = run_opt
-        self._init_param(jdata)
         self.is_compress = is_compress
+        self._init_param(jdata)
 
     def _init_param(self, jdata: dict) -> None:
         # model config
@@ -130,6 +130,8 @@ class DPTrainer:
             self.apumd_param if self.apumd_param.get("enable") else {}
         )
         if self.apumd_config.enable:
+            # Descriptor construction also saves through this instance.
+            self.apumd_config.persist = not self.is_compress
             self.apumd_config.init_from_deepmd_input(model_param)
             self.apumd_config.disp_message()
             self.apumd_config.save()

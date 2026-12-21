@@ -823,12 +823,24 @@ class WignerDCalculator(nn.Module):
         generator.manual_seed(20260404)
 
         max_monomials = math.comb(2 * target_lmax + 3, 3)
-        n_fit = min(2048, max(128, 2 * max_monomials))
+        # Degree 10 has 1771 coefficients. Keep the twofold oversampling
+        # even at high degrees to avoid amplifying roundoff in the solve.
+        n_fit = max(128, 2 * max_monomials)
         q_fit = torch.randn(n_fit, 4, dtype=dtype, device=device, generator=generator)
         q_fit = quaternion_normalize(q_fit, eps=torch.finfo(dtype).eps)
-        ref_blocks = cls._compute_generic_reference_blocks(
-            q_fit, lmax=target_lmax, dtype=dtype, device=device
-        )
+        # The generic evaluator allocates dense matrices for all degrees.
+        # Copy only the diagonal blocks out of each temporary batch.
+        ref_blocks = {
+            ell: q_fit.new_empty((n_fit, 2 * ell + 1, 2 * ell + 1))
+            for ell in range(2, target_lmax + 1)
+        }
+        for start in range(0, n_fit, 256):
+            batch = q_fit[start : start + 256]
+            blocks = cls._compute_generic_reference_blocks(
+                batch, lmax=target_lmax, dtype=dtype, device=device
+            )
+            for ell, block in blocks.items():
+                ref_blocks[ell][start : start + batch.shape[0]].copy_(block)
 
         monomials: dict[int, list[tuple[int, int, int, int]]] = {}
         exponents: dict[int, torch.Tensor] = {}
@@ -929,7 +941,10 @@ class WignerDCalculator(nn.Module):
         powers = cls._precompute_powers(edge_quaternion, max_power)
         M = cls._build_monomial_matrix(powers, monomial_exponents)
         Y = D_block.reshape(edge_quaternion.shape[0], -1)
-        return torch.linalg.lstsq(M, Y).solution.transpose(0, 1).contiguous()
+        # The fixed, oversampled monomial basis has full column rank.
+        # Unpivoted QR avoids variability in the pivot order across runs.
+        solution = torch.linalg.lstsq(M, Y, driver="gels").solution
+        return solution.transpose(0, 1).contiguous()
 
     @staticmethod
     def _build_l2_contraction_tensor(

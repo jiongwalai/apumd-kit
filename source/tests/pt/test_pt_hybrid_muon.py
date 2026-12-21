@@ -9,6 +9,9 @@ import json
 import subprocess
 import sys
 import unittest
+from collections.abc import (
+    Iterator,
+)
 from copy import (
     deepcopy,
 )
@@ -17,12 +20,8 @@ from pathlib import (
 )
 
 import numpy as np
+import pytest
 import torch
-
-# ``source/tests/pt/__init__.py`` pins the default device to a cuda index that
-# does not exist, so a test must never rely on it.
-torch.set_default_device("cpu")
-
 from dargs import (
     Argument,
 )
@@ -46,6 +45,12 @@ from deepmd.pt.optimizer.hybrid_muon import (
 from deepmd.utils import (
     argcheck,
 )
+
+
+@pytest.fixture(autouse=True)
+def _cpu_device() -> Iterator[None]:
+    with torch.device("cpu"):
+        yield
 
 
 # Optimizer block of ``_data/eight_exp_meta/tanh_wsd_auto2048/out.json``.
