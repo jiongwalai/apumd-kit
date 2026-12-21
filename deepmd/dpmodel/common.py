@@ -23,10 +23,6 @@ import numpy as np
 from deepmd.common import (
     VALID_PRECISION,
 )
-
-if TYPE_CHECKING:
-    from deepmd.dpmodel.array_api import Array
-
 from deepmd.env import (
     GLOBAL_ENER_FLOAT_PRECISION,
     GLOBAL_NP_FLOAT_PRECISION,
@@ -111,16 +107,16 @@ class NativeOP(ABC):
     """The unit operation of a native model."""
 
     @abstractmethod
-    def call(self, *args: Any, **kwargs: Any) -> "Array":
+    def call(self, *args: Any, **kwargs: Any) -> "_array_api.Array":
         """Forward pass in NumPy implementation."""
         pass
 
-    def __call__(self, *args: Any, **kwargs: Any) -> "Array":
+    def __call__(self, *args: Any, **kwargs: Any) -> "_array_api.Array":
         """Forward pass in NumPy implementation."""
         return self.call(*args, **kwargs)
 
 
-def to_numpy_array(x: Optional["Array"]) -> np.ndarray | None:
+def to_numpy_array(x: Optional["_array_api.Array"]) -> np.ndarray | None:
     """Convert an array to a NumPy array.
 
     Parameters
@@ -216,13 +212,13 @@ def cast_precision(func: Callable[..., Any]) -> Callable[..., Any]:
 
 @overload
 def safe_cast_array(
-    input: "Array", from_precision: str, to_precision: str
-) -> "Array": ...
+    input: "_array_api.Array", from_precision: str, to_precision: str
+) -> "_array_api.Array": ...
 @overload
 def safe_cast_array(input: None, from_precision: str, to_precision: str) -> None: ...
 def safe_cast_array(
-    input: Optional["Array"], from_precision: str, to_precision: str
-) -> Optional["Array"]:
+    input: Optional["_array_api.Array"], from_precision: str, to_precision: str
+) -> Optional["_array_api.Array"]:
     """Convert an array from a precision to another precision.
 
     If input is not an array or without the specific precision, the method will not
@@ -259,3 +255,8 @@ __all__ = [
     "RESERVED_PRECISION_DICT",
     "NativeOP",
 ]
+
+
+if TYPE_CHECKING:
+    # array_api imports to_numpy_array, so defer the reverse dependency.
+    import deepmd.dpmodel.array_api as _array_api
