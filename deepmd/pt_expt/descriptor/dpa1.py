@@ -14,6 +14,7 @@ from deepmd.dpmodel.descriptor.dpa1 import (
     apply_apumd_gr2d,
     build_dpa1_degree_weights,
     build_dpa1_moment_basis,
+    mask_apumd_cnn_env,
 )
 from deepmd.dpmodel.utils.env_mat_stat import (
     merge_env_stat,
@@ -114,7 +115,7 @@ def _env_mat(
     Returns ``(nf, nloc, nnei, ng, nfnl, rr, moment_basis, ss, sw,
     nlist_masked, type_embedding)``. ``rr`` is the four-component environment
     matrix, while ``moment_basis`` has four or nine components according to
-    ``lmax``. Excluded and padding edges are zeroed in both tensors.
+    ``lmax``. APUMD retains the radial offset of padding at real centers.
     """
     se = desc.se_atten
     nf, nloc, nnei = nlist.shape
@@ -159,7 +160,7 @@ def _env_mat(
     )
     rr = rr.view(nfnl, nnei, 4) * exclude_mask[:, :, None].to(rr.dtype)
     if getattr(se, "_apumd_enable", False):
-        rr = rr * nlist_mask[:, :, None].to(rr.dtype)
+        rr = mask_apumd_cnn_env(rr, nlist_mask, atype_ext[:, :nloc])
     if getattr(se, "_apumd_enable", False) and se.smooth:
         center_type = atype_ext_for_env[:, :nloc].reshape(-1)
         avg = se.mean[:, 0, 0][center_type].view(nfnl, 1, 1)
@@ -417,7 +418,9 @@ class DescrptDPA1(DescrptDPA1DP):
         # the buffer; default to the fresh module's value (graph enabled)
         # instead of failing the strict load.
         key = prefix + "graph_lower_disabled"
-        if key not in state_dict:
+        # A QNN initialized from a CNN checkpoint still requires the nlist
+        # layout selected before the checkpoint load.
+        if key not in state_dict or getattr(self, "_apumd_quantize_descriptor", False):
             state_dict[key] = self.graph_lower_disabled.detach().clone()
         else:
             # Re-sync the dpmodel-side routing bool from the RESTORED value
@@ -645,6 +648,8 @@ class DescrptDPA1(DescrptDPA1DP):
         environment matrix runs at the model precision. Force / virial precision
         is decided downstream by the model output transform, not here.
         """
+        if getattr(self, "_apumd_quantize_descriptor", False):
+            raise NotImplementedError("APUMD QNN requires a dense neighbor list")
         # Fused kernels apply to inference with a type embedding; backend
         # capability is decided by :meth:`_fused_eligible`, and this method only
         # routes among the eligible implementations.

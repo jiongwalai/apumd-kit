@@ -57,12 +57,23 @@ def migrate_apumd_concat_to_strip(
         if source_key not in source_state:
             return target_value.detach().clone()
 
-    if ".filter_layers_strip." in target_key:
-        concat_key = source_key.replace(".filter_layers_strip.", ".filter_layers.")
+    # PT-Expt keeps the dpmodel layer names and stores matrices as "w".
+    # Preserve the branch path and the collection index in both layouts.
+    if ".embeddings_strip." in target_key or ".embeddings." in target_key:
+        radial, gate, matrix = ".embeddings.", ".embeddings_strip.", ".layers.0.w"
+    else:
+        radial, gate, matrix = (
+            ".filter_layers.",
+            ".filter_layers_strip.",
+            ".layers.0.matrix",
+        )
+
+    if gate in target_key:
+        concat_key = source_key.replace(gate, radial, 1)
         source_value = source_state.get(concat_key)
         if not torch.is_tensor(source_value):
             return None
-        if ".layers.0.matrix" in target_key:
+        if target_key.endswith(matrix):
             source_rows = int(source_value.shape[0]) - 1
             if source_rows not in (tebd_dim, tebd_dim * 2):
                 raise ValueError(
@@ -78,7 +89,7 @@ def migrate_apumd_concat_to_strip(
             return source_value.detach().clone()
         return None
 
-    if ".filter_layers." in target_key and ".layers.0.matrix" in target_key:
+    if radial in target_key and target_key.endswith(matrix):
         source_value = source_state.get(source_key)
         if (
             torch.is_tensor(source_value)

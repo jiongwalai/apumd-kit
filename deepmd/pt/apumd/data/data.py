@@ -216,19 +216,27 @@ jdata_deepmd_input = jdata_deepmd_input_tmp
 # no PT-specific variant any more: the model size is derived from the version
 # table by ``ApumdConfig.init_config_by_version``.
 jdata_config_v1 = jdata_config_tmp
-jdata_config_v1_ni128 = jdata_config_tmp
-jdata_config_v1_ni256 = jdata_config_tmp
+jdata_config_v1_ni128 = copy.deepcopy(jdata_config_tmp)
+jdata_config_v1_ni256 = copy.deepcopy(jdata_config_tmp)
 jdata_config_v0 = jdata_config_tmp
 jdata_deepmd_input_v1 = jdata_deepmd_input_tmp
-jdata_deepmd_input_v1_ni128 = jdata_deepmd_input_tmp
-jdata_deepmd_input_v1_ni256 = jdata_deepmd_input_tmp
+jdata_deepmd_input_v1_ni128 = copy.deepcopy(jdata_deepmd_input_tmp)
+jdata_deepmd_input_v1_ni256 = copy.deepcopy(jdata_deepmd_input_tmp)
 jdata_deepmd_input_v0 = jdata_deepmd_input_tmp
+
+jdata_config_v1_ni256["dscp"].update(sel=256, SEL=256, NI=256)
+# init_from_config selects the hardware preset before validating sel.
+jdata_config_v1_ni256["ctrl"].update(
+    SUB_VERSION=2, MAX_NNEI=256, NSTDM=64, NSTDM_M1=32, NSTDM_M2=2
+)
+jdata_deepmd_input_v1_ni256["model"]["descriptor"]["sel"] = 256
+jdata_deepmd_input_v1_ni256["apumd"]["max_nnei"] = 256
 
 # Independent copies for callers that need to mutate a template safely.
 jdata_config_ni128 = copy.deepcopy(jdata_config_tmp)
-jdata_config_ni256 = copy.deepcopy(jdata_config_tmp)
+jdata_config_ni256 = copy.deepcopy(jdata_config_v1_ni256)
 jdata_deepmd_input_ni128 = copy.deepcopy(jdata_deepmd_input_tmp)
-jdata_deepmd_input_ni256 = copy.deepcopy(jdata_deepmd_input_tmp)
+jdata_deepmd_input_ni256 = copy.deepcopy(jdata_deepmd_input_v1_ni256)
 
 APUMD_WELCOME = (
     "    _    ____  _   _ __  __ ____  ",
