@@ -169,7 +169,7 @@ In other backends, type embedding is within this descriptor with the {ref}`tebd_
 TensorFlow and other backends have different implementations for {ref}`smooth_type_embedding <model[standard]/descriptor[se_atten_v2]/smooth_type_embedding>`.
 The results are inconsistent when `smooth_type_embedding` is `true`.
 
-In the pt_expt backend, graph-eligible descriptors (mixed types, `tebd_input_mode` `"concat"`, not compressed) are evaluated by default through the carry-all neighbor-graph path instead of the legacy dense neighbor list.
+In the pt_expt backend, graph-eligible descriptors, including supported compressed DPA-1 models, default to the carry-all neighbor-graph path.
 Descriptor-level `exclude_types` is supported on the graph path (it is folded into the neighbor graph), so it no longer disqualifies a descriptor from graph evaluation.
 The graph path considers all neighbors within the cutoff, so its result does not depend on {ref}`sel <model[standard]/descriptor[se_atten]/sel>`.
 When `smooth_type_embedding` is `true` and {ref}`attn_layer <model[standard]/descriptor[se_atten]/attn_layer>` is larger than 0 (the defaults), the dense path keeps `sel`-padding phantom terms in the attention softmax denominator while the graph path drops them, so checkpoints trained under the dense semantics shift by up to about 1e-4 in energy when evaluated on the graph path.
@@ -216,15 +216,42 @@ to route those descriptors through the portable reference path.
 
 ### PyTorch-Exportable {{ pytorch_icon }}
 
-Executable compression is limited to graph-lowered DPA-1 models with
+Executable compression supports graph-lowered DPA-1 models with
 {ref}`attn_layer <model[standard]/descriptor[se_atten]/attn_layer>` set to `0`
 and {ref}`tebd_input_mode <model[standard]/descriptor[se_atten]/tebd_input_mode>`
-set to `"strip"`. The fused CUDA table operator also requires no excluded type
+set to `"strip"` or `"concat"`. The fused CUDA table operator for `"strip"` requires no excluded type
 pairs, float32 descriptor statistics and tables, `neuron[-1] <= 256`, and
 `axis_neuron <= min(16, neuron[-1])`. A matching `.pt2` export embeds the
 tabulated operator.
 
-For other models, `dp --pt-expt compress` records compressed state in
+For one-sided `concat` models, the exportable backend can tabulate the existing
+embedding network once per neighbor type. Each table takes the normalized
+radial coordinate, including the center type's statistics. The fitting network
+still receives the original center embedding when configured to do so.
+
+The `concat` path requires an enabled graph lower, `attn_layer=0`,
+`type_one_side=true`, `lmax=1`, `set_davg_zero=true` with zero means,
+`resnet_dt=false` in the descriptor, a standard environment matrix, no
+excluded type pairs, and tanh or SiLU embedding activations. It supports
+float32 and float64. Set `DP_TRITON_INFER=1` **during export** to fuse the
+per-neighbor lookup and moment reduction on a Triton-enabled GPU.
+The concat table format cannot represent APUMD's wrapped moment contraction
+or forced two-sided type embeddings. Both `apumd_enable` and
+`apumd_two_side_strip` must be false when building or loading these tables.
+
+```bash
+DP_TRITON_INFER=1 dp --pt-expt compress -i model.pt2 -o tabulated.pt2 -t input.json
+```
+
+The training script and data supply the minimum neighbor distance when it is
+missing from the model. Omit `-t input.json` if the distance was saved.
+The table uses the endpoint value beyond its extrapolation range. Runtime
+overflow checks are unsupported, so keep the default check frequency of
+`-1`. Validate energy, force and virial differences on representative
+structures and measure throughput on the target device. The tables can
+increase the archive size and memory footprint.
+
+For models compressed through the legacy dense fallback, `dp --pt-expt compress` records compressed state in
 `model.json` but leaves the executable inference graph unchanged, so the
 resulting `.pte` or `.pt2` file is not a deployment compression artifact. The
 export-specific entrypoint uses the same table strides and
