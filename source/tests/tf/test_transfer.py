@@ -4,8 +4,12 @@ import unittest
 
 import numpy as np
 
+from deepmd.tf.entrypoints.transfer import (
+    load_tensor,
+)
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
+    tf,
 )
 from deepmd.tf.infer import (
     DeepPot,
@@ -29,6 +33,21 @@ else:
 def _file_delete(file) -> None:
     if os.path.exists(file):
         os.remove(file)
+
+
+class TestLoadTensor(unittest.TestCase):
+    def test_scalar_transfer(self) -> None:
+        for source, target in ((np.float32, np.float64), (np.float64, np.float32)):
+            with self.subTest(source=source, target=target):
+                node = tf.make_tensor_proto([1.25], dtype=source)
+                value = load_tensor(node, source, target)
+                self.assertEqual(value.dtype, target)
+                np.testing.assert_array_equal(value, [1.25])
+
+    def test_unsupported_source_dtype(self) -> None:
+        node = tf.make_tensor_proto([1], dtype=np.int32)
+        with self.assertRaisesRegex(TypeError, "Unsupported source dtype"):
+            load_tensor(node, np.int32, np.float32)
 
 
 class TestTransform(unittest.TestCase):
