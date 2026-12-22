@@ -22,8 +22,38 @@ from deepmd.pt.apumd.entrypoints.train import (
     _validate_apumd_params,
     normalized_input,
 )
+from deepmd.utils.compat import update_deepmd_input_for_compression
 
 REF_INPUT = Path(__file__).parent / "ref" / "train_cnn_v1.json"
+
+
+@pytest.mark.parametrize("with_model", [True, False])
+def test_compression_converts_legacy_training_data(with_model: bool) -> None:
+    """Compression uses training_data even for model-less APUMD scripts."""
+    data = {"systems": ["GeTe"], "batch_size": [2]}
+    script = {"apumd": {"type_map": ["Ge", "Te"]}, "training": dict(data)}
+    if with_model:
+        script["model"] = {"type_map": ["Ge", "Te"]}
+    updated = update_deepmd_input_for_compression(script, warning=False)
+    assert updated["training"]["training_data"] == data
+    assert updated["model"]["type_map"] == ["Ge", "Te"]
+
+
+def test_compression_rejects_mixed_training_formats() -> None:
+    script = {
+        "apumd": {"type_map": ["Ge", "Te"]},
+        "training": {"systems": ["GeTe"], "training_data": {"systems": ["other"]}},
+    }
+    with pytest.raises(RuntimeError, match="Both v1"):
+        update_deepmd_input_for_compression(script, warning=False)
+
+
+def test_compression_preserves_nested_training_data() -> None:
+    data = {"systems": ["GeTe"], "batch_size": "auto"}
+    script = {"apumd": {"type_map": ["Ge", "Te"]}, "training": {"training_data": data}}
+    updated = update_deepmd_input_for_compression(script, warning=False)
+    assert updated["training"]["training_data"] == data
+    assert updated["model"]["type_map"] == ["Ge", "Te"]
 
 
 def _require_tf_apumd_config() -> None:
@@ -157,6 +187,7 @@ def test_validate_apumd_params_does_not_clamp():
 def test_tf_normalization_validates_model_type_map_and_forces_enable(
     tmp_path: Path,
 ):
+    pytest.importorskip("tensorflow")
     from deepmd.tf.apumd.entrypoints.train import (
         normalized_input as tf_normalized_input,
     )

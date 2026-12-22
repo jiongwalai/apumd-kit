@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""One-sided DPA1 concat compression on dense and graph inputs."""
+
+import dataclasses
+from typing import (
+    Any,
+)
+
+import pytest
+import torch
+from torch.fx.experimental.proxy_tensor import (
+    make_fx,
+)
+
+from deepmd.dpmodel.utils.neighbor_graph import (
+    from_dense_quartet,
+)
+from deepmd.pt_expt.descriptor.dpa1 import (
+    DescrptDPA1,
+)
+from deepmd.pt_expt.kernels.triton.dpa1.activation import (
+    TRITON_AVAILABLE,
+)
+from deepmd.pt_expt.kernels.triton.dpa1.concat_table import (
+    lookup,
+)
+from deepmd.pt_expt.utils import (
+    env,
+)
+
+
+def _descriptor(**options: Any) -> DescrptDPA1:
+    config = {
+        "rcut": 4.0,
+        "rcut_smth": 0.5,
+        "sel": 4,
+        "ntypes": 3,
+        "neuron": [8, 8, 8],
+        "axis_neuron": 2,
+        "tebd_dim": 4,
+        "tebd_input_mode": "concat",
+        "type_one_side": True,
+        "attn_layer": 0,
+        "set_davg_zero": True,
+        "seed": 1,
+    }
+    desc = DescrptDPA1(**(config | options)).to(env.DEVICE).eval()
+    # A single table per neighbor must work for all center normalizations.
+    desc.se_atten.stddev[0].fill_(0.7)
+    desc.se_atten.stddev[2].fill_(1.4)
+    return desc
+
+
+def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.1, 0.2, 0.0], [0.0, 1.3, 0.4]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    types = torch.tensor([[2, 0, 1]], device=env.DEVICE)
+    nlist = torch.tensor(
+        [[[1, 2, -1, -1], [0, 2, -1, -1], [0, 1, -1, -1]]], device=env.DEVICE
+    )
+    return coord, types, nlist
+
+
+@pytest.mark.parametrize("precision,tol", [("float32", 2e-5), ("float64", 1e-8)])
+@pytest.mark.parametrize("activation", ["tanh", "silu"])
+def test_concat_compression(
+    precision: str, tol: float, activation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare values and coordinate derivatives before and after a round trip."""
+    monkeypatch.setenv("DP_CUDA_INFER", "0")
+    monkeypatch.setenv("DP_TRITON_INFER", "0")
+    desc = _descriptor(precision=precision, activation_function=activation)
+    xyz, types, nlist = _inputs()
+
+    def evaluate(model: DescrptDPA1, graph: bool) -> tuple[torch.Tensor, ...]:
+        coord = xyz.clone().requires_grad_()
+        if graph:
+            mapping = torch.arange(3, device=env.DEVICE)[None]
+            edges = from_dense_quartet(coord, nlist, mapping, compact=False)
+            value, rot = model.call_graph(
+                edges, types.flatten(), type_embedding=model.type_embedding.call()
+            )
+        else:
+            value, rot, *_ = model(coord, types, nlist)
+        (grad,) = torch.autograd.grad(value.sum(), coord)
+        return value.detach(), rot.detach(), grad
+
+    expected = [evaluate(desc, graph) for graph in (False, True)]
+    desc.enable_compression(0.8)
+    restored = DescrptDPA1.deserialize(desc.serialize()).to(env.DEVICE).eval()
+    for model in (desc, restored):
+        assert model.uses_graph_lower() and model.supports_graph_export()
+        assert model.graph_edge_dtype() == "float64"
+        assert not model._fused_eligible("cuda")  # The strip-only CUDA path.
+        assert not model.tebd_compress
+        assert model.compress_data[0].shape[0] == 3
+        assert not model.compress_data[0].requires_grad
+        for graph, reference in zip((False, True), expected, strict=True):
+            actual = evaluate(model, graph)
+            torch.testing.assert_close(actual, reference, atol=tol, rtol=tol)
+
+
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton not installed")
+def test_concat_graph_trace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The exported forward and force graph must use the actual table kernels."""
+    monkeypatch.setenv("DP_TRITON_INFER", "1")
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    desc = _descriptor()
+    desc.enable_compression(0.8)
+    model = DescrptDPA1.deserialize(desc.serialize()).to(env.DEVICE).eval()
+    coord, types, nlist = _inputs()
+    mapping = torch.arange(3, device=env.DEVICE)[None]
+    graph = from_dense_quartet(coord, nlist, mapping, compact=False, with_csr=True)
+
+    def forward(vec: torch.Tensor) -> torch.Tensor:
+        g = dataclasses.replace(graph, edge_vec=vec)
+        out, _ = model.call_graph(g, types.flatten())
+        return torch.autograd.grad(out.sum(), vec)[0]
+
+    traced = make_fx(forward)(graph.edge_vec.requires_grad_())
+    targets = {str(node.target) for node in traced.graph.nodes}
+    assert "dpa1_triton.concat_moment.default" in targets
+    assert "dpa1_triton.concat_moment_grad.default" in targets
+    monkeypatch.setenv("DP_TRITON_INFER", "0")
+    torch.testing.assert_close(traced(graph.edge_vec), forward(graph.edge_vec))
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"type_one_side": False},
+        {"attn_layer": 1},
+        {"lmax": 2},
+        {"set_davg_zero": False},
+        {"exclude_types": [(0, 1)]},
+        {"resnet_dt": True},
+        {"env_protection": 0.1},
+    ],
+)
+def test_unsupported_concat(option: dict) -> None:
+    desc = _descriptor(**option)
+    with pytest.raises(RuntimeError, match="DPA1 concat compression requires"):
+        desc.enable_compression(0.8)
+    assert not desc.compress
+
+
+@pytest.mark.parametrize(
+    "enable,two_side", [(True, False), (False, True), (True, True)]
+)
+def test_apumd_concat_compression(enable: bool, two_side: bool) -> None:
+    """Reject incompatible APUMD settings before building or restoring tables."""
+    desc = _descriptor(apumd_enable=enable, apumd_two_side_strip=two_side)
+    data = desc.serialize()
+    restored = DescrptDPA1.deserialize(data).to(env.DEVICE).eval()
+    with pytest.raises(RuntimeError, match="APUMD descriptor overrides"):
+        restored.enable_compression(0.8)
+    assert not restored.compress
+
+    standard = _descriptor()
+    standard.enable_compression(0.8)
+    data["compress"] = standard.serialize()["compress"]
+    with pytest.raises(RuntimeError, match="APUMD descriptor overrides"):
+        DescrptDPA1.deserialize(data)
+
+
+@pytest.mark.parametrize("extrapolate", [1, 3])
+def test_concat_knots(extrapolate: int) -> None:
+    """Both radial grids must match the original network at shared knots."""
+    desc = _descriptor(precision="float64")
+    desc.enable_compression(0.8, table_extrapolate=extrapolate)
+    table = desc.compress_data[0]
+    fine, h, coarse = desc.concat_grid
+    split = fine * h
+    end = split + (table.shape[1] - fine) * coarse
+    s = table.new_tensor([0.0, h, split, end, end + h, 0.0], requires_grad=True)
+    neighbor = torch.tensor([0, 1, 2, 1, 1, -1], device=s.device)
+    y = lookup(s, neighbor, table, *desc.concat_grid)
+    vector = desc.type_embedding.call()[neighbor[:4]]
+    direct = desc.se_atten.embeddings[0].call(torch.cat([s[:4, None], vector], dim=-1))
+    torch.testing.assert_close(y[:4], direct, atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(y[4], y[3])
+    torch.testing.assert_close(y[5], torch.zeros_like(y[5]))
+    (slope,) = torch.autograd.grad(y.sum(), s)
+    (expected,) = torch.autograd.grad(direct.sum(), s)
+    torch.testing.assert_close(slope, expected, atol=1e-9, rtol=1e-9)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main(["-q", __file__]))

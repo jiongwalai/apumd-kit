@@ -202,11 +202,10 @@ class CopyNodeAttr:
 
 def load_tensor(node: tf.Tensor, dtype_old: type, dtype_new: type) -> np.ndarray:
     if dtype_old == np.float64:
-        tensor = np.array(node.double_val).astype(dtype_new)
-    elif dtype_old == np.float32:
-        tensor = np.array(node.float_val).astype(dtype_new)
-
-    return tensor
+        return np.array(node.double_val).astype(dtype_new)
+    if dtype_old == np.float32:
+        return np.array(node.float_val).astype(dtype_new)
+    raise TypeError(f"Unsupported source dtype {dtype_old} for scalar transfer")
 
 
 def check_dim(

@@ -17,11 +17,16 @@ from __future__ import annotations
 import copy
 import logging
 import os
+from functools import (
+    partial,
+)
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
 from deepmd.pt.apumd.utils.config import (
+    ApumdConfig,
     apumd_cfg,
 )
 from deepmd.pt.apumd.utils.guard import (
@@ -34,6 +39,13 @@ from deepmd.pt.apumd.utils.guard import (
 from deepmd.utils.argcheck_apumd import (
     validate_apumd_target_type_map,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterable,
+    )
+
+    import torch
 
 log = logging.getLogger(__name__)
 
@@ -93,13 +105,13 @@ def derive_apumd_model(
     if rcut_smth is None:
         rcut_smth = 0.5
         log.warning("APUMD: 'apumd.rcut_smth' not given, using 0.5")
-    if type_map is None:
+    if not type_map:
         type_map = user_model.get("type_map") or []
     if not type_map:
         log.warning("APUMD: no type_map given (apumd.type_map/model.type_map)")
     validate_apumd_target_type_map(type_map)
 
-    check_user_model(user_model)
+    check_user_model(user_model, target_type_map=type_map)
     zbl_keys = {k: user_model.pop(k) for k in ZBL_MODEL_KEYS if k in user_model}
     ignored = sorted(key for key in user_model if key != "type_map")
     if ignored:
@@ -182,22 +194,99 @@ def build_model(model_cfg: dict):  # noqa: ANN201
     return model
 
 
-def install_apumd_hooks(model: Any) -> None:
-    """Install CNN recovered-switch / register QNN hook context on the model."""
+def _qnn_layer_call(
+    layer: Any,
+    x: torch.Tensor,
+    *,
+    ntavc: int,
+    numb_fparam: int,
+    is_final: bool,
+    nbit_data_fl: int,
+    nbit_short_fl: int,
+) -> torch.Tensor:
+    """Use the shared PT arithmetic with PT-Expt's registered parameters."""
+    from deepmd.pt.apumd.fit.ener import (
+        apumd_fitting_layer_forward,
+    )
+
+    return apumd_fitting_layer_forward(
+        x,
+        layer.w,
+        layer.b,
+        ntavc=ntavc,
+        numb_fparam=numb_fparam,
+        tweight=None,
+        is_final=is_final,
+        has_act=not is_final,
+        quantize_fitting=True,
+        nbit_data_fl=nbit_data_fl,
+        nbit_short_fl=nbit_short_fl,
+        idt=layer.idt,
+        resnet=layer.resnet,
+    )
+
+
+def install_qnn_training_hooks(models: Iterable[Any], apumd: dict) -> None:
+    """Bind the input's QNN settings even outside the staged training CLI."""
+    cfg = ApumdConfig(apumd)
+    if not cfg.map:
+        raise ValueError(f"APUMD QNN requires a nonempty map_file: {cfg.map_file}")
+    for model in models:
+        install_apumd_hooks(model, cfg=cfg)
+
+
+def install_qnn_descriptors(model: Any, *, cfg: ApumdConfig = apumd_cfg) -> None:
+    """Pin the learned branch (including ZBL) to the quantized nlist lower."""
+    from deepmd.pt.apumd.descriptor.se_atten import (
+        snapshot_descriptor_tables,
+    )
+    from deepmd.pt_expt.descriptor.dpa1 import (
+        DescrptDPA1,
+    )
+
+    for module in model.modules():
+        if isinstance(module, DescrptDPA1):
+            if not getattr(module, "_apumd_quantize_descriptor", False):
+                module._apumd_tables = snapshot_descriptor_tables(cfg)
+                module._apumd_quantize_descriptor = True
+            module.disable_graph_lower()
+            if cfg.restore_descriptor:
+                module.requires_grad_(False)
+
+
+def install_apumd_hooks(model: Any, *, cfg: ApumdConfig = apumd_cfg) -> None:
+    """Install the CNN switch or the model-local QNN descriptor and fitting."""
     from deepmd.pt_expt.apumd.descriptor import (
-        apumd_quantize_active,
         install_cnn_switch_shim,
     )
 
-    if apumd_quantize_active():
-        from deepmd.pt_expt.descriptor.dpa1 import (
-            DescrptDPA1,
+    quantize_descriptor = cfg.enable and cfg.quantize_descriptor
+    quantize_fitting = cfg.enable and cfg.quantize_fitting_net
+    if quantize_descriptor:
+        install_qnn_descriptors(model, cfg=cfg)
+    if quantize_fitting:
+        from deepmd.pt_expt.utils.network import (
+            FittingNet,
         )
 
         # Include the learned branch of a composite ZBL model.
         for module in model.modules():
-            if isinstance(module, DescrptDPA1):
-                module._apumd_quantize_descriptor = True
+            if isinstance(module, FittingNet):
+                # GeneralFitting runs call_until_last and call_last separately.
+                # Bind each instance's call without replacing its parameters
+                # or changing the state-dict keys used by the CNN checkpoint.
+                for i, layer in enumerate(module.layers):
+                    first = i == 0 and cfg.version == 1
+                    layer.call = partial(
+                        _qnn_layer_call,
+                        layer,
+                        ntavc=int(cfg.fitn["NTAVC"]) if first else 0,
+                        numb_fparam=cfg.numb_fparam if first else 0,
+                        is_final=i == len(module.layers) - 1,
+                        nbit_data_fl=int(cfg.nbit["NBIT_FIT_DATA_FL"]),
+                        nbit_short_fl=int(cfg.nbit["NBIT_FIT_SHORT_FL"]),
+                    )
+    if quantize_descriptor:
         return
     descriptor = _get_descriptor(model)
     if descriptor is not None:

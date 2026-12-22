@@ -56,6 +56,7 @@ class ApumdConfig:
         self.map = {}
         self.config = copy.deepcopy(jdata_config_tmp)
         self.save_path = "apumd/config.npy"
+        self.persist = True
         self.weight = {}
         self.init_from_jdata(jdata)
 
@@ -312,7 +313,8 @@ class ApumdConfig:
         else:
             self.save_path = file_name
         self.update_config()
-        FioDic().save(file_name, self.config)
+        if self.persist:
+            FioDic().save(file_name, self.config)
 
     def set_ntype(self, ntype):
         r"""Set the number of type."""

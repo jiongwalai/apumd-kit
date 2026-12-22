@@ -2,13 +2,7 @@
 import os
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
-
-if TYPE_CHECKING:
-    from typing_extensions import (
-        Self,
-    )
 
 import numpy as np
 
@@ -58,11 +52,6 @@ class DipoleChargeModifier(DeepDipole, BaseModifier):
             Splitting parameter of the Ewald sum. Unit: A^{-1}
     """
 
-    def __new__(
-        cls, *args: Any, model_name: str | None = None, **kwargs: Any
-    ) -> "Self":
-        return super().__new__(cls, model_name)
-
     def __init__(
         self,
         model_name: str,
@@ -74,9 +63,8 @@ class DipoleChargeModifier(DeepDipole, BaseModifier):
         """Constructor."""
         # the dipole model is loaded with prefix 'dipole_charge'
         self.modifier_prefix = "dipole_charge"
-        # init dipole model
-        DeepDipole.__init__(
-            self, model_name, load_prefix=self.modifier_prefix, default_tf_graph=True
+        super().__init__(
+            model_name, load_prefix=self.modifier_prefix, default_tf_graph=True
         )
         self.model_name = model_name
         self.model_charge_map = model_charge_map

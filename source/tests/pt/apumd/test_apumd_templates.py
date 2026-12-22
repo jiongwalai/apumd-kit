@@ -9,6 +9,7 @@ torch-free APUMD import helper this test runs with numpy only.
 from __future__ import annotations
 
 import ast
+import copy
 import importlib
 import pathlib
 import sys
@@ -129,9 +130,31 @@ def test_templates_are_exposed_with_the_tf_names():
 def test_legacy_pt_aliases_are_still_importable(name):
     """Old PT names stay part of the public surface of the module."""
     assert hasattr(_DATA, name)
-    assert (
-        getattr(_DATA, name) == _DATA.jdata_config_tmp
-        or getattr(_DATA, name) == _DATA.jdata_deepmd_input_tmp
+    is_config = name.startswith("jdata_config")
+    reference = copy.deepcopy(
+        _DATA.jdata_config_tmp if is_config else _DATA.jdata_deepmd_input_tmp
+    )
+    if name.endswith("_ni256"):
+        if is_config:
+            reference["dscp"].update(sel=256, SEL=256, NI=256)
+            cfg = _CONFIG.ApumdConfig({})
+            preset, _ = cfg.set_jdata_by_version("1.1.2.0")
+            reference["ctrl"] = preset["ctrl"]
+            cfg.init_from_config(getattr(_DATA, name))
+            assert (cfg.sub_version, cfg.max_nnei, cfg.dscp["sel"]) == (2, 256, 256)
+        else:
+            reference["apumd"]["max_nnei"] = 256
+            reference["model"]["descriptor"]["sel"] = 256
+    assert getattr(_DATA, name) == reference
+
+
+@pytest.mark.parametrize(
+    ("prefix", "field"), [("jdata_config", "dscp"), ("jdata_deepmd_input", "model")]
+)
+def test_neighbor_templates_are_independent(prefix, field):
+    aliases = ["_tmp", "_ni128", "_ni256", "_v1_ni128", "_v1_ni256"]
+    assert len({id(getattr(_DATA, prefix + name)[field]) for name in aliases}) == len(
+        aliases
     )
 
 

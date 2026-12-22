@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import unittest
 
 import torch
@@ -499,6 +500,80 @@ class TestHybridMuonOptimizer(unittest.TestCase):
         self.assertTrue(
             torch.allclose(model1.adam_scale, model2.adam_scale, atol=1e-7, rtol=1e-7)
         )
+
+
+class TestHybridMuonStatePrecision(unittest.TestCase):
+    """Check Adam-routed vectors independently of matrix kernel support."""
+
+    def test_resume_with_non_fp32_parameters(self) -> None:
+        for dtype in (torch.float64, torch.float16, torch.bfloat16):
+            for foreach in (False, True):
+                with torch.device("cpu"), self.subTest(dtype=dtype, foreach=foreach):
+                    self._check_resume(dtype, foreach)
+
+    def test_resume_respects_load_hooks_and_legacy_clocks(self) -> None:
+        with torch.device("cpu"):
+            param = torch.nn.Parameter(torch.zeros(2, dtype=torch.float16))
+            optimizer = HybridMuonOptimizer([param], lr=0.02)
+            param.grad = torch.ones_like(param)
+            optimizer.step()
+            checkpoint = copy.deepcopy(optimizer.state_dict())
+            replacement = copy.deepcopy(checkpoint)
+            entry = replacement["state"][0]
+            entry["exp_avg"].fill_(0.123456)
+            entry["beta1_pow"] = torch.tensor(0.9999, dtype=torch.float32)
+            entry["beta2_pow"] = torch.tensor(0.9998, dtype=torch.float32)
+
+            def after_load(opt: HybridMuonOptimizer) -> None:
+                moment = opt.state[param]["exp_avg"]
+                torch.testing.assert_close(moment, entry["exp_avg"], rtol=0, atol=0)
+                moment.zero_()
+
+            with (
+                optimizer.register_load_state_dict_pre_hook(
+                    lambda _opt, _state: replacement
+                ),
+                optimizer.register_load_state_dict_post_hook(after_load),
+            ):
+                optimizer.load_state_dict(checkpoint)
+
+            self.assertTrue(torch.all(optimizer.state[param]["exp_avg"] == 0))
+            self.assertTrue(torch.all(entry["exp_avg"] != 0))
+            optimizer._migrate_bias_corrections()
+            for i in (1, 2):
+                torch.testing.assert_close(
+                    optimizer.state[param][f"bias_correction{i}"],
+                    1.0 - entry[f"beta{i}_pow"],
+                    rtol=0,
+                    atol=0,
+                )
+
+    def _check_resume(self, dtype: torch.dtype, foreach: bool) -> None:
+        # Two vectors exercise the fused path when foreach is enabled.
+        params = [torch.nn.Parameter(torch.ones(2, dtype=dtype)) for _ in range(2)]
+        original = HybridMuonOptimizer(params, lr=0.02, use_foreach=foreach)
+        for param in params:
+            param.grad = torch.tensor([0.2, -0.3], dtype=dtype)
+        original.step()
+        checkpoint = copy.deepcopy(original.state_dict())
+        restored = [torch.nn.Parameter(p.detach().clone()) for p in params]
+        resumed = HybridMuonOptimizer(restored, lr=0.02, use_foreach=foreach)
+        resumed.load_state_dict(checkpoint)
+        for p, q in zip(params, restored, strict=True):
+            for key in ("exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(
+                    resumed.state[q][key], original.state[p][key], rtol=0, atol=0
+                )
+            p.grad = torch.tensor([-0.6, 0.5], dtype=dtype)
+            q.grad = p.grad.clone()
+        original.step()
+        resumed.step()
+        for p, q in zip(params, restored, strict=True):
+            torch.testing.assert_close(q, p, rtol=0, atol=0)
+            for key in ("exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(
+                    resumed.state[q][key], original.state[p][key], rtol=0, atol=0
+                )
 
 
 @unittest.skipIf(not BF16_SUPPORTED, "bf16 matmul not supported on this device")

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,39 @@ from pathlib import (
 
 class TestDPIPIInputValidation(unittest.TestCase):
     """Test driver input validation without requiring a socket or model backend."""
+
+    def _reject_config(self, path: Path) -> None:
+        result = subprocess.run(
+            ["dp_ipi", str(path)],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 1, msg=result.stderr)
+        self.assertIn("dp_ipi: invalid input script", result.stderr)
+        self.assertNotIn("PRIVATE_TEST_VALUE", result.stdout + result.stderr)
+
+    def test_missing_config_and_directory_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            self._reject_config(root / "missing")
+            self._reject_config(root)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFOs")
+    def test_fifo_config_does_not_wait_for_a_writer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pipe = Path(tmp_dir) / "config.json"
+            os.mkfifo(pipe)
+            self._reject_config(pipe)
+
+    def test_invalid_config_is_not_echoed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "input"
+            for data in ('["PRIVATE_TEST_VALUE"]', '{"key":"PRIVATE_TEST_VALUE"}', "{"):
+                with self.subTest(data=data):
+                    path.write_text(data, encoding="utf-8")
+                    self._reject_config(path)
 
     def test_unknown_atom_name_is_rejected_before_model_loading(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

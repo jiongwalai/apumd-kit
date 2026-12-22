@@ -436,19 +436,24 @@ class ApumdConfig:
         ntype = int(ntype)
         if ntype <= 0:
             return None
-        dmin = self.dscp["dmin"]
+        # A template may have no distance yet. Standalone mapping can
+        # recover it from the exported weights, using the same fallback
+        # as training when neighbor statistics were explicitly skipped.
+        dmin = float(self.dscp.get("dmin") or 0.0)
+        if dmin == 0.0:
+            dmin = self.apply_min_nbor_dist()
+        if dmin is None or not np.isfinite(dmin) or dmin <= 0.0:
+            raise ValueError(
+                "Cannot derive the APUMD switch range without a finite positive "
+                "dmin. Regenerate the neighbor statistics or supply weights "
+                "containing train_attr.min_nbor_dist."
+            )
         s0 = r2s(dmin, rmin, rmax)
-        if s0 <= 0.0 and dmin > 0.0:
-            # r2s returns 0 for r <= 0.01 or r > rmax: a positive shortest
-            # neighbor distance that still maps to s == 0 sits outside the
-            # switch-function domain, so the s range collapses and the s->G
-            # table cannot cover the data at all. dmin == 0 is the untouched
-            # template default: the range collapses by design and is rejected
-            # later if it stays unset.
+        if s0 <= 0.0:
             raise ValueError(
                 f"the shortest neighbor distance dmin={dmin:.4f} A is outside the "
-                f"switch-function domain ({rmin:.4f}, {rmax:.4f}] A (rcut_smth, "
-                "rcut): s(dmin)=0 and the s range would collapse. Increase "
+                f"switch-function domain (0.01, {rmax:.4f}) A: "
+                "s(dmin)=0 and the s range would collapse. Increase "
                 "apumd.rcut, or regenerate the statistics for a denser dataset."
             )
         davg = np.asarray(davg, dtype=np.float64)

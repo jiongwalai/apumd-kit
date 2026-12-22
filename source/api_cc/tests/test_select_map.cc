@@ -95,6 +95,29 @@ TYPED_TEST(TestSelectMap, selectmap_type1) {
   }
 }
 
+TYPED_TEST(TestSelectMap, spin_aparam_local_with_ghost_map) {
+  constexpr int nframes = 2;
+  constexpr int daparam = 2;
+  constexpr int expanded_nloc = 3;
+  // DeepSpin maps two reordered locals and three ghosts. Only the locals
+  // have input rows, and their spin partner at index 2 must stay zero.
+  const std::vector<int> real = {1, 0, 3, 4, 5};
+  const std::vector<TypeParam> params = {
+      10, 11, 20, 21,  // frame 0
+      30, 31, 40, 41,  // frame 1
+  };
+  const int nloc = params.size() / nframes / daparam;
+  std::vector<TypeParam> expanded(nframes * expanded_nloc * daparam, 0);
+  deepmd::select_map<TypeParam>(expanded, params, real, daparam, nframes,
+                                expanded_nloc, nloc);
+
+  const std::vector<TypeParam> expected = {
+      20, 21, 10, 11, 0, 0,  // frame 0
+      40, 41, 30, 31, 0, 0,  // frame 1
+  };
+  EXPECT_EQ(expanded, expected);
+}
+
 TYPED_TEST(TestSelectMap, select_real_atoms_coord_aparam_local) {
   constexpr int nframes = 2;
   constexpr int daparam = 2;

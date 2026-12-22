@@ -21,6 +21,9 @@ from deepmd.tf.apumd.utils.weight import (
     get_fitnet_weight,
     get_type_weight,
 )
+from deepmd.utils.apumd_pack import (
+    fparam_values,
+)
 
 log = logging.getLogger(__name__)
 
@@ -73,7 +76,10 @@ class Wrap:
         jdata["weight_file"] = weight_file
         jdata["map_file"] = map_file
         jdata["enable"] = True
-        jdata["numb_fparam"] = apumd_cfg.numb_fparam
+        # A standalone wrap process has no trainer to populate this count.
+        jdata["numb_fparam"] = int(
+            loc_config[0].get("fitn", {}).get("numb_fparam", apumd_cfg.numb_fparam)
+        )
         apumd_cfg.init_from_jdata(jdata)
 
     def wrap(self) -> None:
@@ -532,25 +538,11 @@ class Wrap:
         bavc = e.dec2bin(d2, NBIT_WXDB, True)
         return bstd, bgtt, bavc
 
-    def wrap_fparam(self):
-        r"""Wrap the LUT."""
-        weight = apumd_cfg.weight
-        if apumd_cfg.numb_fparam > 0:
-            d_avg = weight["fitting_attr.t_fparam_avg"][0]
-            d_istd = weight["fitting_attr.t_fparam_istd"][0]
-            d_w = weight["layer_0.fweight"]
-        else:
-            d_avg = 0.0
-            d_istd = 0.0
-            d_w = np.zeros([apumd_cfg.numb_fparam, apumd_cfg.net_size])
-        d_w = np.reshape(d_w, [-1])
-
-        e = Encode()
-        d = [d_avg, d_istd, *list(d_w)]
-        d = [np.float64(dd) for dd in d]
-        bfpa = e.flt2bin_ieee(d)
-
-        return bfpa
+    def wrap_fparam(self) -> list[str]:
+        """Encode the v1 frame extension, including two zero words when absent."""
+        return Encode().flt2bin_ieee(
+            fparam_values(apumd_cfg.numb_fparam, apumd_cfg.net_size, apumd_cfg.weight)
+        )
 
 
 def wrap(

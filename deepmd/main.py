@@ -25,11 +25,9 @@ from deepmd.pretrained.registry import (
 )
 from deepmd.skills import (
     add_parser,
-)
-from deepmd.skills import run as run_skills
-from deepmd.skills import (
     workflow_help,
 )
+from deepmd.skills import run as run_skills
 
 try:
     from deepmd._version import version as __version__
@@ -1109,6 +1107,11 @@ def main_parser() -> argparse.ArgumentParser:
         "INPUT", help="the input parameter file in json format"
     )
     parser_train_apumd.add_argument(
+        "--skip-neighbor-stat",
+        action="store_true",
+        help="Skip neighbor statistics and selection checks in the CNN stage.",
+    )
+    parser_train_apumd.add_argument(
         "-i",
         "--init-model",
         type=str,
@@ -1155,7 +1158,8 @@ def main_parser() -> argparse.ArgumentParser:
         default=None,
         choices=["all", "pt", "tf"],
         help="(Supported backend: PyTorch) export artifacts to produce: "
-        "all/pt produce the device package with PT wrap; tf is not available.",
+        "all includes the quantized device package, pt selects dense TorchScript "
+        "using the trained weights. The .pth file does not execute QNN tables.",
     )
     parser_train_apumd.add_argument(
         "--pretrained-cache-dir",
@@ -1471,6 +1475,8 @@ def main(args: list[str] | None = None) -> None:
         "force_load",
     )
     if args.command == "train-apumd" and BACKEND_TABLE[args.backend] != "pytorch":
+        if BACKEND_TABLE[args.backend] == "tensorflow" and args.step == "s2":
+            raise ValueError("TensorFlow train-apumd does not support --step s2.")
         _pt_expt_allowed = (
             ("finetune",) if BACKEND_TABLE[args.backend] == "pytorch-exportable" else ()
         )
