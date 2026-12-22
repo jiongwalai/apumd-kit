@@ -259,9 +259,12 @@ class Trainer:
         self.restart_training = restart_model is not None
         model_params = config["model"]
         if resuming:
-            resume_state = torch.load(
-                resume_model, map_location="cpu", weights_only=True
-            )
+            if finetune_model is not None:
+                resume_state = load_finetune_state(finetune_model)
+            else:
+                resume_state = torch.load(
+                    resume_model, map_location="cpu", weights_only=True
+                )
             if "model" in resume_state:
                 resume_state = resume_state["model"]
             resume_model_params = resume_state.get("_extra_state", {}).get(
