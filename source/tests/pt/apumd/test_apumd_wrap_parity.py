@@ -6,6 +6,7 @@ frozen TF ``map`` of the GeTe example (``ref/`` next to this file).
 """
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -131,7 +132,7 @@ def test_fparam_rejects_independent_statistics(key):
         "layer_0.fweight": np.arange(6).reshape(2, 3),
     }
     weight[key][1] += 0.5
-    with pytest.raises(ValueError, match=key):
+    with pytest.raises(ValueError, match=re.escape(key)):
         wrap_fparam(2, 3, weight)
 
 
@@ -141,7 +142,7 @@ def test_fparam_rejects_truncated_weight_rows():
         "fitting_attr.t_fparam_istd": np.ones(2),
         "layer_0.fweight": np.ones((1, 3)),
     }
-    with pytest.raises(ValueError, match="layer_0.fweight"):
+    with pytest.raises(ValueError, match=r"layer_0\.fweight"):
         wrap_fparam(2, 3, weight)
 
 
