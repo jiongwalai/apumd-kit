@@ -131,7 +131,11 @@ def check_apumd_block(apumd: Mapping[str, Any]) -> None:
         )
 
 
-def check_user_model(model: Mapping[str, Any]) -> None:
+def check_user_model(
+    model: Mapping[str, Any],
+    *,
+    target_type_map: list[str] | tuple[str, ...] | None = None,
+) -> None:
     """Reject user ``model.*`` entries that conflict with the APUMD rules.
 
     Only the ``apumd`` block is authoritative (``model.*`` is ignored apart from
@@ -146,8 +150,7 @@ def check_user_model(model: Mapping[str, Any]) -> None:
     """
     dscp = model.get("descriptor") or {}
     fitn = model.get("fitting_net") or {}
-    if "type_map" in model:
-        validate_apumd_target_type_map(model["type_map"])
+    validate_apumd_target_type_map(target_type_map or model.get("type_map"))
     problems: list[str] = []
 
     if model.get("type") not in (None, "standard"):

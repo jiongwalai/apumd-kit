@@ -6,6 +6,7 @@ frozen TF ``map`` of the GeTe example (``ref/`` next to this file).
 """
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -105,11 +106,11 @@ def test_fparam_zero_segment_is_written():
 def test_fparam_nonzero_segment_order():
     """``d_avg``, ``d_istd`` then the flattened first-layer fparam weights.
 
-    TF uses element ``[0]`` of the statistics, so only two rows are prepended.
+    The device applies one shared normalization to both parameter rows.
     """
     weight = {
-        "fitting_attr.t_fparam_avg": np.array([0.25, -0.25]),
-        "fitting_attr.t_fparam_istd": np.array([2.0, 0.5]),
+        "fitting_attr.t_fparam_avg": np.array([0.25, 0.25]),
+        "fitting_attr.t_fparam_istd": np.array([2.0, 2.0]),
         "layer_0.fweight": np.arange(6, dtype=np.float64).reshape(2, 3),
     }
     seg = wrap_fparam(2, 3, weight)
@@ -119,6 +120,30 @@ def test_fparam_nonzero_segment_order():
     assert seg[1] == e.flt2bin_one_ieee(2.0)
     assert seg[2] == e.flt2bin_one_ieee(0.0)
     assert seg[-1] == e.flt2bin_one_ieee(5.0)
+
+
+@pytest.mark.parametrize(
+    "key", ["fitting_attr.t_fparam_avg", "fitting_attr.t_fparam_istd"]
+)
+def test_fparam_rejects_independent_statistics(key):
+    weight = {
+        "fitting_attr.t_fparam_avg": np.zeros(2),
+        "fitting_attr.t_fparam_istd": np.ones(2),
+        "layer_0.fweight": np.arange(6).reshape(2, 3),
+    }
+    weight[key][1] += 0.5
+    with pytest.raises(ValueError, match=re.escape(key)):
+        wrap_fparam(2, 3, weight)
+
+
+def test_fparam_rejects_truncated_weight_rows():
+    weight = {
+        "fitting_attr.t_fparam_avg": np.zeros(2),
+        "fitting_attr.t_fparam_istd": np.ones(2),
+        "layer_0.fweight": np.ones((1, 3)),
+    }
+    with pytest.raises(ValueError, match=r"layer_0\.fweight"):
+        wrap_fparam(2, 3, weight)
 
 
 def test_pack_rewrites_tf_golden_size_tables(tmp_path):

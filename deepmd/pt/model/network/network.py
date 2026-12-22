@@ -373,14 +373,14 @@ class TypeEmbedNetConsistent(nn.Module):
         if apumd_cfg.building_model and apumd_cfg.version == 1:
             dp_weights = apumd_cfg.get_dp_init_weights()
             if dp_weights is not None:
-                for ii, layer in enumerate(self.embedding_net.layers):
+                for ii, layer in enumerate(self.embedding_net.layers, start=1):
                     key_w = f"type_embed_net.matrix_{ii}"
                     key_b = f"type_embed_net.bias_{ii}"
                     if key_w in dp_weights:
                         layer.matrix.data.copy_(
                             torch.tensor(dp_weights[key_w], dtype=self.prec)
                         )
-                    if key_b in dp_weights:
+                    if layer.bias is not None and key_b in dp_weights:
                         layer.bias.data.copy_(
                             torch.tensor(dp_weights[key_b], dtype=self.prec)
                         )

@@ -24,6 +24,9 @@ from deepmd.pt.apumd.descriptor.se_atten import (
     descrpt2r4_pt,
     filter_GR2D_pt,
     filter_lower_R42GR_pt,
+    mask_quantized_neighbors,
+    quantized_nlist,
+    snapshot_descriptor_tables,
 )
 from deepmd.pt.apumd.utils.config import (
     apumd_cfg,
@@ -461,6 +464,9 @@ class DescrptBlockSeAtten(DescriptorBlock):
         self._apumd_quantize_descriptor: bool = (
             training_apumd and apumd_cfg.quantize_descriptor
         )
+        self._apumd_tables = (
+            snapshot_descriptor_tables() if self._apumd_quantize_descriptor else None
+        )
         self._apumd_force_two_side_strip = bool(apumd_two_side_strip) or (
             training_apumd
             and apumd_cfg.version == 1
@@ -889,7 +895,7 @@ class DescrptBlockSeAtten(DescriptorBlock):
             t_std = self.stddev.reshape(self.ntypes, -1, 4)
             avg_s = t_avg[:, 0, 0]
             std_s = t_std[:, 0, 0]
-            atype_flat = atype.reshape(-1)
+            atype_flat = atype_for_env.reshape(-1)
             avg_lookup = avg_s[atype_flat].reshape(-1, 1)
             std_lookup = std_s[atype_flat].reshape(-1, 1)
             recovered_r = s_raw * std_lookup + avg_lookup
@@ -907,7 +913,18 @@ class DescrptBlockSeAtten(DescriptorBlock):
         rr = dmatrix
         rr = rr * exclude_mask[:, :, None]
         if self._apumd_enable:
-            rr = rr * nlist_mask.view(-1, self.nnei, 1)
+            # A vacant slot still contributes -mean/std at a real center.
+            # Converted TF models account for the entire slot separately.
+            valid = nlist_mask.view(-1, self.nnei, 1)
+            real = (atype >= 0).reshape(-1, 1, 1)
+            radial = valid & real if getattr(self, "_apumd_pad_slots", False) else real
+            rr = torch.cat(
+                (
+                    rr[..., :1].masked_fill(~radial, 0.0),
+                    rr[..., 1:].masked_fill(~(valid & real), 0.0),
+                ),
+                dim=-1,
+            )
         ss = rr[:, :, :1]
         diff_flat = diff.view(nfnl, nnei, 3)
         nlist_mask_flat = nlist_mask.view(nfnl, nnei)
@@ -1193,32 +1210,35 @@ class DescrptBlockSeAtten(DescriptorBlock):
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        """QNN quantize_descriptor path (uses apumd_cfg tables, not JIT-scriptable)."""
-        atype = extended_atype[:, :nloc]
+        """Evaluate a QNN descriptor with the tables bound at construction."""
+        atype = extended_atype[:, :nloc].clamp_min(0)
+        nlist, nei_type = quantized_nlist(nlist, extended_atype)
+        pair_mask = self.emask(nlist, extended_atype).bool()
+        # Avoid any coordinate dependency through the quantized backward.
+        # Keep the original mask below to distinguish exclusions from padding.
         dmatrix, diff, sw = prod_env_mat_apumd_quantize_pt(
             extended_coord,
-            nlist,
+            nlist.masked_fill(~pair_mask, -1),
             atype,
             self.rcut,
             self.rcut_smth,
             protection=self.env_protection,
         )
-        dmatrix_q, recovered_switch = descrpt2r4_pt(dmatrix, atype)
-        dmatrix_q = dmatrix_q.view(-1, self.nnei, 4)
-        nlist_safe = torch.where(nlist == -1, 0, nlist)
-        nei_type = torch.gather(
-            extended_atype,
-            dim=1,
-            index=nlist_safe.reshape(nb, nloc * nnei),
-        ).reshape(nb, nloc, nnei)
-        nei_type = torch.where(nlist == -1, self.ntypes, nei_type)
+        dmatrix_q, recovered_switch = descrpt2r4_pt(
+            dmatrix, atype, tables=self._apumd_tables
+        )
+        sw = sw.masked_fill(~pair_mask.unsqueeze(-1), 0.0)
+        dmatrix_q, recovered_switch = mask_quantized_neighbors(
+            dmatrix_q, recovered_switch, nlist, extended_atype, pair_mask
+        )
         gr = filter_lower_R42GR_pt(
             dmatrix_q.reshape(-1, self.nnei * 4),
             atype.reshape(-1),
             nei_type.reshape(-1, self.nnei),
             recovered_switch,
+            tables=self._apumd_tables,
         )
-        result, qmat = filter_GR2D_pt(gr)
+        result, qmat = filter_GR2D_pt(gr, tables=self._apumd_tables)
         return (
             result.view(nframes, nloc, -1),
             None,

@@ -332,7 +332,10 @@ class FltApumd(Function):
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> torch.Tensor:
-        return _flt_torch(grad_output)
+        # Force and virial losses differentiate this gradient again. Keep
+        # truncation inside the autograd function so its bit views do not
+        # detach the coordinate derivatives from the fitting parameters.
+        return flt_apumd(grad_output)
 
 
 def flt_apumd(x: torch.Tensor) -> torch.Tensor:
@@ -920,8 +923,9 @@ def tanh4_flt_apumd(x: torch.Tensor) -> torch.Tensor:
 
 
 def tanh4(x: torch.Tensor) -> torch.Tensor:
-    sign = torch.sign(x)
+    # Keep the linear term signed so autograd sees tanh4'(0) = 1.
     xclp = torch.clamp(x, -2, 2)
     xabs = torch.abs(xclp)
-    y = (1.0 / 16.0) * xabs.pow(4) + (-1.0 / 4.0) * xabs.pow(3) + xabs
-    return y * sign
+    return xclp + torch.sign(xclp) * (
+        (1.0 / 16.0) * xabs.pow(4) - (1.0 / 4.0) * xabs.pow(3)
+    )

@@ -4,7 +4,6 @@ from abc import (
 )
 from typing import (
     TYPE_CHECKING,
-    Any,
 )
 
 if TYPE_CHECKING:
@@ -15,15 +14,10 @@ if TYPE_CHECKING:
 from deepmd.dpmodel.modifier.base_modifier import (
     make_base_modifier,
 )
-from deepmd.tf.infer import (
-    DeepPot,
-)
 
 
-class BaseModifier(DeepPot, make_base_modifier()):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        """Construct a basic model for different tasks."""
-        DeepPot.__init__(self, *args, **kwargs)
+class BaseModifier(make_base_modifier()):
+    """Register TF modifiers without imposing an energy model on tensor evaluators."""
 
     @staticmethod
     @abstractmethod

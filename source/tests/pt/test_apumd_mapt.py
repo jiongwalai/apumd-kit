@@ -91,6 +91,23 @@ def test_mapt_mapping2_matches_tf_reference_subset(tmp_path):
     np.testing.assert_almost_equal(pred_g[:8], ref_g_head, decimal=8)
 
 
+def test_s2g_checks_the_rounded_table_endpoint(tmp_path, monkeypatch):
+    from deepmd.pt.apumd.utils.config import (
+        apumd_cfg,
+    )
+
+    table = MapTable(CONFIG, WEIGHT, str(tmp_path / "map.npy"))
+    table.shift_Gs = 0
+    monkeypatch.delenv("APUMD_ALLOW_SRANGE_OVERFLOW", raising=False)
+    apumd_cfg.dscp.update(smin=0.0, smax=32.0)
+    with pytest.raises(ValueError, match=r"upper bound 31\.99609375"):
+        table.run_s2g(with_reference=False)
+
+    apumd_cfg.dscp["smax"] = 32.0 - 1.0 / 256
+    grid, _ = table.run_s2g(with_reference=False)
+    assert grid["s"][-1, 0] == apumd_cfg.dscp["smax"]
+
+
 def test_s2g_reference_batches_keep_both_derivatives(tmp_path, monkeypatch):
     """All columns, including the last partial batch, retain float64 values."""
     table = MapTable(CONFIG, WEIGHT, str(tmp_path / "map.npy"))

@@ -24,9 +24,6 @@ if TYPE_CHECKING:
         Namespace,
     )
 
-    from deepmd.infer.deep_eval import (
-        DeepEvalBackend,
-    )
     from deepmd.utils.neighbor_stat import (
         NeighborStat,
     )
@@ -186,7 +183,7 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
 
     @property
     @abstractmethod
-    def deep_eval(self) -> type["DeepEvalBackend"]:
+    def deep_eval(self) -> type["_deep_eval.DeepEvalBackend"]:
         """The Deep Eval backend of the backend.
 
         Returns
@@ -231,3 +228,8 @@ class Backend(PluginVariant, make_plugin_registry("backend")):
             The deserialize hook of the backend.
         """
         pass
+
+
+if TYPE_CHECKING:
+    # deep_eval imports Backend, so defer the reverse dependency.
+    import deepmd.infer.deep_eval as _deep_eval

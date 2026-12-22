@@ -125,15 +125,23 @@ def test_map_tables_are_tf_identical(tmp_path):
 
 
 @pytest.mark.parametrize("numb_fparam", [0, 1])
-def test_device_package_is_byte_identical_to_tf(tmp_path, numb_fparam):
+def test_device_package_is_byte_identical_to_tf(tmp_path, numb_fparam, monkeypatch):
     cfg, weight = _make_case(tmp_path, numb_fparam=numb_fparam)
     pt_map = tmp_path / "map.npy"
     PtMapTable(str(cfg), str(weight), str(pt_map)).build_map()
 
     pb_tf = tmp_path / "model_tf.pb"
     pb_pt = tmp_path / "model_pt.pb"
-    TfWrap(str(cfg), str(weight), str(pt_map), str(pb_tf)).wrap()
-    PtWrap(str(cfg), str(weight), str(pt_map), str(pb_pt)).wrap()
+    # Both packers rewrite their config. Give each the original input.
+    cfg_tf = tmp_path / "config_tf.npy"
+    cfg_pt = tmp_path / "config_pt.npy"
+    cfg_tf.write_bytes(cfg.read_bytes())
+    cfg_pt.write_bytes(cfg.read_bytes())
+    monkeypatch.setattr(tf_apumd_cfg, "numb_fparam", numb_fparam)
+    TfWrap(str(cfg_tf), str(weight), str(pt_map), str(pb_tf)).wrap()
+    PtWrap(str(cfg_pt), str(weight), str(pt_map), str(pb_pt)).wrap()
+    assert _load(cfg_tf)["fitn"]["numb_fparam"] == numb_fparam
+    assert _load(cfg_pt)["fitn"]["numb_fparam"] == numb_fparam
 
     data_tf = pb_tf.read_bytes()
     assert len(pb_pt.read_bytes()) == len(data_tf)
@@ -144,3 +152,18 @@ def test_device_package_is_byte_identical_to_tf(tmp_path, numb_fparam):
             if a != b
         )
         pytest.fail(f"model.pb differs at byte {pos} of {len(data_tf)}")
+
+
+def test_both_packers_reject_distinct_frame_statistics(tmp_path, monkeypatch):
+    cfg, weight = _make_case(tmp_path, numb_fparam=2)
+    pt_map = tmp_path / "map.npy"
+    PtMapTable(str(cfg), str(weight), str(pt_map)).build_map()
+    # Reproduce a standalone TF process whose globals still hold the defaults.
+    monkeypatch.setattr(tf_apumd_cfg, "numb_fparam", 0)
+    for backend, packer in (("tf", TfWrap), ("pt", PtWrap)):
+        cfg_copy = tmp_path / f"config_{backend}.npy"
+        cfg_copy.write_bytes(cfg.read_bytes())
+        output = tmp_path / f"model_{backend}.pb"
+        wrapper = packer(str(cfg_copy), str(weight), str(pt_map), str(output))
+        with pytest.raises(ValueError, match="shared frame parameter statistics"):
+            wrapper.wrap_fparam()

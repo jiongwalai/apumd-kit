@@ -109,8 +109,8 @@ def _is_subdir(path: str, directory: str) -> bool:
 class DPTrainer:
     def __init__(self, jdata: dict, run_opt: Any, is_compress: bool = False) -> None:
         self.run_opt = run_opt
-        self._init_param(jdata)
         self.is_compress = is_compress
+        self._init_param(jdata)
 
     def _init_param(self, jdata: dict) -> None:
         # model config
@@ -130,6 +130,8 @@ class DPTrainer:
             self.apumd_param if self.apumd_param.get("enable") else {}
         )
         if self.apumd_config.enable:
+            # Descriptor construction also saves through this instance.
+            self.apumd_config.persist = not self.is_compress
             self.apumd_config.init_from_deepmd_input(model_param)
             self.apumd_config.disp_message()
             self.apumd_config.save()
@@ -529,6 +531,7 @@ class DPTrainer:
             )
             tb_valid_writer = tf.summary.FileWriter(self.tensorboard_log_dir + "/test")
         else:
+            summary_merged_op = None
             tb_train_writer = None
             tb_valid_writer = None
         if self.enable_profiler:
@@ -579,7 +582,7 @@ class DPTrainer:
             train_feed_dict = self.get_feed_dict(train_batch, is_training=True)
             # use tensorboard to visualize the training of deepmd-kit
             # it will takes some extra execution time to generate the tensorboard data
-            if self.tensorboard and (cur_batch % self.tensorboard_freq == 0):
+            if summary_merged_op is not None and cur_batch % self.tensorboard_freq == 0:
                 summary, _, next_train_batch_list = run_sess(
                     self.sess,
                     [summary_merged_op, batch_train_op, next_train_batch_op],
