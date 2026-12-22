@@ -115,6 +115,378 @@ def _strip_shape_assertions(graph_module: torch.nn.Module) -> None:
     graph_module.recompile()
 
 
+#: Operators of an exported program whose eager result is, input for input,
+#: the bits the compiled program computes from the same inputs: pointwise
+#: arithmetic, casts, copies, allocations and the structural operators. A
+#: reduction stays in the program, whose order of summation is its own. So
+#: does a division: the compiler evaluates it approximately, and the exact
+#: quotient of the eager kernel would move the last bit of what reads it.
+_FREEZABLE_OPS = frozenset(
+    {
+        torch.ops.aten.add.Tensor,
+        torch.ops.aten.sub.Tensor,
+        torch.ops.aten.mul.Tensor,
+        torch.ops.aten.neg.default,
+        torch.ops.aten.clone.default,
+        torch.ops.aten._to_copy.default,
+        torch.ops.aten.cat.default,
+        torch.ops.aten.select.int,
+        torch.ops.aten.slice.Tensor,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.view.default,
+        torch.ops.aten.detach.default,
+        torch.ops.aten.zeros.default,
+        torch.ops.aten.ones.default,
+        torch.ops.aten.zeros_like.default,
+        torch.ops.aten.ones_like.default,
+        torch.ops.aten.full.default,
+        torch.ops.aten.empty.memory_format,
+        torch.ops.aten.new_empty.default,
+        torch.ops.aten.new_zeros.default,
+        torch.ops.aten.fill_.Scalar,
+        torch.ops.aten.diagonal.default,
+        torch.ops.aten.eye.default,
+        torch.ops.aten.scalar_tensor.default,
+    }
+)
+
+#: The operators whose product of a selection matrix is a gather.
+_PRODUCT_OPS = frozenset({torch.ops.aten.mm.default, torch.ops.aten.matmul.default})
+
+#: The freezable operators that return a view of an input.
+_FREEZABLE_VIEWS = frozenset(
+    {
+        torch.ops.aten.select.int,
+        torch.ops.aten.slice.Tensor,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.view.default,
+        torch.ops.aten.detach.default,
+        torch.ops.aten.diagonal.default,
+    }
+)
+
+#: An operand that the constants of the program do not decide.
+_UNDECIDED = object()
+
+#: Operands that are not tensors and need no evaluation.
+_LITERAL_TYPES = (
+    type(None),
+    int,
+    float,
+    bool,
+    str,
+    torch.dtype,
+    torch.device,
+    torch.layout,
+    torch.memory_format,
+)
+
+
+def _attribute(module: torch.nn.Module, target: str) -> Any:
+    """The attribute that a ``get_attr`` node of ``module`` names."""
+    value = module
+    for part in target.split("."):
+        value = getattr(value, part)
+    return value
+
+
+def _selection_rows(matrix: torch.Tensor) -> list[int] | None:
+    """The rows that a 0-1 matrix with at most one 1 a row picks, or None.
+
+    Such a matrix copies one row of its operand into each of its rows, or
+    zeroes the row, wherever the product runs; ``-1`` names a zero row.
+    """
+    value = matrix.detach().cpu()
+    if value.ndim != 2:
+        return None
+    ones = value == 1
+    if not bool(torch.all((value == 0) | ones)) or not bool(
+        torch.all(ones.sum(dim=1) <= 1)
+    ):
+        return None
+    return [
+        int(torch.nonzero(row).flatten()[0]) if bool(row.any()) else -1 for row in ones
+    ]
+
+
+def _selection_product(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor | None:
+    """``left @ right`` where one operand selects rows or columns of the other.
+
+    The product of a selection matrix and a tensor equals a gather of rows or
+    of columns, which every device evaluates alike.
+    """
+    rows = _selection_rows(left)
+    if rows is not None:
+        return torch.stack(
+            [right[row] if row >= 0 else torch.zeros_like(right[0]) for row in rows]
+        )
+    columns = _selection_rows(right)
+    if columns is not None:
+        return torch.stack(
+            [
+                left[:, column] if column >= 0 else torch.zeros_like(left[:, 0])
+                for column in columns
+            ],
+            dim=1,
+        )
+    return None
+
+
+def _aliased_operands(node: Any, *, written: bool) -> list[Any]:
+    """The operands of ``node`` that its operator writes, or hands on a view of.
+
+    An operator without a schema is taken to write every tensor it takes, and
+    to answer a view of each.
+    """
+    schema = getattr(node.target, "_schema", None)
+    if schema is None:
+        return list(node.args) + list(node.kwargs.values())
+    operands = []
+    for index, argument in enumerate(schema.arguments):
+        info = argument.alias_info
+        if info is None or (written and not info.is_write):
+            continue
+        if index < len(node.args):
+            operands.append(node.args[index])
+        elif argument.name in node.kwargs:
+            operands.append(node.kwargs[argument.name])
+    return operands
+
+
+def _nodes_in(items: Any) -> list[torch.fx.Node]:
+    """The nodes among operands, those nested in lists and tuples included."""
+    stack = list(items)
+    found = []
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list | tuple):
+            stack.extend(item)
+        elif isinstance(item, torch.fx.Node):
+            found.append(item)
+    return found
+
+
+def _constant_inputs(exported: Any) -> dict[torch.fx.Node, torch.Tensor]:
+    """The nodes of the graph of ``exported`` that carry a constant.
+
+    A lifted program names its parameters, buffers and tensor constants as
+    inputs, with their values in the state dictionary or in the constant
+    table; one that is not lifted reads them as attributes of its module.
+    """
+    from torch.export.graph_signature import (
+        InputKind,
+    )
+
+    graph = exported.graph_module.graph
+    signature = getattr(exported, "graph_signature", None)
+    lifted = {
+        spec.arg.name: spec
+        for spec in (signature.input_specs if signature is not None else [])
+        if spec.kind
+        in (InputKind.PARAMETER, InputKind.BUFFER, InputKind.CONSTANT_TENSOR)
+    }
+    found: dict[torch.fx.Node, torch.Tensor] = {}
+    for node in graph.nodes:
+        if node.op == "placeholder" and node.name in lifted:
+            spec = lifted[node.name]
+            stored = (
+                exported.state_dict
+                if spec.kind is InputKind.PARAMETER or spec.persistent
+                else exported.constants
+            )
+            found[node] = stored[spec.target]
+        elif node.op == "get_attr":
+            value = _attribute(exported.graph_module, node.target)
+            if isinstance(value, torch.Tensor):
+                found[node] = value
+    return found
+
+
+def _freeze_constant_expressions(exported: Any, device: torch.device) -> int:
+    """Evaluate the expressions of the constants of ``exported`` once.
+
+    A program traced from a model keeps every tensor that the weights alone
+    decide -- the type-embedding table, the biases in the dtype of the
+    operator, the copy of the statistics of the descriptor, the table of a
+    pair potential -- as operators on its constants, and runs them at every
+    evaluation; under a CUDA graph replay the first evaluation bakes them
+    into the graph. Every operator of :data:`_FREEZABLE_OPS` whose tensor
+    operands are all constants of the program or results of such operators,
+    and every matrix product that is a selection, is evaluated here once, on
+    ``device``, and its result takes its place as a constant of the program
+    that an operator reads. A division is not among them: the program keeps
+    evaluating it, bit for bit as before.
+
+    The evaluation works on private copies of the constants. A tensor that an
+    operator writes has more than one value along the program: what a reader
+    sees depends on where it stands. So an operator that is not taken out
+    keeps what it reads of such a storage, and with it every operator that
+    writes the storage. A constant of the program that the program writes is
+    left to the program whole.
+
+    Returns the number of operators taken out of the program.
+    """
+    from torch._export.passes.lift_constants_pass import (
+        ConstantAttrMap,
+        lift_constants_pass,
+    )
+
+    module = exported.graph_module
+    graph = module.graph
+    inputs = _constant_inputs(exported)
+    copies: dict[torch.Tensor, torch.Tensor] = {}
+    values: dict[torch.fx.Node, torch.Tensor] = {
+        node: copies.setdefault(value, value.detach().to(device).clone())
+        for node, value in inputs.items()
+    }
+
+    def resolve(item: Any) -> Any:
+        if isinstance(item, torch.fx.Node):
+            return values.get(item, _UNDECIDED)
+        if isinstance(item, list | tuple):
+            parts = [resolve(part) for part in item]
+            if any(part is _UNDECIDED for part in parts):
+                return _UNDECIDED
+            return type(item)(parts)
+        if item is None or isinstance(item, _LITERAL_TYPES):
+            return item
+        return _UNDECIDED
+
+    with torch.no_grad():
+        for node in graph.nodes:
+            if node.op != "call_function":
+                continue
+            if node.target in _PRODUCT_OPS:
+                args = resolve(node.args)
+                if not node.kwargs and args is not _UNDECIDED:
+                    product = _selection_product(*args)
+                    if product is not None:
+                        values[node] = product
+                continue
+            if node.target not in _FREEZABLE_OPS:
+                continue
+            args = resolve(node.args)
+            keys = list(node.kwargs)
+            resolved = [resolve(node.kwargs[key]) for key in keys]
+            if args is _UNDECIDED or _UNDECIDED in resolved:
+                continue
+            kwargs = dict(zip(keys, resolved, strict=True))
+            values[node] = node.target(*args, **kwargs)
+
+    # A tensor that an operator writes has more than one value along the
+    # program, and so has every tensor it is a view of.
+    rewritten: set[torch.fx.Node] = set()
+    for node in graph.nodes:
+        if node.op == "call_function":
+            rewritten.update(_nodes_in(_aliased_operands(node, written=True)))
+    for node in reversed(list(graph.nodes)):
+        if node.op == "call_function" and node in rewritten:
+            rewritten.update(_nodes_in(_aliased_operands(node, written=False)))
+    storages: dict[int, list[torch.fx.Node]] = {}
+    for node, value in values.items():
+        storages.setdefault(value.untyped_storage().data_ptr(), []).append(node)
+
+    keep: set[torch.fx.Node] = set()
+
+    def read_outside(node: torch.fx.Node) -> bool:
+        """Whether an operator not taken out of the program reads ``node``.
+
+        A constant of the program counts as read: the program hands it on.
+        """
+        return node in inputs or any(
+            user not in values or user in keep for user in node.users
+        )
+
+    grown = True
+    while grown:
+        grown = False
+        for node, value in values.items():
+            if node in keep:
+                continue
+            # What this node writes stays with whatever reads its storage.
+            written = [
+                values[operand]
+                for operand in _nodes_in(_aliased_operands(node, written=True))
+                if operand in values
+            ]
+            stays = node in rewritten and read_outside(node)
+            for tensor in written:
+                stays = stays or any(
+                    peer in rewritten and read_outside(peer)
+                    for peer in storages[tensor.untyped_storage().data_ptr()]
+                )
+            stays = stays or any(item in keep for item in node.all_input_nodes)
+            if stays:
+                keep.add(node)
+                grown = True
+    frozen = {
+        node: value
+        for node, value in values.items()
+        if node.op == "call_function" and node not in keep
+    }
+    owned = {tensor.untyped_storage().data_ptr() for tensor in copies.values()}
+    exposed = []
+    for node, value in frozen.items():
+        if all(user in frozen for user in node.users):
+            continue
+        if (
+            node.target in _FREEZABLE_VIEWS
+            or value.untyped_storage().data_ptr() in owned
+        ):
+            # A constant handed on owns its storage.
+            value = value.clone()
+        exposed.append((node, value))
+    named = ConstantAttrMap()
+    names = []
+    with graph.inserting_before():
+        for index, (node, value) in enumerate(exposed):
+            name = f"_frozen_constant{index}"
+            setattr(module, name, value)
+            named.add(value, name)
+            names.append(name)
+            constant = graph.create_node("get_attr", name, (), {})
+            constant.meta.update(node.meta)
+            node.replace_all_uses_with(constant)
+    for node in reversed(list(graph.nodes)):
+        if node in frozen:
+            graph.erase_node(node)
+    graph.lint()
+    module.recompile()
+    if exposed:
+        # The program names a constant as an input, as it names the others.
+        lifted = lift_constants_pass(module, exported.graph_signature, named)
+        for name in names:
+            delattr(module, name)
+        exported.tensor_constants.update(lifted)
+        module.recompile()
+    return len(frozen)
+
+
+def _freeze_constants(
+    exported: Any,
+    data: dict,
+    metadata: dict,
+    device: torch.device,
+) -> None:
+    """Evaluate the expressions of the constants of ``exported`` at the freeze.
+
+    The expressions of the weights alone become constants here rather than at
+    the first evaluation: a deployment that replays the evaluation as a CUDA
+    graph captures the first one it meets under a key, and replays them with
+    it ever after. A model whose charge state a deployment rebuilds keeps
+    evaluating them, since its constants change after the freeze.
+    """
+    if _charge_state_descriptor(data, metadata) is not None:
+        return
+    frozen = _freeze_constant_expressions(exported, device)
+    if frozen:
+        log.info("Evaluated %d expressions of the constants at the freeze", frozen)
+
+
 #: Graph-lower inputs that carry the source-major permutation of the edge axis.
 _SOURCE_CSR_INPUTS = ("source_order", "source_row_ptr")
 
@@ -2585,7 +2957,8 @@ def _trace_and_export_impl(
         if canonical and metadata["canonical_evaluator"] is None:
             raise NotImplementedError(
                 "compact canonical export requires an eligible compressed DPA1 "
-                "or DPA4C energy model, or a graph-lower energy model whose "
+                "or DPA4C energy model, a compressed DP+ZBL energy model, or "
+                "a graph-lower energy model whose "
                 "descriptor evaluates the compact canonical graph, frozen for "
                 "a CUDA device without frame or atomic parameters"
             )
@@ -2851,6 +3224,7 @@ def _trace_and_export_impl(
 
         if target_device.type != "cpu":
             exported = _move_graph_program(exported, target_device, canonical=canonical)
+        _freeze_constants(exported, data, metadata, target_device)
 
         metadata["do_atomic_virial"] = do_atomic_virial
         # The AOTI forward accepts any edge
@@ -3051,6 +3425,7 @@ def _trace_and_export_impl(
         )
 
         exported = move_to_device_pass(exported, target_device)
+    _freeze_constants(exported, data, metadata, target_device)
 
     # 8. Record export-time config in metadata
     metadata["do_atomic_virial"] = do_atomic_virial
@@ -3491,7 +3866,8 @@ def _deserialize_to_file_pt2(
         and charge_state_descriptor is not None
     ):
         lower_configs["cpp.simdlen"] = 1
-    if metadata.get("canonical_evaluator") in ("dpa1", "dpa4c"):
+    fused = metadata.get("canonical_evaluator") in ("dpa1", "dpa4c", "dpa1_zbl")
+    if fused:
         lower_configs["aot_inductor.use_runtime_constant_folding"] = True
     if charge_state_descriptor is not None:
         long_range = _charge_state_long_range(data, metadata)

@@ -507,6 +507,20 @@ static inline void _load_single_op_library(std::string library_name) {
   _load_library_path(dso_path);
 }
 
+static inline void _try_load_single_op_library(std::string library_name) {
+#if defined(_WIN32)
+  std::string dso_path = library_name + ".dll";
+  void* dso_handle = LoadLibrary(dso_path.c_str());
+#else
+  std::string dso_path = "lib" + library_name + ".so";
+  void* dso_handle = dlopen(dso_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (dso_handle == nullptr) {
+    dlerror();
+  }
+#endif
+  (void)dso_handle;
+}
+
 static inline void _load_customized_plugins() {
   // load customized plugins
   const char* env_customized_plugins = std::getenv("DP_PLUGIN_PATH");
@@ -546,6 +560,7 @@ void deepmd::load_op_library(DPBackend backend) {
   } else if (deepmd::DPBackend::PyTorch == backend ||
              deepmd::DPBackend::PyTorchExportable == backend) {
     _load_single_op_library("deepmd_op_pt");
+    _try_load_single_op_library("deepmd_kernels_cuda");
   } else if (deepmd::DPBackend::Paddle == backend) {
     _load_single_op_library("deepmd_op_pd");
   }

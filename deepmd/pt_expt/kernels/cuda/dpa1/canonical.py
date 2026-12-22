@@ -233,6 +233,8 @@ def _cpu_forward(*args: Any) -> tuple[torch.Tensor, ...]:
         *tail[:12],
         True,
         *tail[12:],
+        # The compact canonical operator is lmax = 1 (BasisDim = 4).
+        4,
     )
 
 
