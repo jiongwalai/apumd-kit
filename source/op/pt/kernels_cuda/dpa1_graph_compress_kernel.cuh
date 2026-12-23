@@ -463,6 +463,29 @@ __device__ __forceinline__ TableLocation broadcast_location(TableLocation value,
   return value;
 }
 
+// The C64 concat fold has no strip gate. Only the half-warp leader needs
+// the radial environment for the force derivative. Its virial lanes also
+// need the displacement, while all lanes read the same basis and interval.
+template <bool Backward>
+__device__ __forceinline__ void broadcast_concat_edge(
+    EdgeEnvironment<4>& environment,
+    TableLocation& location,
+    int leader,
+    unsigned mask) {
+  location.index = __shfl_sync(mask, location.index, leader);
+  location.coordinate = __shfl_sync(mask, location.coordinate, leader);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    environment.basis[k] = __shfl_sync(mask, environment.basis[k], leader);
+  }
+  if constexpr (Backward) {
+    location.inverse_step = __shfl_sync(mask, location.inverse_step, leader);
+    environment.x = __shfl_sync(mask, environment.x, leader);
+    environment.y = __shfl_sync(mask, environment.y, leader);
+    environment.z = __shfl_sync(mask, environment.z, leader);
+  }
+}
+
 // Per-graph type slots (P2b.2). The scans that fold the type-pair gate
 // loading read the type bitmap the prologue kernel wrote and map every node
 // type to its slot -- the present types in increasing order, a function of
@@ -998,6 +1021,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
   }
 
   if constexpr (ChannelPolicy<Width>::use_half_warp) {
+    constexpr bool kConcat64 = Concat && Width == 64;
     const int half = lane >> 4;
     const int half_lane = lane & 15;
     const int leader = half * 16;
@@ -1034,18 +1058,21 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
       TableLocation location{};
       if (half_lane == 0) {
         environment = load_environment<BasisDim>(
-            edge, center_type, ntypes, one_side, apumd, rcut, rcut_smooth,
-            protection,
-            inverse_neighbors, edge_vec, edge_index, atype, average,
-            inverse_stddev);
+            edge, center_type, ntypes, one_side, !kConcat64 && apumd, rcut,
+            rcut_smooth, protection, inverse_neighbors, edge_vec, edge_index,
+            atype, average, inverse_stddev);
         location = locate_embedding<Concat>(
             environment.radial, environment.neighbor_type, ntypes,
             environment.pair_index, concat, lower, upper, table_max, stride0,
             stride1);
       }
-      environment =
-          broadcast_environment<BasisDim>(environment, leader, half_mask);
-      location = broadcast_location(location, leader, half_mask);
+      if constexpr (kConcat64) {
+        broadcast_concat_edge<false>(environment, location, leader, half_mask);
+      } else {
+        environment =
+            broadcast_environment<BasisDim>(environment, leader, half_mask);
+        location = broadcast_location(location, leader, half_mask);
+      }
       // The edge's slot is a property of the edge, not of a channel group;
       // reading it through an unrolled select keeps the cached rows in
       // registers (a runtime-indexed array would spill them to local
@@ -1083,12 +1110,11 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         // vanishes and the production (smooth = 0) scan keeps the exact
         // arithmetic of the pre-sentinel kernel.
         const float embedding =
-            smooth
+            !kConcat64 && smooth
                 ? (gate == kExcludedGate
                        ? 0.0f
                        : table_value *
-                             (1.0f +
-                              gate * environment.gate_switch_factor))
+                             (1.0f + gate * environment.gate_switch_factor))
                 : table_value * (1.0f + gate);
 #pragma unroll
         for (int k = 0; k < BasisDim; ++k) {
@@ -1642,6 +1668,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
   const long end = destination_row_ptr[row + 1];
 
   if constexpr (ChannelPolicy<Width>::use_half_warp) {
+    constexpr bool kConcat64 = Concat && Width == 64;
     const int half = lane >> 4;
     const int half_lane = lane & 15;
     const int leader = half * 16;
@@ -1710,18 +1737,21 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
       TableLocation location{};
       if (half_lane == 0) {
         environment = load_environment<BasisDim>(
-            edge, center_type, ntypes, one_side, apumd, rcut, rcut_smooth,
-            protection,
-            inverse_neighbors, edge_vec, edge_index, atype, average,
-            inverse_stddev);
+            edge, center_type, ntypes, one_side, !kConcat64 && apumd, rcut,
+            rcut_smooth, protection, inverse_neighbors, edge_vec, edge_index,
+            atype, average, inverse_stddev);
         location = locate_embedding<Concat>(
             environment.radial, environment.neighbor_type, ntypes,
             environment.pair_index, concat, lower, upper, table_max, stride0,
             stride1);
       }
-      environment =
-          broadcast_environment<BasisDim>(environment, leader, half_mask);
-      location = broadcast_location(location, leader, half_mask);
+      if constexpr (kConcat64) {
+        broadcast_concat_edge<true>(environment, location, leader, half_mask);
+      } else {
+        environment =
+            broadcast_environment<BasisDim>(environment, leader, half_mask);
+        location = broadcast_location(location, leader, half_mask);
+      }
       // The edge's slot, hoisted out of the channel groups and read
       // through an unrolled select so the cached rows stay in registers.
       [[maybe_unused]] const int gate_slot =
@@ -1764,12 +1794,13 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
         // Without the smooth scaling the factors are exactly zero for the
         // sentinel (1 + gate == 0), so the production (smooth = 0) scan
         // keeps the pre-sentinel arithmetic and pays no test.
+        const bool smooth_gate = !kConcat64 && smooth;
         const float effective_gate =
-            smooth ? gate * environment.gate_switch_factor : gate;
-        const bool excluded = smooth && gate == kExcludedGate;
+            smooth_gate ? gate * environment.gate_switch_factor : gate;
+        const bool excluded = smooth_gate && gate == kExcludedGate;
         const float embedding =
             excluded ? 0.0f : table_value.x * (1.0f + effective_gate);
-        if (smooth) {
+        if (smooth_gate) {
           partial_switch =
               fmaf(descriptor_product * table_value.x,
                    excluded ? 0.0f : gate, partial_switch);
@@ -1792,8 +1823,10 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
         }
         partial_radial +=
             __shfl_down_sync(half_mask, partial_radial, offset, 16);
-        partial_switch +=
-            __shfl_down_sync(half_mask, partial_switch, offset, 16);
+        if constexpr (!kConcat64) {
+          partial_switch +=
+              __shfl_down_sync(half_mask, partial_switch, offset, 16);
+        }
       }
       float output_x = 0.0f;
       float output_y = 0.0f;

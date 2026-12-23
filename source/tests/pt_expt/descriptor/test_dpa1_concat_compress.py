@@ -236,7 +236,8 @@ def test_concat_table_count() -> None:
 
 
 @pytest.mark.parametrize(
-    "one_side,width", [(True, 8), (False, 8), (False, 12), (False, 32)]
+    "one_side,width",
+    [(True, 8), (False, 8), (False, 12), (False, 32), (True, 64), (False, 64)],
 )
 def test_canonical_concat_energy_force(
     one_side: bool, width: int, monkeypatch: pytest.MonkeyPatch
@@ -260,6 +261,11 @@ def test_canonical_concat_energy_force(
     ).to(env.DEVICE)
     model = EnergyModel(desc, fit, type_map=["O", "H", "Au"]).to(env.DEVICE).eval()
     xyz, types, nlist = _inputs()
+    if width == 64:
+        # One odd row and one empty row exercise the half-warp tail and
+        # preserve the two active neighbors of the last center.
+        nlist[0, 0, 1] = -1
+        nlist[0, 1] = -1
     atype = types.flatten()
     mapping = torch.arange(3, device=env.DEVICE)[None]
     graph = from_dense_quartet(xyz, nlist, mapping, compact=True, with_csr=True)
