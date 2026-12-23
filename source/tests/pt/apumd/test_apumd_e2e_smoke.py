@@ -9,6 +9,7 @@ device package and its inputs exist. Requires PyTorch and the compiled operators
 from __future__ import annotations
 
 import json
+import zipfile
 from copy import (
     deepcopy,
 )
@@ -38,6 +39,9 @@ from deepmd.pt.model.model import (
 )
 from deepmd.pt.utils.finetune import (
     get_finetune_rules,
+)
+from deepmd.pt.utils.finetune_state import (
+    attach_finetune_state,
 )
 from deepmd.utils.argcheck import (
     normalize,
@@ -254,7 +258,10 @@ def test_direct_trainer_persists_effective_apumd_model(tmp_path, monkeypatch):
     rebuilt.load_state_dict(trainer.model.state_dict())
 
 
-def test_force_finetune_loads_concat_before_migrating_strip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("checkpoint", ["concat.pt", "concat.pt2"])
+def test_force_finetune_loads_concat_before_migrating_strip(
+    tmp_path, monkeypatch, checkpoint
+):
     """Target-only strip parameters must never be loaded into the concat model."""
     monkeypatch.chdir(tmp_path)
     config = normalize(update_deepmd_input(_trainer_input(), warning=False))
@@ -266,11 +273,16 @@ def test_force_finetune_loads_concat_before_migrating_strip(tmp_path, monkeypatc
     original = get_trainer(source)
     concat = original.model.get_descriptor().se_atten.filter_layers.networks[0]
     torch.save({"model": original.wrapper.state_dict()}, "concat.pt")
+    if checkpoint.endswith(".pt2"):
+        # Trainer must read both model metadata and weights from the attachment.
+        with zipfile.ZipFile(checkpoint, "w") as archive:
+            archive.writestr("network/data/aotinductor/model/model.so", b"unused")
+        attach_finetune_state("concat.pt", checkpoint)
     _, links = get_finetune_rules(
-        "concat.pt", config["model"], change_model_params=False
+        checkpoint, config["model"], change_model_params=False
     )
     trainer = get_trainer(
-        config, finetune_model="concat.pt", finetune_links=links, force_load=True
+        config, finetune_model=checkpoint, finetune_links=links, force_load=True
     )
     block = trainer.model.get_descriptor().se_atten
     radial = block.filter_layers.networks[0].layers[0].matrix
