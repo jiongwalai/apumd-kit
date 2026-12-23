@@ -37,7 +37,15 @@ constexpr float kForceGuardLimit = 1073741824.0f;  // 2^30.
 constexpr long long kForceWordLimit = 1LL << 62;
 constexpr int kForceWords = 4;  // x, y, z, guard, per node.
 
+// Concat stores a unit-coordinate polynomial for each (type, interval).
+// A zero interval count selects the original strip table and gate.
+struct ConcatGrid {
+  int intervals = 0;
+  int fine = 0;
+};
+
 struct Arguments {
+  ConcatGrid concat;
   long node_count = 0;
   long edge_count = 0;
   int device = 0;

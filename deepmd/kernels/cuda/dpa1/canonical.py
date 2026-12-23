@@ -112,8 +112,13 @@ def canonical_model_eligible(model: Any) -> bool:
         return False
     if not descriptor.get_geo_compress():
         return False
-    if getattr(descriptor.se_atten, "_apumd_enable", False):
-        se = descriptor.se_atten
+    se = descriptor.se_atten
+    if getattr(se, "tebd_input_mode", None) == "concat":
+        # This is a canonical-only specialization. Do not turn on the
+        # generic CUDA strip op, which requires a radial net and a gate.
+        if not _concat_eligible(descriptor):
+            return False
+    elif getattr(se, "_apumd_enable", False):
         if (
             se.attn_layer != 0
             or se.tebd_input_mode != "strip"
@@ -174,6 +179,41 @@ def canonical_model_eligible(model: Any) -> bool:
     # backward; an operator library without that entry cannot serve the
     # canonical lower and the exporter should fall back to the graph lower.
     return fold_op_available()
+
+
+def _concat_op_available() -> bool:
+    return isinstance(
+        getattr(torch.ops.deepmd, "dpa1_canonical_energy_force_concat", None),
+        torch._ops.OpOverloadPacket,
+    )
+
+
+def _concat_eligible(desc: Any) -> bool:
+    """Require the native per-type or per-pair table and the matching CUDA library."""
+    se = desc.se_atten
+    if not hasattr(desc, "concat_grid") or not _concat_op_available():
+        return False
+    table = desc.compress_data[0]
+    width = int(se.neuron[-1])
+    return (
+        not getattr(se, "_apumd_enable", False)
+        and not getattr(se, "_apumd_force_two_side_strip", False)
+        and not getattr(se, "_apumd_pad_slots", False)
+        and se.attn_layer == 0
+        and se.lmax == 1
+        and se.set_davg_zero
+        and not se.exclude_types
+        and not se.resnet_dt
+        and se.env_protection == 0
+        and not se.env_mat.use_exp_switch
+        and se.mean.dtype == se.stddev.dtype == torch.float32
+        and table.dtype == desc.type_embd_data.dtype == torch.float32
+        and table.ndim == 4
+        and table.shape[0] == (se.ntypes if se.type_one_side else se.ntypes**2)
+        and table.shape[2:] == (6, width)
+        and 0 < int(se.axis_neuron) <= min(16, width)
+        and width <= 256
+    )
 
 
 def _descriptor_type_mode(desc: Any) -> int:
@@ -449,7 +489,9 @@ def _forward_fake(
     )
     node_count = atype.shape[0]
     width = (
-        (table.shape[1] // 16) if table.dtype == torch.uint8 else (table.shape[1] // 6)
+        table.shape[-1]
+        if table.ndim == 4
+        else table.shape[1] // (16 if table.dtype == torch.uint8 else 6)
     )
     output_width = width * axis + (
         type_embedding.shape[1] if concatenate_type_embedding else 0
@@ -994,9 +1036,7 @@ def _cpu_forward(*args: Any) -> tuple[torch.Tensor, ...]:
         destination_row_ptr,
         *tail[:12],
         True,
-        *tail[12:],
-        # The compact canonical operator is lmax = 1 (BasisDim = 4).
-        4,
+        *tail[12:],  # The schema already supplies basis_dim.
     )
 
 
@@ -1042,6 +1082,10 @@ def ensure_registered() -> None:
     torch.library.register_fake("deepmd::dpa1_canonical_energy_force")(
         _energy_force_fake
     )
+    if _concat_op_available():
+        torch.library.register_fake("deepmd::dpa1_canonical_energy_force_concat")(
+            _energy_force_fake
+        )
     if pad_op_available():
         torch.library.register_fake("deepmd::dpa1_canonical_energy_force_pad")(
             _energy_force_fake_pad
@@ -1066,6 +1110,10 @@ def ensure_registered() -> None:
         _cpu_energy_force,
         "CPU",
     )
+    if _concat_op_available():
+        _cpu_library.impl(
+            "dpa1_canonical_energy_force_concat", _cpu_energy_force, "CPU"
+        )
     if pad_op_available():
         _cpu_library.impl(
             "dpa1_canonical_energy_force_pad",
@@ -1122,8 +1170,13 @@ def dpa1_canonical_compress_energy_force(
     )
 
     ensure_registered()
-    ensure_fitting_registered()
-    ensure_force_registered()
+    concat = getattr(desc.se_atten, "tebd_input_mode", None) == "concat"
+    # The concat single op owns fitting and the force fold. Registering
+    # the legacy chain here collides with the graph exporter's fake ops
+    # when both packages are traced in one process.
+    if not concat:
+        ensure_fitting_registered()
+        ensure_force_registered()
     _install_launch_table()
     # P3.8: a source-CSR placeholder (DP_EXP_SKIP_SOURCE_CSR=1) may only
     # serve a chain that never reads the source CSR. An atomic-virial
@@ -1163,9 +1216,23 @@ def dpa1_canonical_compress_energy_force(
         padded_first_fitting_weight,
     )
 
-    compress_data, gate_table, width, ng = padded_compress_tables(desc)
-    # Freeze-time low-rank radial report (P2b.5), once per process.
-    _low_rank_freeze_report(desc)
+    if concat:
+        from deepmd.kernels.cuda.dpa1.graph_compress import _bucket_width
+
+        if not _concat_eligible(desc):
+            raise ValueError("canonical concat requires the fp32 concat CUDA operator")
+        ng = int(se.neuron[-1])
+        width = _bucket_width(ng)
+        # No transpose or coefficient rescaling. The empty gate only
+        # conveys the type count to the common single-operator interface.
+        compress_data = desc.compress_data[0]
+        if width != ng:
+            compress_data = torch.nn.functional.pad(compress_data, (0, width - ng))
+        gate_table = compress_data.new_empty((compress_data.shape[0], 0))
+    else:
+        compress_data, gate_table, width, ng = padded_compress_tables(desc)
+        # Freeze-time low-rank radial report (P2b.5), once per process.
+        _low_rank_freeze_report(desc)
     inverse_stddev = torch.reciprocal(se.stddev[:, 0, :]).contiguous()
     degree_gain = (
         se.adam_degree_gain_raw.to(torch.float32).contiguous()
@@ -1176,8 +1243,14 @@ def dpa1_canonical_compress_energy_force(
         disable_proxy_modes_tracing,
     )
 
-    with disable_proxy_modes_tracing():
-        lower, upper, table_max, stride0, stride1 = compress_table_segments(desc)
+    if concat:
+        fine, stride0, stride1 = desc.concat_grid
+        lower = 0.0
+        upper = fine * stride0
+        table_max = upper + (compress_data.shape[1] - fine) * stride1
+    else:
+        with disable_proxy_modes_tracing():
+            lower, upper, table_max, stride0, stride1 = compress_table_segments(desc)
 
     from deepmd.kernels.cuda.graph_fitting import (
         fitting_operator_arguments,
@@ -1193,10 +1266,11 @@ def dpa1_canonical_compress_energy_force(
         disable_proxy_modes_tracing,
     )
 
-    with disable_proxy_modes_tracing():
-        route = _resolve_force_route(graph, do_atomic_virial)
-    if getattr(se, "_apumd_enable", False):
+    if concat or getattr(se, "_apumd_enable", False):
         route = "fold"
+    else:
+        with disable_proxy_modes_tracing():
+            route = _resolve_force_route(graph, do_atomic_virial)
     # Single fused operator (P1.3): prologue (zeroed fixed-point
     # accumulators) -> compress forward -> fused fitting (energy and
     # cotangent per node tile, the cotangent overwriting the descriptor) ->
@@ -1230,7 +1304,11 @@ def dpa1_canonical_compress_energy_force(
                     *list(network.weights[1:]),
                 ],
             )
-        operator = torch.ops.deepmd.dpa1_canonical_energy_force
+        operator = (
+            torch.ops.deepmd.dpa1_canonical_energy_force_concat
+            if concat
+            else torch.ops.deepmd.dpa1_canonical_energy_force
+        )
         pad_moment: list = []
         if getattr(se, "_apumd_pad_slots", False):
             # The empty neighbor slots of the TF backend: the per-type row
@@ -1257,7 +1335,7 @@ def dpa1_canonical_compress_energy_force(
             gate_table,
             _descriptor_type_mode(desc),
             int(desc.concat_output_tebd),
-            int(se.smooth),
+            0 if concat else int(se.smooth),
             int(se.axis_neuron),
             lower,
             upper,
