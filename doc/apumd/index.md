@@ -134,3 +134,9 @@ parity validates the file format. APU execution, target-GPU accuracy,
 LAMMPS throughput and multi-rank scaling each require a separate run on the
 intended hardware. Validate compressed force errors on representative frames
 before using the archive for molecular dynamics.
+
+```{toctree}
+:maxdepth: 1
+
+concat-pt2
+```
