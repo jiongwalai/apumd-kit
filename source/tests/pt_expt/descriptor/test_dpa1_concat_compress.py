@@ -15,11 +15,17 @@ from torch.fx.experimental.proxy_tensor import (
 from deepmd.dpmodel.utils.neighbor_graph import (
     from_dense_quartet,
 )
+from deepmd.kernels.cuda.dpa1 import (
+    canonical,
+)
 from deepmd.pt_expt.descriptor.concat_table import (
     _table_rows,
 )
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
+)
+from deepmd.pt_expt.fitting import (
+    InvarFitting,
 )
 from deepmd.pt_expt.kernels.triton.dpa1.activation import (
     TRITON_AVAILABLE,
@@ -27,8 +33,15 @@ from deepmd.pt_expt.kernels.triton.dpa1.activation import (
 from deepmd.pt_expt.kernels.triton.dpa1.concat_table import (
     lookup,
 )
+from deepmd.pt_expt.model import (
+    EnergyModel,
+)
 from deepmd.pt_expt.utils import (
     env,
+)
+from deepmd.pt_expt.utils.canonical_graph import (
+    canonical_graph_from_neighbor_graph,
+    canonical_index_bytes,
 )
 
 
@@ -220,6 +233,75 @@ def test_concat_table_count() -> None:
     data["compress"] = single.serialize()["compress"]
     with pytest.raises(ValueError, match="concat"):
         DescrptDPA1.deserialize(data)
+
+
+@pytest.mark.parametrize(
+    "one_side,width", [(True, 8), (False, 8), (False, 12), (False, 32)]
+)
+def test_canonical_concat_energy_force(
+    one_side: bool, width: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check the fused operator against the original network, including padding."""
+    if not canonical.op_available() or not canonical._concat_op_available():
+        pytest.skip("requires the canonical concat extension")
+    monkeypatch.setenv("DP_CUDA_INFER", "0")
+    monkeypatch.setenv("DP_TRITON_INFER", "0")
+    desc = _descriptor(type_one_side=one_side, precision="float32", neuron=[width] * 3)
+    fit = InvarFitting(
+        "energy",
+        3,
+        desc.get_dim_out(),
+        1,
+        mixed_types=True,
+        neuron=[32, 32, 32],
+        precision="float32",
+        resnet_dt=False,
+        seed=2,
+    ).to(env.DEVICE)
+    model = EnergyModel(desc, fit, type_map=["O", "H", "Au"]).to(env.DEVICE).eval()
+    xyz, types, nlist = _inputs()
+    atype = types.flatten()
+    mapping = torch.arange(3, device=env.DEVICE)[None]
+    graph = from_dense_quartet(xyz, nlist, mapping, compact=True, with_csr=True)
+    assert graph.destination_row_ptr is not None
+    assert torch.all(graph.edge_index[1, graph.edge_mask].diff() >= 0)
+    graph = dataclasses.replace(graph, n_local=graph.n_node, destination_sorted=True)
+    compact = canonical_graph_from_neighbor_graph(graph)
+    result = model.forward_common_lower_graph(
+        atype,
+        graph.n_node,
+        graph.n_node,
+        graph.edge_index,
+        graph.edge_vec,
+        graph.edge_mask,
+        graph.destination_order,
+        graph.destination_row_ptr,
+        graph.source_order,
+        graph.source_row_ptr,
+        destination_sorted=True,
+        do_atomic_virial=True,
+    )
+    expected = model._translate_eager_call(result, atype, do_atomic_virial=True)
+    desc.enable_compression(0.8)
+    assert canonical.canonical_model_eligible(model)
+    for atomic in (False, True):
+        actual = model.forward_lower_canonical_graph(
+            atype,
+            compact.n_node,
+            compact.n_local,
+            canonical_index_bytes(compact.source),
+            compact.edge_vec,
+            compact.destination_row_ptr,
+            compact.source_row_ptr,
+            compact.source_order,
+            do_atomic_virial=atomic,
+        )
+        for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
+            if key == "atom_virial" and not atomic:
+                continue
+            torch.testing.assert_close(
+                actual[key], expected[key], rtol=3e-5, atol=3e-5, check_dtype=False
+            )
 
 
 if __name__ == "__main__":

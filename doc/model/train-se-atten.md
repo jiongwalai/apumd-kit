@@ -208,7 +208,15 @@ float32 and float64. Keep `apumd_enable` and `apumd_two_side_strip` false.
 The APUMD-specific strip overrides change the contraction or embedding
 inputs independently of the standard two-sided concat setting.
 
-Set `DP_TRITON_INFER=1` **during export** to fuse table lookup and moment
+For eligible FP32 energy models with a compatible mixed-type fitting net,
+automatic PT2 export selects the compact canonical CUDA operator
+`deepmd::dpa1_canonical_energy_force_concat` when the extension is available.
+It evaluates spline values and derivatives inside the moment and force
+kernels. Rebuild the CUDA library on both the export and inference hosts
+and export again from the uncompressed model to use this path.
+Existing archives keep their original execution graphs. FP64 models and
+installations without that operator retain the graph path, where
+`DP_TRITON_INFER=1` **during export** enables fused lookup and moment
 reduction on a Triton-enabled GPU.
 
 ```bash
