@@ -284,18 +284,36 @@ def test_canonical_concat_energy_force(
     expected = model._translate_eager_call(result, atype, do_atomic_virial=True)
     desc.enable_compression(0.8)
     assert canonical.canonical_model_eligible(model)
+    source = canonical_index_bytes(compact.source)
+    placeholder = atype.new_zeros(2)
     for atomic in (False, True):
         actual = model.forward_lower_canonical_graph(
             atype,
             compact.n_node,
             compact.n_local,
-            canonical_index_bytes(compact.source),
+            source,
             compact.edge_vec,
             compact.destination_row_ptr,
             compact.source_row_ptr,
             compact.source_order,
             do_atomic_virial=atomic,
         )
+        # Without the source CSR, Kokkos may reserve edge storage by
+        # candidate count. Guard rows are outside the destination offsets.
+        # Even a trace with atomic outputs can serve an ordinary MD request.
+        ordinary = model.forward_lower_canonical_graph(
+            atype,
+            compact.n_node,
+            compact.n_local,
+            torch.cat((source, source.new_zeros((2, source.shape[1])))),
+            torch.cat((compact.edge_vec, compact.edge_vec.new_zeros((2, 3)))),
+            compact.destination_row_ptr,
+            placeholder,
+            placeholder.clone(),
+            do_atomic_virial=atomic,
+        )
+        for key in ("atom_energy", "energy", "force", "virial", "mask"):
+            torch.testing.assert_close(ordinary[key], actual[key], rtol=0, atol=0)
         for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
             if key == "atom_virial" and not atomic:
                 continue
