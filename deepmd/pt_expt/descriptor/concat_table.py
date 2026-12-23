@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""One-sided DPA1-L0 concat tables indexed by neighbor and normalized radius."""
+"""DPA1-L0 concat splines by neighbor or ordered (center, neighbor) pair."""
 
 import copy
 import math
@@ -85,7 +85,7 @@ def build_tables(
             "Concat tables require zero means and finite positive standard deviations."
         )
     # The smooth switch is at most one. Cover every center's normalization
-    # with the same grid so that the table index needs only the neighbor.
+    # with the same grid. Two-sided networks also need the center type.
     upper = 1.0 / (float(min_nbor_dist) * float(se.stddev[:, :, 0].min()))
     fine = math.ceil(upper / table_stride_1)
     split = fine * table_stride_1
@@ -101,15 +101,45 @@ def build_tables(
     # Evaluate the small, frozen network in fp64, then cast once per table.
     net = copy.deepcopy(se.embeddings[0]).double()
     embeddings = desc.type_embedding.call()[: se.ntypes].double()
-    table = torch.stack(
-        [_coefficients(net, e, grid).to(se.mean.dtype) for e in embeddings]
-    )
-    if not torch.isfinite(table).all():
+    # Keep the one-sided archive layout. With two embeddings, row c*T+n
+    # evaluates [radial, neighbor, center], in the original MLP input order.
+    # Write in place to avoid retaining a second T**2 set of tables.
+    rows = se.ntypes if se.type_one_side else se.ntypes**2
+    shape = (rows, fine + coarse, 6, se.neuron[-1])
+    if se.mean.is_cuda:
+        free, _ = torch.cuda.mem_get_info(se.mean.device)
+        cached = torch.cuda.memory_reserved(
+            se.mean.device
+        ) - torch.cuda.memory_allocated(se.mean.device)
+        required = math.prod(shape) * se.mean.element_size()
+        if required > free + cached:
+            raise MemoryError(
+                f"Concat coefficients alone require {required / 2**30:.2f} GiB "
+                f"for {rows} tables. Use a larger device or a coarser grid."
+            )
+    table = se.mean.new_empty(shape)
+    finite = torch.ones((), dtype=torch.bool, device=se.mean.device)
+    for row in range(rows):
+        center, neighbor = divmod(row, se.ntypes)
+        e = embeddings[neighbor]
+        if not se.type_one_side:
+            e = torch.cat((e, embeddings[center]))
+        table[row].copy_(_coefficients(net, e, grid))
+        finite.logical_and_(torch.isfinite(table[row]).all())
+    if not finite:
         raise ValueError("Nonfinite coefficient in concat embedding table.")
     info = torch.tensor(
         [fine, table_stride_1, table_stride_2], dtype=torch.float64, device="cpu"
     )
     return table, info
+
+
+def _table_rows(
+    neighbor: torch.Tensor, center: torch.Tensor, ntypes: int
+) -> torch.Tensor:
+    """Mask padding before flattening so type -1 cannot alias another row."""
+    valid = (neighbor >= 0) & (neighbor < ntypes) & (center >= 0) & (center < ntypes)
+    return torch.where(valid, center * ntypes + neighbor, -1)
 
 
 def call_dense(
@@ -123,6 +153,9 @@ def call_dense(
         desc, coord_ext, atype_ext, nlist
     )
     neighbor = torch.gather(atype_ext, 1, indices.reshape(nf, -1)).reshape(-1)
+    if not desc.se_atten.type_one_side:
+        center = atype_ext[:, :nloc, None].expand(-1, -1, nnei).reshape(-1)
+        neighbor = _table_rows(neighbor, center, desc.se_atten.ntypes)
     gg = lookup(ss.reshape(-1), neighbor, desc.compress_data[0], *desc.concat_grid)
     moment = torch.matmul(rr.transpose(1, 2), gg.reshape(nfnl, nnei, ng))
     return _grrg_from_moment(
@@ -139,9 +172,12 @@ def call_graph(
     se = desc.se_atten
     src, dst = graph.edge_index[0], graph.edge_index[1]
     neighbor = atype[src]
+    center = atype[dst]
+    if not se.type_one_side:
+        neighbor = _table_rows(neighbor, center, se.ntypes)
     rr = edge_env_mat(
         graph.edge_vec,
-        atype[dst].clamp_min(0),
+        center.clamp_min(0),
         se.mean[:, 0, :],
         se.stddev[:, 0, :],
         se.rcut,
