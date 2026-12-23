@@ -351,8 +351,8 @@ inline void copy_results(const std::vector<torch::Tensor>& targets,
  * graph on the second consecutive call with the same key -- every buffer
  * address, extent and host value that shapes its launches -- and relaunched
  * as a whole while the device and key stay the same. A new layout first
- * evaluates eagerly. Its next capture can reuse the old graph's private
- * pool on the same device after the old replay has finished.
+ * evaluates eagerly. Independent domains can reuse a private pool across
+ * captures on the same device once the previous replay has finished.
  *
  * The evaluation must be free of host synchronization, and every device
  * tensor it uses beyond the caller's buffers must either be allocated inside
@@ -381,9 +381,13 @@ class GraphReplay {
    * launches of ``evaluate``.
    * @param device Index of the CUDA device.
    * @param evaluate The evaluation, enqueued on the current stream.
+   * @param reuse_pool Keep the previous graph's pool for same-device recapture.
    */
   template <class Evaluate>
-  void run(const Key& key, const int device, Evaluate&& evaluate) {
+  void run(const Key& key,
+           const int device,
+           Evaluate&& evaluate,
+           const bool reuse_pool = true) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
     const bool same_layout = device == device_ && key == key_;
     if (graph_ && same_layout) {
@@ -396,7 +400,7 @@ class GraphReplay {
       // capture always follows an eager evaluation under the same key, which
       // has run every one-time step of the program (such as the folding of
       // its constants) outside the graph.
-      release(device == device_);
+      release(reuse_pool && device == device_);
       key_.clear();
       failed_key_ = false;
       try {
@@ -418,6 +422,7 @@ class GraphReplay {
 #else
     (void)key;
     (void)device;
+    (void)reuse_pool;
     evaluate();
 #endif
   }
@@ -474,7 +479,7 @@ class GraphReplay {
     const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
     c10::cuda::device_synchronize();
     if (!pool_anchor_) {
-      // Free the eager cache before allocating the first private pool.
+      // Free the eager cache before allocating a new private pool.
       c10::cuda::CUDACachingAllocator::emptyCache();
     }
     auto graph = std::make_unique<at::cuda::CUDAGraph>();
@@ -623,7 +628,11 @@ class CanonicalExecution {
            int device,
            Evaluate&& evaluate) {
     key.insert(key.end(), {rows, total, edges, index_width});
-    (domain_ ? domain_graph_ : full_graph_).run(key, device, evaluate);
+    // A full graph may need the same device memory for a larger neighbor
+    // list after recapture. Retire its pool before eager warmup. Independent
+    // domains keep their pool to amortize frequent layout changes.
+    (domain_ ? domain_graph_ : full_graph_)
+        .run(key, device, evaluate, /*reuse_pool=*/domain_);
   }
 
   std::int64_t rows = 0;
