@@ -398,7 +398,7 @@ class DescrptDPA1(DescrptDPA1DP):
         return obj
 
     def _check_concat_compression(self) -> None:
-        """Only one-sided, attention-free descriptors have this table layout."""
+        """Require an attention-free radial network with fixed type features."""
         se = self.se_atten
         # APUMD can override the input width and the moment contraction even
         # when the public descriptor configuration says type_one_side=True.
@@ -410,7 +410,6 @@ class DescrptDPA1(DescrptDPA1DP):
         if (
             self._graph_lower_disabled
             or se.mean.dtype not in (torch.float32, torch.float64)
-            or not se.type_one_side
             or se.attn_layer != 0
             or se.lmax != 1
             or not se.set_davg_zero
@@ -420,7 +419,7 @@ class DescrptDPA1(DescrptDPA1DP):
             or se.env_mat.use_exp_switch
         ):
             raise RuntimeError(
-                "DPA1 concat compression requires the graph lower, type_one_side=True, "
+                "DPA1 concat compression requires the graph lower, "
                 "attn_layer=0, lmax=1, set_davg_zero=True with zero means, no excluded "
                 "pairs, resnet_dt=False, float32 or float64 precision and the "
                 "default environment matrix."
@@ -429,11 +428,11 @@ class DescrptDPA1(DescrptDPA1DP):
     def _store_concat_tables(
         self, table: torch.Tensor, info: torch.Tensor, types: torch.Tensor
     ) -> None:
-        """Store the per-neighbor splines in the DPA1 compression archive slots."""
+        """Store the per-neighbor or ordered-pair splines in the DPA1 compression archive slots."""
         se = self.se_atten
         if (
             table.ndim != 4
-            or table.shape[0] != se.ntypes
+            or table.shape[0] != (se.ntypes if se.type_one_side else se.ntypes**2)
             or table.shape[2:] != (6, se.neuron[-1])
             or info.shape != (3,)
             or types.shape != (se.ntypes + 1, se.tebd_dim)

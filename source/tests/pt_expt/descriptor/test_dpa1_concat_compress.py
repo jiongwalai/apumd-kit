@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""One-sided DPA1 concat compression on dense and graph inputs."""
+"""One- and two-sided DPA1 concat compression on dense and graph inputs."""
 
 import dataclasses
 from typing import (
@@ -14,6 +14,9 @@ from torch.fx.experimental.proxy_tensor import (
 
 from deepmd.dpmodel.utils.neighbor_graph import (
     from_dense_quartet,
+)
+from deepmd.pt_expt.descriptor.concat_table import (
+    _table_rows,
 )
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
@@ -66,13 +69,20 @@ def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 
 @pytest.mark.parametrize("precision,tol", [("float32", 2e-5), ("float64", 1e-8)])
 @pytest.mark.parametrize("activation", ["tanh", "silu"])
+@pytest.mark.parametrize("one_side", [True, False])
 def test_concat_compression(
-    precision: str, tol: float, activation: str, monkeypatch: pytest.MonkeyPatch
+    precision: str,
+    tol: float,
+    activation: str,
+    one_side: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compare values and coordinate derivatives before and after a round trip."""
     monkeypatch.setenv("DP_CUDA_INFER", "0")
     monkeypatch.setenv("DP_TRITON_INFER", "0")
-    desc = _descriptor(precision=precision, activation_function=activation)
+    desc = _descriptor(
+        precision=precision, activation_function=activation, type_one_side=one_side
+    )
     xyz, types, nlist = _inputs()
 
     def evaluate(model: DescrptDPA1, graph: bool) -> tuple[torch.Tensor, ...]:
@@ -96,7 +106,7 @@ def test_concat_compression(
         assert model.graph_edge_dtype() == "float64"
         assert not model._fused_eligible("cuda")  # The strip-only CUDA path.
         assert not model.tebd_compress
-        assert model.compress_data[0].shape[0] == 3
+        assert model.compress_data[0].shape[0] == (3 if one_side else 9)
         assert not model.compress_data[0].requires_grad
         for graph, reference in zip((False, True), expected, strict=True):
             actual = evaluate(model, graph)
@@ -104,11 +114,12 @@ def test_concat_compression(
 
 
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton not installed")
-def test_concat_graph_trace(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("one_side", [True, False])
+def test_concat_graph_trace(one_side: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """The exported forward and force graph must use the actual table kernels."""
     monkeypatch.setenv("DP_TRITON_INFER", "1")
     monkeypatch.setenv("DP_CUDA_INFER", "2")
-    desc = _descriptor()
+    desc = _descriptor(type_one_side=one_side)
     desc.enable_compression(0.8)
     model = DescrptDPA1.deserialize(desc.serialize()).to(env.DEVICE).eval()
     coord, types, nlist = _inputs()
@@ -131,7 +142,6 @@ def test_concat_graph_trace(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     "option",
     [
-        {"type_one_side": False},
         {"attn_layer": 1},
         {"lmax": 2},
         {"set_davg_zero": False},
@@ -167,9 +177,10 @@ def test_apumd_concat_compression(enable: bool, two_side: bool) -> None:
 
 
 @pytest.mark.parametrize("extrapolate", [1, 3])
-def test_concat_knots(extrapolate: int) -> None:
+@pytest.mark.parametrize("one_side", [True, False])
+def test_concat_knots(extrapolate: int, one_side: bool) -> None:
     """Both radial grids must match the original network at shared knots."""
-    desc = _descriptor(precision="float64")
+    desc = _descriptor(precision="float64", type_one_side=one_side)
     desc.enable_compression(0.8, table_extrapolate=extrapolate)
     table = desc.compress_data[0]
     fine, h, coarse = desc.concat_grid
@@ -177,15 +188,38 @@ def test_concat_knots(extrapolate: int) -> None:
     end = split + (table.shape[1] - fine) * coarse
     s = table.new_tensor([0.0, h, split, end, end + h, 0.0], requires_grad=True)
     neighbor = torch.tensor([0, 1, 2, 1, 1, -1], device=s.device)
-    y = lookup(s, neighbor, table, *desc.concat_grid)
-    vector = desc.type_embedding.call()[neighbor[:4]]
-    direct = desc.se_atten.embeddings[0].call(torch.cat([s[:4, None], vector], dim=-1))
+    center = torch.tensor([1, 0, 2, 2, 2, 1], device=s.device)
+    rows = neighbor if one_side else _table_rows(neighbor, center, 3)
+    y = lookup(s, rows, table, *desc.concat_grid)
+    embedding = desc.type_embedding.call()
+    inputs = [s[:4, None], embedding[neighbor[:4]]]
+    if not one_side:
+        inputs.append(embedding[center[:4]])
+    direct = desc.se_atten.embeddings[0].call(torch.cat(inputs, dim=-1))
     torch.testing.assert_close(y[:4], direct, atol=1e-10, rtol=1e-10)
     torch.testing.assert_close(y[4], y[3])
     torch.testing.assert_close(y[5], torch.zeros_like(y[5]))
     (slope,) = torch.autograd.grad(y.sum(), s)
     (expected,) = torch.autograd.grad(direct.sum(), s)
     torch.testing.assert_close(slope, expected, atol=1e-9, rtol=1e-9)
+
+
+def test_concat_pair_order_and_padding() -> None:
+    """Check both ordered pairs and prevent invalid types aliasing valid rows."""
+    neighbor = torch.tensor([1, 0, -1, 3, 1, 0])
+    center = torch.tensor([0, 1, 1, 1, -1, 3])
+    rows = _table_rows(neighbor, center, 3)
+    torch.testing.assert_close(rows, torch.tensor([1, 3, -1, -1, -1, -1]))
+
+
+def test_concat_table_count() -> None:
+    """Reject one-sided coefficients in a two-sided descriptor archive."""
+    single = _descriptor()
+    single.enable_compression(0.8)
+    data = _descriptor(type_one_side=False).serialize()
+    data["compress"] = single.serialize()["compress"]
+    with pytest.raises(ValueError, match="concat"):
+        DescrptDPA1.deserialize(data)
 
 
 if __name__ == "__main__":

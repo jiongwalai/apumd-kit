@@ -4,8 +4,9 @@
 """DPA1-L0 concat tables fused with the graph moment reduction.
 
 The expansion coefficients are in powers of the normalized interval coordinate,
-with one table per neighbor type. The center type is already accounted for in
-the normalized environment matrix. Only that matrix carries a force gradient.
+with one table per neighbor type or ordered (center, neighbor) pair. The
+caller supplies the flattened row index. Only the normalized environment
+matrix carries a force gradient.
 """
 
 from __future__ import (
