@@ -863,6 +863,7 @@ inline void* compact_canonical_stream(const Kokkos::Cuda& space) {
 // protected. Formed through this derived class, they read the plan of any
 // CommKokkos; the class itself is never instantiated.
 struct CompactCanonicalSwapPlan : public CommKokkos {
+  static constexpr auto max_need = &CompactCanonicalSwapPlan::maxneed;
   static constexpr auto swap_count = &CompactCanonicalSwapPlan::nswap;
   static constexpr auto send_count = &CompactCanonicalSwapPlan::sendnum;
   static constexpr auto recv_count = &CompactCanonicalSwapPlan::recvnum;
@@ -897,6 +898,9 @@ class CompactCanonicalGhostFold {
   using Value = std::remove_const_t<typename Buffer::t_dev::value_type>;
 
  public:
+  // Selected once at initialization, consistently across all ranks.
+  bool combine_peer_forces = false;
+
   // Fold ``rows``, ``width`` values for every local and ghost atom in atom
   // order on the host. Afterwards the rows of the local atoms hold their
   // folded values.
@@ -994,8 +998,33 @@ class CompactCanonicalGhostFold {
     const int* recvproc = kokkos_comm->*Plan::recv_rank;
     const int* firstrecv = kokkos_comm->*Plan::first_recv;
     auto& sendlists = kokkos_comm->*Plan::send_lists;
+    // In a one-layer brick plan, swaps 2*d and 2*d+1 draw from the
+    // same pre-axis list. Neither reads the ghosts created by its sibling.
+    // A later axis can refer to those ghosts: never combine across axes.
+    const auto& layers = kokkos_comm->*Plan::max_need;
+    const bool combine = combine_peer_forces && !folds_rows() && size == 3 &&
+                         nswap == 6 && layers[0] == 1 && layers[1] == 1 &&
+                         layers[2] == 1;
+    bool merged[6] = {};
     int capacity = 0;
     for (int iswap = 0; iswap < nswap; ++iswap) {
+      if (combine && iswap % 2 == 1) {
+        const int peer = sendproc[iswap];
+        const int prev = iswap - 1;
+        // The counts are transposed at the peer, so both ranks use the
+        // original two messages if either combined count exceeds MPI int.
+        if (peer != comm->me && peer == recvproc[iswap] &&
+            peer == sendproc[prev] && peer == recvproc[prev] &&
+            recvnum[iswap] <=
+                std::numeric_limits<int>::max() / 3 - recvnum[prev] &&
+            sendnum[iswap] <=
+                std::numeric_limits<int>::max() / 3 - sendnum[prev]) {
+          merged[iswap] = true;
+          capacity =
+              std::max(capacity, 3 * std::max(sendnum[iswap] + sendnum[prev],
+                                              recvnum[iswap] + recvnum[prev]));
+        }
+      }
       capacity =
           std::max(capacity, size * std::max(sendnum[iswap], recvnum[iswap]));
     }
@@ -1006,6 +1035,42 @@ class CompactCanonicalGhostFold {
     auto d_send = send.template view<DeviceType>();
     auto d_recv = recv.template view<DeviceType>();
     for (int iswap = nswap - 1; iswap >= 0; --iswap) {
+      if (combine && merged[iswap]) {
+        // Both peers pack and unpack odd, then even. Keep the two device
+        // additions ordered, even for atoms present on both send lists.
+        const int peer = sendproc[iswap];
+        const int ns = 3 * (recvnum[iswap] + recvnum[iswap - 1]);
+        const int nr = 3 * (sendnum[iswap] + sendnum[iswap - 1]);
+        int offset = 0;
+        for (int k = iswap; k >= iswap - 1; --k) {
+          if (recvnum[k] == 0) continue;
+          Buffer slice(send, std::make_pair(offset, offset + 3 * recvnum[k]));
+          pair->pack_reverse_comm_kokkos(recvnum[k], firstrecv[k], slice);
+          offset += 3 * recvnum[k];
+        }
+        if (ns) {
+          Kokkos::deep_copy(Kokkos::subview(h_send, std::make_pair(0, ns)),
+                            Kokkos::subview(d_send, std::make_pair(0, ns)));
+        }
+        if (ns || nr) {
+          MPI_Sendrecv(h_send.data(), ns, type, peer, 0, h_recv.data(), nr,
+                       type, peer, 0, world, MPI_STATUS_IGNORE);
+        }
+        if (nr) {
+          Kokkos::deep_copy(Kokkos::subview(d_recv, std::make_pair(0, nr)),
+                            Kokkos::subview(h_recv, std::make_pair(0, nr)));
+        }
+        offset = 0;
+        for (int k = iswap; k >= iswap - 1; --k) {
+          if (sendnum[k] == 0) continue;
+          Buffer slice(recv, std::make_pair(offset, offset + 3 * sendnum[k]));
+          auto list = Kokkos::subview(sendlists, k, Kokkos::ALL);
+          pair->unpack_reverse_comm_kokkos(sendnum[k], list, slice);
+          offset += 3 * sendnum[k];
+        }
+        --iswap;
+        continue;
+      }
       const int nsend = pair->pack_reverse_comm_kokkos(recvnum[iswap],
                                                        firstrecv[iswap], send);
       auto sendlist = Kokkos::subview(sendlists, iswap, Kokkos::ALL);
