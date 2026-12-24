@@ -181,3 +181,57 @@ from fresh processes. Report a reproducible capacity bracket by giving
 the largest size that passed twice and the first observed failure,
 including its cause. A completed short run alone cannot establish
 long-term MD stability.
+
+## Use the V100 inference path
+
+Rebuild the CUDA extension for SM70. Build the fitting and canonical
+translation units together and install the complete
+`libdeepmd_kernels_cuda.so`. Rebuild LAMMPS with the same DeePMD source
+tree and Kokkos to include the optional guard. An existing canonical
+concat PT2 that already omits unused source CSR inputs needs no new
+weights or export.
+
+The packed lookup runs on the SM70 compilation target for aligned
+64-channel concat tables with one warp per row. The backward pass batches
+up to 32 edges per warp and keeps the fixed-point source attribution.
+Other targets and unsupported layouts retain their original dispatch.
+The layered FP32 fitting path reuses tanh derivatives on a Volta 7.0
+device for a 256-component descriptor plus eight type features, three
+256-wide layers and a node tile of at least 8192. It still computes the
+energy from the full input. It skips only type-feature derivatives that
+do not contribute to coordinate forces. The fitting optimization can
+also serve a strip model with that shape.
+
+## Check temperature and peak force on the device
+
+For dynamics with the built-in Kokkos package, define the monitored
+group and its temperature compute before the guard. For example, for
+an O, H, Au system in metal units the following commands check the
+water every five steps.
+
+```text
+group water type 1 2
+compute Twater water temp/kk
+fix protect water apumd/guard/kk 5 Twater 1500 150 error hard
+```
+
+Use this in place of a halt condition that checks the same two limits.
+Keep the integrator, neighbor settings, thermo outputs and any other
+safety checks unchanged. The guard compares the group temperature in K
+and maximum Euclidean force norm in eV/angstrom with the given limits.
+It uses owned atoms and an MPI maximum. Exceeding either limit or
+encountering a non-finite value triggers the guard. An exact match to
+a finite limit is allowed. The compute must be a `temp/kk` compute on
+the same group. The interval must be a positive integer.
+
+Use `error hard` for an error exit or `error soft` to request a timeout.
+For a soft stop, inspect the log and check the number of completed steps
+even if the process exits successfully. Keep `fix halt` for arbitrary
+expressions and minimization. The optional guard applies to dynamics.
+
+To exercise the guard separately, point `DP_APUMD_LMP` at the rebuilt
+executable and run the test on one idle GPU.
+
+```bash
+DP_APUMD_LMP="$DP_ROOT/bin/lmp" python -m pytest -q source/lmp/tests/test_apumd_guard_kokkos.py
+```
