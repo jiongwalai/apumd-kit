@@ -533,3 +533,39 @@ export DP_APUMD_LOCAL_IMAGES=1 DP_APUMD_NPT_REDUCE=1
 For the 241,944 and 483,888 atom tests we used TCP eager and max send
 thresholds of 1048576 and 2097152 bytes. Benchmark the actual transport
 and compare against a single-rank reference before production.
+
+### Two-node V100 measurements
+
+The [timing windows](kokkos-two-rank.csv) cover a 30,243-atom B–C
+cell and replicas. Each rank used one V100-SXM2 (16 GB) on its own node.
+We ran a compressed FP32 DPA1-L0 PT2 model with LAMMPS 4 Jul 2026,
+Open MPI 4.1.2 over TCP and GPU-aware MPI disabled. The isotropic NPT
+run used 3000 K, 1 bar, a 1 fs step, damping times of 0.1 and 1 ps,
+and a 1 Å skin with neighbor checks every step. Use the launch settings
+above for two ranks and Newton on with half lists for one rank.
+
+Each CSV row is one launch. Discard the warmup and take the median of
+all three loop times per step pooled across launches of the same test,
+build, atom count and rank count. The 30,243-atom tests used two launches
+per setting and 300 warmup steps followed by three 500-step windows.
+The reference is the single-rank executable used before the Newton fix.
+
+| Test (ms/step)                          |           apu |           dev |
+| --------------------------------------- | ------------: | ------------: |
+| Periodic images off → on                | 4.180 → 3.892 | 4.180 → 3.807 |
+| Images and NPT reduction off → on       | 4.096 → 3.709 | 4.097 → 3.798 |
+| One → two ranks, thermo every 100 steps | 4.787 → 3.799 | 4.794 → 3.719 |
+
+The `images` and `combined` trials used two ranks, with peer folding,
+forward exchange and TCP thresholds held fixed. The first trial preceded
+the NPT patch. Both trials printed thermodynamics every 500 steps.
+The separate `cadence` trial used both options on two ranks. Its two-rank
+cost was 125.63 and 122.96 ns per step per atom, respectively. Network
+load varies between trials. Compare settings within each trial.
+
+For `scale`, use 2 × 2 × 2 replicas on one and two ranks. The measured
+241,944-atom speedups were 1.63× (apu) and 1.69× (dev). With 4 × 2 × 2
+replicas on two ranks the weak scaling efficiencies were 88.0% and
+89.4%, computed as the one-rank time divided by the two-rank time at
+equal atoms per rank. Both `single` builds also completed four 20-step
+windows with 4 × 3 × 3 replicas (1,088,748 atoms) on one GPU.
