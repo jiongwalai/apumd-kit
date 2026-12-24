@@ -342,15 +342,46 @@ __device__ __forceinline__ float2 evaluate_concat(const float* table,
   return make_float2(value, slope * loc.inverse_step);
 }
 
+// The packed table contains channels lane + 16*i in the i-th
+// component. Retain the scalar Horner and gradient reduction orders.
+// The caller zero-initializes the results for excluded neighbors.
+__device__ __forceinline__ void evaluate_interleaved_concat(
+    const float* packed,
+    const TableLocation& loc,
+    int half_lane,
+    float2 (&values)[4]) {
+  if (loc.index < 0) {
+    return;
+  }
+  const float4* p = reinterpret_cast<const float4*>(packed) +
+                    static_cast<long>(loc.index) * 6 * 16 + half_lane;
+  const float4 first = __ldg(p + 5 * 16);
+  float value[4] = {first.x, first.y, first.z, first.w};
+  float deriv[4] = {};
+#pragma unroll
+  for (int j = 4; j >= 0; --j) {
+    const float4 coeff = __ldg(p + j * 16);
+    const float a[4] = {coeff.x, coeff.y, coeff.z, coeff.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      deriv[i] = fmaf(deriv[i], loc.coordinate, value[i]);
+      value[i] = fmaf(value[i], loc.coordinate, a[i]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    values[i] = make_float2(value[i], deriv[i] * loc.inverse_step);
+  }
+}
+
 // A C64 row consists of six groups of sixteen aligned float4 words.
-// Half-warp lane 4*q+r owns channels 16*r+4*q+j during the scan so that
+// For native tables lane 4*q+r owns channels 16*r+4*q+j so that
 // each group of four lanes needs just one register transpose per row.
 __device__ __forceinline__ float4 evaluate_concat64_forward(
-    const float* table, const TableLocation& loc, int half_lane) {
+    const float* table, const TableLocation& loc, int word) {
   if (loc.index < 0) {
     return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
-  const int word = (half_lane & 3) * 4 + (half_lane >> 2);
   const float4* p = reinterpret_cast<const float4*>(table) +
                     static_cast<long>(loc.index) * 6 * 16 + word;
   float4 value = __ldg(p + 5 * 16);
@@ -1099,11 +1130,18 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
     }
     // Read four adjacent channels per lane. Input views with a nonzero
     // storage offset can be contiguous yet not float4-aligned.
+    // When a concat table has a second layout, the otherwise unused
+    // gate pointer carries that layout on both passes.
+    const bool interleaved = kConcat64 && gate_table != nullptr;
     const bool packed =
         kVoltaBatch && kConcat64 && RowSplit == 1 &&
-        reinterpret_cast<std::uintptr_t>(table) % alignof(float4) == 0;
+        (interleaved ||
+         reinterpret_cast<std::uintptr_t>(table) % alignof(float4) == 0);
     if constexpr (kVoltaBatch && kConcat64 && RowSplit == 1) {
       if (packed) {
+        const float* coefficients = interleaved ? gate_table : table;
+        const int word =
+            interleaved ? half_lane : (half_lane & 3) * 4 + (half_lane >> 2);
         for (long tile = begin; tile < end; tile += 32) {
           const long edge = tile + 2 * half_lane + half;
           EdgeEnvironment<4> local{};
@@ -1127,7 +1165,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
             EdgeEnvironment<4> env = local;
             TableLocation loc = interval;
             broadcast_concat_edge<false>(env, loc, leader + slot, half_mask);
-            const float4 v = evaluate_concat64_forward(table, loc, half_lane);
+            const float4 v = evaluate_concat64_forward(coefficients, loc, word);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
               const float b = env.basis[k];
@@ -1138,15 +1176,18 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
             }
           }
         }
-        // Exchange channel bits with register bits once per row, before
-        // the common half-warp merge and Gram epilogue.
+        // Interleaved words already hold all four outputs in lane order.
+        if (!interleaved) {
+          // Exchange channel bits with register bits once per row, before
+          // the common half-warp merge and Gram epilogue.
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          auto& a = accumulator[k];
-          transpose_concat_pair<1>(a[0], a[1], lane);
-          transpose_concat_pair<1>(a[2], a[3], lane);
-          transpose_concat_pair<2>(a[0], a[2], lane);
-          transpose_concat_pair<2>(a[1], a[3], lane);
+          for (int k = 0; k < 4; ++k) {
+            auto& a = accumulator[k];
+            transpose_concat_pair<1>(a[0], a[1], lane);
+            transpose_concat_pair<1>(a[2], a[3], lane);
+            transpose_concat_pair<2>(a[0], a[2], lane);
+            transpose_concat_pair<2>(a[1], a[3], lane);
+          }
         }
       }
     }
@@ -1842,10 +1883,19 @@ __launch_bounds__(kThreads, (kVoltaBatchFold<Concat, Width, FoldForce, RowSplit>
               __shfl_sync(half_mask, interval.inverse_step, owner);
           float partial[4] = {};
           float slope = 0.0f;
+          float2 values[4] = {};
+          if (gate_table != nullptr) {
+            evaluate_interleaved_concat(gate_table, loc, half_lane, values);
+          } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              values[i] =
+                  evaluate_concat<true>(table, loc, i * 16 + half_lane, 64);
+            }
+          }
 #pragma unroll
           for (int group = 0; group < 4; ++group) {
-            const float2 value =
-                evaluate_concat<true>(table, loc, group * 16 + half_lane, 64);
+            const float2 value = values[group];
             float product = 0.0f;
 #pragma unroll
             for (int k = 0; k < 4; ++k) {

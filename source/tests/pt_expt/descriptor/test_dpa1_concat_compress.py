@@ -424,10 +424,16 @@ def test_canonical_fitting_tiles(
             do_atomic_virial=True,
         )
 
+    # Compare both settings on the same graph, including the last
+    # one-node tile whose neighbors span a tile boundary.
+    monkeypatch.setenv("DP_DPA1_CONCAT_PACK", "0")
     expected = evaluate(4096)
+    same_tile = evaluate(8192)
+    monkeypatch.setenv("DP_DPA1_CONCAT_PACK", "1")
     actual = evaluate(8192)
     assert torch.count_nonzero(expected["force"])
     for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
+        torch.testing.assert_close(actual[key], same_tile[key], rtol=0, atol=0)
         torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
 
 
