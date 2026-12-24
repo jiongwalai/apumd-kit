@@ -251,6 +251,23 @@ For a soft stop, inspect the log and check the number of completed steps
 even if the process exits successfully. Keep `fix halt` for arbitrary
 expressions and minimization. The optional guard applies to dynamics.
 
+The guard exposes the current group peak as a global intensive scalar.
+To also use it in thermo output, place the output commands after the
+fix definition. For the example above, keep the same fields and interval
+as the corresponding host reduction.
+
+```text
+thermo 5
+thermo_style custom step pe temp c_Twater f_protect
+thermo_modify flush yes lost error format float %.16g colname -1 c_Fpeak
+```
+
+Here `protect` is the fix ID. The scalar reads the current forces, even
+at step zero and on steps between guard checks. Each query performs
+an MPI maximum. Keep any separate atom ID reduction if the hottest atom
+is needed. The guard maps a non-finite force norm to infinity and uses
+the same empty-group sentinel as `compute reduce max`.
+
 To exercise the guard separately, point `DP_APUMD_LMP` at the rebuilt
 executable and run the test on one idle GPU.
 
