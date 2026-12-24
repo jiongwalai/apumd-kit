@@ -64,6 +64,18 @@ using deepmd::dpa1_compress_tuning::workload_size_class;
 constexpr int kThreads = 256;
 constexpr int kWarpSize = 32;
 
+// The batched fold and its register budget have only been tuned for SM70.
+// Keep the original scan and launch bounds on every other target.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+constexpr bool kVoltaBatch = true;
+#else
+constexpr bool kVoltaBatch = false;
+#endif
+
+template <bool Concat, int Width, bool FoldForce, int RowSplit>
+constexpr bool kVoltaBatchFold =
+    kVoltaBatch && Concat && Width == 64 && FoldForce && RowSplit == 1;
+
 // The gate value whose row marks an excluded type pair (P3.3): the
 // freeze writes exactly -1 into every channel of an excluded pair's
 // gate row, and every scan treats the pair's embedding (and each
@@ -328,6 +340,44 @@ __device__ __forceinline__ float2 evaluate_concat(const float* table,
     value = fmaf(value, loc.coordinate, __ldg(p + j * width));
   }
   return make_float2(value, slope * loc.inverse_step);
+}
+
+// A C64 row consists of six groups of sixteen aligned float4 words.
+// Half-warp lane 4*q+r owns channels 16*r+4*q+j during the scan so that
+// each group of four lanes needs just one register transpose per row.
+__device__ __forceinline__ float4 evaluate_concat64_forward(
+    const float* table, const TableLocation& loc, int half_lane) {
+  if (loc.index < 0) {
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  const int word = (half_lane & 3) * 4 + (half_lane >> 2);
+  const float4* p = reinterpret_cast<const float4*>(table) +
+                    static_cast<long>(loc.index) * 6 * 16 + word;
+  float4 value = __ldg(p + 5 * 16);
+#pragma unroll
+  for (int j = 4; j >= 0; --j) {
+    const float4 c = __ldg(p + j * 16);
+    value.x = fmaf(value.x, loc.coordinate, c.x);
+    value.y = fmaf(value.y, loc.coordinate, c.y);
+    value.z = fmaf(value.z, loc.coordinate, c.z);
+    value.w = fmaf(value.w, loc.coordinate, c.w);
+  }
+  return value;
+}
+
+// Exchange one bit of the register index with the matching lane bit.
+// Only the register whose bit differs from the lane needs to move.
+template <int Bit>
+__device__ __forceinline__ void transpose_concat_pair(float& low,
+                                                      float& high,
+                                                      int lane) {
+  const bool upper = (lane & Bit) != 0;
+  const float peer = __shfl_xor_sync(0xffffffffu, upper ? low : high, Bit);
+  if (upper) {
+    low = peer;
+  } else {
+    high = peer;
+  }
 }
 
 template <int BasisDim>
@@ -1047,8 +1097,61 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         }
       }
     }
-    for (long position = begin + 2 * split + half; position < end;
-         position += 2 * RowSplit) {
+    // Read four adjacent channels per lane. Input views with a nonzero
+    // storage offset can be contiguous yet not float4-aligned.
+    const bool packed =
+        kVoltaBatch && kConcat64 && RowSplit == 1 &&
+        reinterpret_cast<std::uintptr_t>(table) % alignof(float4) == 0;
+    if constexpr (kVoltaBatch && kConcat64 && RowSplit == 1) {
+      if (packed) {
+        for (long tile = begin; tile < end; tile += 32) {
+          const long edge = tile + 2 * half_lane + half;
+          EdgeEnvironment<4> local{};
+          TableLocation interval{};
+          if (edge < end) {
+            local = load_environment<4>(edge, center_type, ntypes, one_side,
+                                        false, rcut, rcut_smooth, protection,
+                                        inverse_neighbors, edge_vec, edge_index,
+                                        atype, average, inverse_stddev);
+            interval = locate_embedding<true>(
+                local.radial, local.neighbor_type, ntypes, local.pair_index,
+                concat, lower, upper, table_max, stride0, stride1);
+          }
+          // The even and odd halves keep their original edge order.
+          const long remaining = end - tile;
+          const int count = remaining >= 32
+                                ? 16
+                                : (static_cast<int>(remaining) + 1 - half) / 2;
+#pragma unroll 1
+          for (int slot = 0; slot < count; ++slot) {
+            EdgeEnvironment<4> env = local;
+            TableLocation loc = interval;
+            broadcast_concat_edge<false>(env, loc, leader + slot, half_mask);
+            const float4 v = evaluate_concat64_forward(table, loc, half_lane);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float b = env.basis[k];
+              accumulator[k][0] = fmaf(b, v.x, accumulator[k][0]);
+              accumulator[k][1] = fmaf(b, v.y, accumulator[k][1]);
+              accumulator[k][2] = fmaf(b, v.z, accumulator[k][2]);
+              accumulator[k][3] = fmaf(b, v.w, accumulator[k][3]);
+            }
+          }
+        }
+        // Exchange channel bits with register bits once per row, before
+        // the common half-warp merge and Gram epilogue.
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          auto& a = accumulator[k];
+          transpose_concat_pair<1>(a[0], a[1], lane);
+          transpose_concat_pair<1>(a[2], a[3], lane);
+          transpose_concat_pair<2>(a[0], a[2], lane);
+          transpose_concat_pair<2>(a[1], a[3], lane);
+        }
+      }
+    }
+    for (long position = packed ? end : begin + 2 * split + half;
+         position < end; position += 2 * RowSplit) {
       const long edge =
           edge_at_csr_position<Canonical>(position, destination_order);
       if (!edge_is_active<Masked>(edge, edge_mask)) {
@@ -1459,8 +1562,11 @@ template <int Width,
           int GateSlots = 0,
           bool SmallTable = false,
           bool Concat = false>
+// The batched C64 contraction keeps an environment per lane. Its
+// occupancy variant targets three blocks so the table reads can stay
+// in registers on Volta. The other launch families keep their policy.
 __global__
-__launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
+__launch_bounds__(kThreads, (kVoltaBatchFold<Concat, Width, FoldForce, RowSplit> && MinimumBlocks == 4 ? 3 : MinimumBlocks)) void compressed_backward_kernel(
     long node_count,
     long edge_count,
     int ntypes,
@@ -1701,6 +1807,140 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
     // keep the block's barriers whole; its edge work must not run, or the
     // fold's source atomics would count that row's edges a second time.
     const long scan_end = row_active ? end : begin;
+    if constexpr (kVoltaBatchFold<Concat, Width, FoldForce, RowSplit>) {
+      // Stage 32 edges entirely in the warp. Each lane prepares one edge
+      // and folds its force and virial once the half-warp has contracted
+      // that edge's 64 channels. Only the channel contraction runs in the
+      // inner loop. The halves visit alternating edges to balance a tail.
+      for (long tile = begin; tile < scan_end; tile += 32) {
+        const long edge = tile + 2 * half_lane + half;
+        EdgeEnvironment<4> local{};
+        TableLocation interval{};
+        if (edge < scan_end) {
+          local = load_environment<4>(edge, center_type, ntypes, one_side,
+                                      false, rcut, rcut_smooth, protection,
+                                      inverse_neighbors, edge_vec, edge_index,
+                                      atype, average, inverse_stddev);
+          interval = locate_embedding<true>(
+              local.radial, local.neighbor_type, ntypes, local.pair_index,
+              concat, lower, upper, table_max, stride0, stride1);
+        }
+        float basis[4] = {};
+        float radial = 0.0f;
+        // All lanes in this half participate up to its last valid owner.
+        // In particular, a padding lane must still process its channels.
+        const long remaining = scan_end - tile;
+        const int count =
+            remaining >= 32 ? 16 : (static_cast<int>(remaining) + 1 - half) / 2;
+#pragma unroll 1
+        for (int slot = 0; slot < count; ++slot) {
+          const int owner = leader + slot;
+          EdgeEnvironment<4> env = local;
+          TableLocation loc = interval;
+          broadcast_concat_edge<false>(env, loc, owner, half_mask);
+          loc.inverse_step =
+              __shfl_sync(half_mask, interval.inverse_step, owner);
+          float partial[4] = {};
+          float slope = 0.0f;
+#pragma unroll
+          for (int group = 0; group < 4; ++group) {
+            const float2 value =
+                evaluate_concat<true>(table, loc, group * 16 + half_lane, 64);
+            float product = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float adj = edge_moment_gradient[k][group];
+              product = fmaf(env.basis[k], adj, product);
+              partial[k] = fmaf(value.x, adj, partial[k]);
+            }
+            slope = fmaf(product, value.y, slope);
+          }
+          // XOR makes the original 8,4,2,1 addition tree available to
+          // every owner, without broadcasting five results from lane 0.
+#pragma unroll
+          for (int offset = 8; offset > 0; offset >>= 1) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              partial[k] += __shfl_xor_sync(half_mask, partial[k], offset, 16);
+            }
+            slope += __shfl_xor_sync(half_mask, slope, offset, 16);
+          }
+          if (half_lane == slot) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              basis[k] = partial[k];
+            }
+            radial = slope;
+          }
+        }
+        // Reduce this tile before advancing. Keeping three 64-bit sums
+        // live across the spline loop would occupy six registers per lane.
+        unsigned long long word[3] = {};
+        if (edge < scan_end) {
+          const long source = static_cast<long>(edge_index[edge]);
+          float g[3];
+          edge_gradient_components<4>(
+              local, basis, radial, 0.0f, inverse_neighbors, inverse_stddev0,
+              inverse_stddev1, inverse_stddev2, inverse_stddev3, rcut,
+              rcut_smooth, protection, g[0], g[1], g[2]);
+          // Keep the source-node attribution, range guards and fixed-point
+          // quantization of fold_edge_force. Accumulate destination words
+          // modulo 2^64, just like the unsigned source atomics.
+          bool guarded = false;
+#pragma unroll
+          for (int i = 0; i < 3; ++i) {
+            word[i] = force_fixed_word(g[i], guarded);
+          }
+          if (guarded) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(
+                          force_fixed + global_node * kForceWords + 3),
+                      1ULL);
+          } else {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+              atomicAdd(reinterpret_cast<unsigned long long*>(
+                            force_fixed + source * kForceWords + i),
+                        0ULL - word[i]);
+            }
+          }
+          const float r[3] = {local.x, local.y, local.z};
+          // Invalid terms already convert to zero. Combine the guard
+          // increments, keeping the exact counter and source allocation.
+          unsigned int failures = 0;
+#pragma unroll
+          for (int i = 0; i < 9; ++i) {
+            bool invalid = false;
+            const long long component =
+                force_fixed_word(-g[i / 3] * r[i % 3], invalid);
+            failures += invalid;
+            atomicAdd(reinterpret_cast<unsigned long long*>(node_virial_fixed +
+                                                            source * 9 + i),
+                      static_cast<unsigned long long>(component));
+          }
+          if (failures) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(
+                          force_fixed + source * kForceWords + 3),
+                      static_cast<unsigned long long>(failures));
+          }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+          for (int i = 0; i < 3; ++i) {
+            word[i] += __shfl_down_sync(kWarpMask, word[i], offset);
+          }
+        }
+        if (lane == 0) {
+#pragma unroll
+          for (int i = 0; i < 3; ++i) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(
+                          force_fixed + global_node * kForceWords + i),
+                      word[i]);
+          }
+        }
+      }
+      return;
+    }
     // Gate rows of the present types, cached once per row (P2b.2): the
     // backward reads the gate twice per edge (the embedding and the smooth
     // switch's partial), both served from the register copy.
