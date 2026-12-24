@@ -496,11 +496,17 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   // force assembly of an artifact that groups edges by source.
   const bool source_csr = canonical_source_csr || cvflag_atom;
   int model_rows = 0;
+  // Reuse periodic image rows only for independent short-range domains
+  // with the public peer-fold prerequisites (including Newton off).
+  const char* flag = ghost_fold.combine_peer_forces
+                         ? std::getenv("DP_APUMD_LOCAL_IMAGES")
+                         : nullptr;
+  const bool local_images = flag && std::strcmp(flag, "1") == 0;
   if (canonical_graph) {
     // Keep the exact node extent for source-attributed atomic virials.
-    model_rows =
-        compact_graph.build(list, cutoff, dist_unit_cvt_factor, source_csr,
-                            multi_rank && !canonical_halo && !long_range);
+    model_rows = compact_graph.build(
+        list, cutoff, dist_unit_cvt_factor, source_csr,
+        multi_rank && !canonical_halo && !long_range, local_images);
   } else {
     nedge = build_edges_device();
     model_rows = compact_graph.nnode_model;
@@ -725,7 +731,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
       });
   atomKK->modified(execution_space, F_MASK);
   if (fold_forces) {
-    ghost_fold.fold(comm, world, this, 3);
+    ghost_fold.fold(comm, world, this, 3, local_images && nnode_m < nall);
     if (reverse_used_host) {
       atomKK->sync(execution_space, F_MASK);
     }

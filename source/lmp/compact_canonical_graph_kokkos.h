@@ -974,7 +974,11 @@ class CompactCanonicalGhostFold {
   }
 
   template <class PairKokkos>
-  void fold(Comm* comm, MPI_Comm world, PairKokkos* pair, const int size) {
+  void fold(Comm* comm,
+            MPI_Comm world,
+            PairKokkos* pair,
+            const int size,
+            bool images_folded = false) {
     // The condition under which CommKokkos::reverse_comm(Pair*) takes its
     // host path for a pair whose reverse communication runs on the device;
     // LAMMPS names the flag "classic" before its 10Sep2025 release.
@@ -1035,6 +1039,11 @@ class CompactCanonicalGhostFold {
     auto d_send = send.template view<DeviceType>();
     auto d_recv = recv.template view<DeviceType>();
     for (int iswap = nswap - 1; iswap >= 0; --iswap) {
+      // Only the packed force exchange can omit self swaps. Per-atom
+      // tallies and model-deviation rows retain their own reverse plan.
+      if (images_folded && iswap >= 2) {
+        continue;
+      }
       if (combine && merged[iswap]) {
         // Both peers pack and unpack odd, then even. Keep the two device
         // additions ordered, even for atoms present on both send lists.
@@ -1272,7 +1281,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   // list is rebuilt or the atom count outgrows the maps. A pair style that
   // builds its own graph over the same node set calls this directly; build()
   // calls it for the compact canonical graph.
-  void refresh_nodes() {
+  void refresh_nodes(bool local_images = false) {
     const int nlocal = atom->nlocal;
     const int nall = atom->nlocal + atom->nghost;
 
@@ -1329,6 +1338,41 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       for (int j = 0; j < nall; ++j) {
         const int owner = (j < nlocal) ? j : atom->map(atom->tag[j]);
         h_candidate_to_model(j) = owner < 0 ? -1 : h_loc2model(owner);
+      }
+    }
+    // In a 2x1x1 brick, only X introduces remote atoms. Resolve the
+    // Y and Z images in forward order so a corner uses its parent node.
+    // Edges keep the coordinates of the actual periodic image.
+    if (local_images && extended_nodes && !has_null_types) {
+      using Plan = CompactCanonicalSwapPlan;
+      auto* c = dynamic_cast<CommKokkos*>(comm);
+      if (c && c->nprocs == 2 && c->procgrid[0] == 2 &&
+          (c->*Plan::swap_count) == 6 && (c->*Plan::max_need)[0] == 1 &&
+          (c->*Plan::max_need)[1] == 1 && (c->*Plan::max_need)[2] == 1) {
+        const auto first = c->*Plan::first_recv;
+        const auto count = c->*Plan::recv_count;
+        const int keep = nlocal + count[0] + count[1];
+        int next = keep;
+        bool valid = true;
+        for (int k = 2; k < 6; ++k) {
+          valid = valid && (c->*Plan::recv_rank)[k] == c->me &&
+                  (c->*Plan::send_rank)[k] == c->me &&
+                  (c->*Plan::send_count)[k] == count[k] && first[k] == next;
+          next += count[k];
+        }
+        if (valid && next == nall) {
+          auto& lists = c->*Plan::send_lists;
+          lists.sync_host();
+          const auto host = lists.view_host();
+          for (int k = 2; k < 6; ++k) {
+            for (int i = 0; i < count[k]; ++i) {
+              h_candidate_to_model(first[k] + i) =
+                  h_candidate_to_model(host(k, i));
+              h_loc2model(first[k] + i) = -1;
+            }
+          }
+          nnode_model = keep;
+        }
       }
     }
     k_candidate_to_model.template modify<LMPHostType>();
@@ -1438,8 +1482,9 @@ class CompactCanonicalGraphKokkos : protected Pointers {
             double cutoff,
             double dist_unit_cvt_factor,
             bool source_csr,
-            bool independent_domain = false) {
-    refresh_nodes();
+            bool independent_domain = false,
+            bool local_images = false) {
+    refresh_nodes(independent_domain && local_images);
     auto* k_list = static_cast<NeighListKokkos<DeviceType>*>(list);
     const int inum = k_list->inum;
     // The candidate lists move only with the neighbor list: their longest
