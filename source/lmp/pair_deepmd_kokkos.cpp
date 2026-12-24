@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -249,6 +251,17 @@ void PairDeepMDKokkos<DeviceType>::init_style() {
   // The model node set is shared by both input schemas; type_idx_map is
   // populated by the base coeff().
   compact_graph.setup(type_idx_map, multi_rank);
+  // The wire format must agree even when the launcher exports a variable
+  // to only some ranks. Negotiate once per initialization, never per step.
+  ghost_fold.combine_peer_forces = false;
+  if (multi_rank && canonical_graph && !canonical_halo && !long_range &&
+      ensemble.empty() && !compact_graph.has_null_types && !force->newton) {
+    const char* flag = std::getenv("DP_APUMD_PEER_FOLD");
+    const int requested = flag && std::strcmp(flag, "1") == 0;
+    int enabled = 0;
+    MPI_Allreduce(&requested, &enabled, 1, MPI_INT, MPI_MIN, world);
+    ghost_fold.combine_peer_forces = enabled != 0;
+  }
   // The halo exchange follows the swaps of the communication atom for atom,
   // which the nodes of an extended node set do only without virtual atoms.
   if (canonical_halo && multi_rank && compact_graph.has_null_types) {

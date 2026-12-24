@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <vector>
@@ -289,6 +291,9 @@ deepmd_dpa1_compress::IndexKind index_kind_of(const torch::Tensor& tensor) {
 // production rows or the packed uint8 ``(S', 16 * width)`` rows of the
 // mixed-precision small table (see dpa1_graph_compress.cu).
 int table_width_of(const torch::Tensor& table) {
+  if (table.dim() == 4) {
+    return static_cast<int>(table.size(3));
+  }
   if (table.scalar_type() == torch::kUInt8) {
     return static_cast<int>(table.size(1) / 16);
   }
@@ -424,6 +429,10 @@ torch::Tensor maybe_fold_type_present(Arguments& arguments,
                                       const torch::TensorOptions& options,
                                       cudaStream_t stream) {
   torch::Tensor present;
+  // A concat row already contains the type embedding. No gate bitmap.
+  if (arguments.concat.intervals != 0) {
+    return present;
+  }
   if (deepmd_dpa1_compress::compress_env_flag("DP_COMPRESS_SCAN_VARIANTS",
                                               /*default_value=*/false) &&
       arguments.type_count >= 1 && arguments.type_count <= 32 &&
@@ -571,12 +580,44 @@ Arguments make_fold_arguments(
                   gate_table.scalar_type() == torch::kFloat32,
               "dpa1 canonical force fold: statistics and the gate table must "
               "be fp32");
-  TORCH_CHECK(
-      table.dim() == 2 &&
-          (table.scalar_type() == torch::kFloat32 ||
-           table.scalar_type() == torch::kUInt8),
-      "dpa1 canonical force fold: the radial table must be fp32 (S, 6 * "
-      "width) or the packed uint8 small table (S, 16 * width)");
+  deepmd_dpa1_compress::ConcatGrid concat;
+  if (table.dim() == 4) {
+    // The concat artifact carries the original [T, intervals, 6, width]
+    // coefficients. T counts neighbors or ordered pairs, as for strip.
+    TORCH_CHECK(
+        table.scalar_type() == torch::kFloat32 && table.size(0) > 0 &&
+            table.size(1) > 0 && table.size(2) == 6 && table.size(3) > 0 &&
+            table.size(3) <= 256 &&
+            table.size(0) <= std::numeric_limits<int>::max() / table.size(1) &&
+            gate_table.dim() == 2 && gate_table.size(0) == table.size(0) &&
+            gate_table.size(1) == 0 &&
+            (type_one_side == 0 || type_one_side == 1) && smooth == 0 &&
+            average.dim() == 2 &&
+            average.size(0) == deepmd_dpa1_compress::gate_table_type_count(
+                                   table.size(0), type_one_side == 1) &&
+            average.size(1) == 4 && inverse_stddev.sizes() == average.sizes(),
+        "canonical concat requires fp32 [types, intervals, 6, width], "
+        "matching statistics and an empty gate");
+    const double fine = std::round(upper / stride0);
+    TORCH_CHECK(
+        lower == 0.0 && stride0 > 0.0 && stride1 > 0.0 &&
+            std::isfinite(static_cast<float>(stride0)) &&
+            std::isfinite(static_cast<float>(stride1)) &&
+            std::isfinite(1.0f / static_cast<float>(stride0)) &&
+            std::isfinite(1.0f / static_cast<float>(stride1)) &&
+            std::isfinite(static_cast<float>(table_max)) && fine >= 1 &&
+            fine <= table.size(1) && upper == fine * stride0 &&
+            std::abs((table_max - upper) - (table.size(1) - fine) * stride1) <=
+                4 * std::numeric_limits<double>::epsilon() * table_max,
+        "invalid canonical concat table grid");
+    concat = {static_cast<int>(table.size(1)), static_cast<int>(fine)};
+  } else {
+    TORCH_CHECK(
+        table.dim() == 2 && (table.scalar_type() == torch::kFloat32 ||
+                             table.scalar_type() == torch::kUInt8),
+        "dpa1 canonical force fold: the radial table must be fp32 (S, 6 * "
+        "width) or the packed uint8 small table (S, 16 * width)");
+  }
   TORCH_CHECK(degree_gain.numel() == 0 ||
                   (degree_gain.is_cuda() &&
                    degree_gain.device() == device &&
@@ -616,6 +657,7 @@ Arguments make_fold_arguments(
               "properties");
 
   Arguments arguments;
+  arguments.concat = concat;
   arguments.node_count = node_count;
   arguments.edge_count = edge_vec.size(0);
   arguments.device = device_index;
@@ -657,7 +699,8 @@ Arguments make_fold_arguments(
   } else {
     arguments.table = table.data_ptr<float>();
   }
-  arguments.gate_table = gate_table.data_ptr<float>();
+  arguments.gate_table =
+      concat.intervals ? nullptr : gate_table.data_ptr<float>();
   if (descriptor_gradient.defined() && descriptor_gradient.numel() > 0) {
     arguments.descriptor_gradient = descriptor_gradient.data_ptr<float>();
   }
@@ -733,6 +776,8 @@ dpa1_canonical_force_virial(torch::Tensor descriptor_gradient,
   // (the same invariant the legacy frame reductions assume).
   auto frame_row_ptr = frame_row_pointer(n_node_c);
   int width = 0;
+  TORCH_CHECK(table.dim() == 2,
+              "the standalone force fold requires a strip table");
   Arguments arguments = make_fold_arguments(
       descriptor_gradient, moment,
       static_cast<int>(descriptor_gradient.size(1)), edge_vec, source,
@@ -930,6 +975,12 @@ canonical_energy_force_impl(
   // moment, before the descriptor epilogue reads it and before it is stored
   // for the fold, which needs no change: the term has no coordinate
   // derivative.
+  if (arguments.concat.intervals) {
+    TORCH_CHECK(!pad_moment.defined() && type_embedding.dim() == 2 &&
+                    type_embedding.size(0) >= arguments.type_count &&
+                    type_embedding.device() == edge_vec.device(),
+                "invalid canonical concat type embedding or pad moment");
+  }
   if (pad_moment.defined()) {
     TORCH_CHECK(
         arguments.canonical && !arguments.masked,
@@ -988,6 +1039,15 @@ canonical_energy_force_impl(
         slots > 1 ? scratch[1].data_ptr<float>() : scratch[0].data_ptr<float>();
   }
 
+  // Only the paired calls below consume this private scratch. The Volta
+  // path takes 256 descriptor inputs plus eight type channels and three
+  // hidden widths of 256 (their sum attains three times the maximum).
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  const bool save_tanh_slope =
+      !fused_fitting && props->major == 7 && props->minor == 0 && act == 0 &&
+      run >= 8192 && width * axis == 256 && output_dim == 264 &&
+      plan.n_layer == 3 && plan.width_max == 256 && plan.saved_width() == 768;
+
   // Folded / slotted scan selection (P2b.2): one bitmap per call -- the
   // whole graph's types, so every tile's scans agree on the slot bracket --
   // computed on the device before the first tile and carried by the tile
@@ -995,6 +1055,20 @@ canonical_energy_force_impl(
   const torch::Tensor type_present =
       maybe_fold_type_present(arguments, edge_vec.options(), stream);
   Arguments tile_arguments = arguments;
+  // Adjacent channels in the exported table belong to adjacent lanes.
+  // Interleave the four channels owned by each lane for vector loads.
+  // Pack once per call on the current stream, outside the node-tile loop.
+  // Bound the extra storage and avoid a large copy for small systems.
+  torch::Tensor concat_pack;
+  if (arguments.concat.intervals && width == 64 && props->major == 7 &&
+      props->minor == 0 && node_count >= 8192 && table.numel() <= (1 << 24) &&
+      deepmd_dpa1_compress::compress_env_flag("DP_DPA1_CONCAT_PACK",
+                                              /*default_value=*/true)) {
+    concat_pack = table.view({-1, 4, 16}).transpose(1, 2).contiguous();
+    // Concat has no separate type gate. Use the vacant gate slot for
+    // this optional table, keeping the existing launch ABI.
+    tile_arguments.gate_table = concat_pack.data_ptr<float>();
+  }
   tile_arguments.concatenate_type_embedding = concatenate_type_embedding != 0;
   tile_arguments.type_embedding_dim = type_embedding_dim;
   tile_arguments.type_embedding = type_embedding.data_ptr<float>();
@@ -1038,13 +1112,16 @@ canonical_energy_force_impl(
           stream, plan, descriptor.data_ptr<float>(), output_dim,
           atype.data_ptr<long>() + begin, ws, bs, resnets, w_head, b_head,
           bias_atom_e, act, count, saved.data_ptr<float>(), slot,
-          energy_raw.data_ptr<double>() + begin);
-      // The cotangent replaces the descriptor, which the run no longer needs.
+          energy_raw.data_ptr<double>() + begin, save_tanh_slope);
+      // The fold consumes only the descriptor prefix. The appended type
+      // embedding is independent of coordinates, so its cotangent need
+      // not be computed. Keep the full descriptor stride in both kernels.
       fitting_backward_range(
           stream, plan, seed_c.data_ptr<double>() + begin,
-          saved.data_ptr<float>(), ws, bs, resnets, w_head, act, count,
-          slot[0], plan.n_layer > 1 ? slot[1] : nullptr,
-          descriptor.data_ptr<float>());
+          saved.data_ptr<float>(), ws, bs, resnets, w_head, act, count, slot[0],
+          plan.n_layer > 1 ? slot[1] : nullptr, descriptor.data_ptr<float>(),
+          save_tanh_slope ? width * static_cast<int>(axis) : output_dim,
+          save_tanh_slope);
     }
     launch_fold_backward(tile_arguments, width, stream);
   }
@@ -1063,45 +1140,50 @@ canonical_energy_force_impl(
 
 }  // namespace
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+template <bool Concat>
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
            torch::Tensor>
-dpa1_canonical_energy_force(
-    torch::Tensor edge_vec,
-    torch::Tensor source,
-    torch::Tensor destination_row_ptr,
-    torch::Tensor atype,
-    torch::Tensor type_embedding,
-    torch::Tensor average,
-    torch::Tensor inverse_stddev,
-    torch::Tensor degree_gain,
-    torch::Tensor table,
-    torch::Tensor gate_table,
-    int64_t type_one_side,
-    int64_t concatenate_type_embedding,
-    int64_t smooth,
-    int64_t axis,
-    double lower,
-    double upper,
-    double table_max,
-    double stride0,
-    double stride1,
-    double rcut,
-    double rcut_smooth,
-    double protection,
-    double neighbors,
-    int64_t basis_dim,
-    std::vector<torch::Tensor> ws,
-    std::vector<torch::Tensor> bs,
-    std::vector<int64_t> resnets,
-    torch::Tensor w_head,
-    torch::Tensor b_head,
-    torch::Tensor bias_atom_e,
-    int64_t act,
-    torch::Tensor seed,
-    torch::Tensor n_node,
-    int64_t tile,
-    bool want_atom_virial,
-    std::vector<int64_t> route_table) {
+dpa1_canonical_energy_force(torch::Tensor edge_vec,
+                            torch::Tensor source,
+                            torch::Tensor destination_row_ptr,
+                            torch::Tensor atype,
+                            torch::Tensor type_embedding,
+                            torch::Tensor average,
+                            torch::Tensor inverse_stddev,
+                            torch::Tensor degree_gain,
+                            torch::Tensor table,
+                            torch::Tensor gate_table,
+                            int64_t type_one_side,
+                            int64_t concatenate_type_embedding,
+                            int64_t smooth,
+                            int64_t axis,
+                            double lower,
+                            double upper,
+                            double table_max,
+                            double stride0,
+                            double stride1,
+                            double rcut,
+                            double rcut_smooth,
+                            double protection,
+                            double neighbors,
+                            int64_t basis_dim,
+                            std::vector<torch::Tensor> ws,
+                            std::vector<torch::Tensor> bs,
+                            std::vector<int64_t> resnets,
+                            torch::Tensor w_head,
+                            torch::Tensor b_head,
+                            torch::Tensor bias_atom_e,
+                            int64_t act,
+                            torch::Tensor seed,
+                            torch::Tensor n_node,
+                            int64_t tile,
+                            bool want_atom_virial,
+                            std::vector<int64_t> route_table) {
+  TORCH_CHECK(table.dim() == (Concat ? 4 : 2),
+              "unexpected canonical energy-force table rank");
   return canonical_energy_force_impl(
       edge_vec, source, destination_row_ptr, atype, type_embedding, average,
       inverse_stddev, degree_gain, table, gate_table, type_one_side,
@@ -1178,8 +1260,10 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor atom_virial)");
   library.impl("dpa1_canonical_force_virial", torch::kCUDA,
                &dpa1_canonical_force_virial);
-  library.def(
-      "dpa1_canonical_energy_force(Tensor edge_vec, Tensor source, Tensor "
+  // Separate operator names keep a concat package from silently running a
+  // strip-only kernel on an older runtime. The frozen argument ABI is shared.
+  const std::string energy_force_schema =
+      "(Tensor edge_vec, Tensor source, Tensor "
       "destination_row_ptr, Tensor atype, Tensor type_embedding, Tensor "
       "average, Tensor inverse_stddev, Tensor degree_gain, Tensor table, "
       "Tensor gate_table, int type_one_side, int concatenate_type_embedding, "
@@ -1190,9 +1274,14 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "int act, Tensor seed, Tensor n_node, int tile, bool want_atom_virial, "
       "int[] route_table) "
       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
-      "Tensor atom_virial)");
+      "Tensor atom_virial)";
+  library.def(("dpa1_canonical_energy_force" + energy_force_schema).c_str());
   library.impl("dpa1_canonical_energy_force", torch::kCUDA,
-               &dpa1_canonical_energy_force);
+               &dpa1_canonical_energy_force<false>);
+  library.def(
+      ("dpa1_canonical_energy_force_concat" + energy_force_schema).c_str());
+  library.impl("dpa1_canonical_energy_force_concat", torch::kCUDA,
+               &dpa1_canonical_energy_force<true>);
   // The variant with the empty neighbor slots of the TF backend. A name of
   // its own keeps every package frozen before it on the operator it names.
   library.def(
