@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #ifdef LMP_KOKKOS
+#include "fix_apumd_guard_kokkos.h"
+
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -9,7 +11,6 @@
 #include "comm.h"
 #include "compute.h"
 #include "error.h"
-#include "fix_apumd_guard_kokkos.h"
 #include "kokkos_type.h"
 #include "modify.h"
 #include "timer.h"

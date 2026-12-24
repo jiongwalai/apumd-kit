@@ -1063,7 +1063,7 @@ canonical_energy_force_impl(
   if (arguments.concat.intervals && width == 64 && props->major == 7 &&
       props->minor == 0 && node_count >= 8192 && table.numel() <= (1 << 24) &&
       deepmd_dpa1_compress::compress_env_flag("DP_DPA1_CONCAT_PACK",
-                                             /*default_value=*/true)) {
+                                              /*default_value=*/true)) {
     concat_pack = table.view({-1, 4, 16}).transpose(1, 2).contiguous();
     // Concat has no separate type gate. Use the vacant gate slot for
     // this optional table, keeping the existing launch ABI.
