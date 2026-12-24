@@ -1043,7 +1043,9 @@ class CompactCanonicalGhostFold {
         const int nr = 3 * (sendnum[iswap] + sendnum[iswap - 1]);
         int offset = 0;
         for (int k = iswap; k >= iswap - 1; --k) {
-          if (recvnum[k] == 0) continue;
+          if (recvnum[k] == 0) {
+            continue;
+          }
           Buffer slice(send, std::make_pair(offset, offset + 3 * recvnum[k]));
           pair->pack_reverse_comm_kokkos(recvnum[k], firstrecv[k], slice);
           offset += 3 * recvnum[k];
@@ -1062,7 +1064,9 @@ class CompactCanonicalGhostFold {
         }
         offset = 0;
         for (int k = iswap; k >= iswap - 1; --k) {
-          if (sendnum[k] == 0) continue;
+          if (sendnum[k] == 0) {
+            continue;
+          }
           Buffer slice(recv, std::make_pair(offset, offset + 3 * sendnum[k]));
           auto list = Kokkos::subview(sendlists, k, Kokkos::ALL);
           pair->unpack_reverse_comm_kokkos(sendnum[k], list, slice);
