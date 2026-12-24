@@ -449,3 +449,49 @@ messages are combined. Other exchanges keep their original order.
 Leave the option off if it does not improve the full step time. A
 change in the LAMMPS `Comm` column alone does not measure the overall
 benefit because some force communication is included in `Pair`.
+
+## Optional two-node coordinate exchange
+
+Use an unmodified LAMMPS tree for the normal build. For a separate
+two-node executable, apply the [optional patch](../../examples/apumd/lammps-4Jul2026-forward.patch)
+to a clean LF checkout of LAMMPS `patch_4Jul2026` before the built-in
+build above. Use a fresh build directory. The Newton force fix works
+with either executable.
+
+```bash
+patch_file="$DP_SRC/examples/apumd/lammps-4Jul2026-forward.patch"
+git -C "$LMP_SRC" apply --check "$patch_file"
+git -C "$LMP_SRC" apply "$patch_file"
+```
+
+The patch adds an opt-in coordinate path. Start a new process for each
+setting and use the same flags on both ranks. On a periodic 2 × 1 × 1
+brick with one exchange layer per axis, the two X faces share a peer.
+Send them together in double precision, then update Y and Z ghosts in
+order on the GPU. Other grids, ghost velocities, host forward packing
+and GPU-aware MPI retain the normal exchange. Explicitly request
+`processors 2 1 1` before `read_data`. Use one visible GPU per rank.
+
+For a two-node Open MPI 4.1.2 TCP run with 30,243 atoms, the following
+settings reduced time spent on the coordinate and force exchanges.
+The TCP thresholds are job-local tuning parameters. Benchmark again
+when the halo size, transport or MPI version changes.
+
+```bash
+export DP_DPA1_CONCAT_PACK=1 DP_APUMD_PEER_FOLD=1 DP_APUMD_FORWARD=1
+mpirun -np 2 --map-by ppr:1:node --mca pml ob1 --mca btl self,tcp \
+    --mca btl_tcp_eager_limit 262144 --mca btl_tcp_max_send_size 524288 \
+    -x DP_DPA1_CONCAT_PACK -x DP_APUMD_PEER_FOLD -x DP_APUMD_FORWARD \
+    "$LMP" -k on g 1 -sf kk -pk kokkos newton off neigh full gpu/aware off \
+    -in "$INPUT"
+```
+
+With Newton off, the pair style returns ghost forces. With Newton on,
+Verlet handles that exchange and the pair force fold is inactive.
+Per-atom stress and model deviation have separate reductions. To retest
+the other configuration, set `DP_APUMD_PEER_FOLD=0` and switch to
+`newton on neigh half`. For a coordinate baseline, unset
+`DP_APUMD_FORWARD` on both ranks and remove the corresponding `-x`.
+Compare the total loop time because the force return is accounted in
+different LAMMPS timer sections. Verify energies, forces and pressure
+on identical frames before starting production.
