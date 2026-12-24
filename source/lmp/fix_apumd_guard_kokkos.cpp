@@ -35,6 +35,9 @@ FixAPUMDGuardKokkos::FixAPUMDGuardKokkos(LAMMPS* lmp, int narg, char** arg)
       !std::isfinite(temperature_limit_) || !std::isfinite(force_limit_)) {
     error->all(FLERR, "Invalid apumd/guard/kk interval or threshold");
   }
+  scalar_flag = 1;
+  extscalar = 0;
+  global_freq = 1;
   kokkosable = 1;
   execution_space = ExecutionSpaceFromDevice<LMPDeviceType>::space;
   datamask_read = F_MASK | MASK_MASK;
@@ -56,9 +59,11 @@ Compute* FixAPUMDGuardKokkos::checked_temperature() {
 
 void FixAPUMDGuardKokkos::init() { checked_temperature(); }
 
-void FixAPUMDGuardKokkos::end_of_step() {
-  const double temperature = checked_temperature()->compute_scalar();
+// Thermo can query the peak on step zero or between guard checks.
+// Re-read the current force, even after another fix on the same step.
+double FixAPUMDGuardKokkos::compute_scalar() {
   auto* atoms = static_cast<AtomKokkos*>(atom);
+  atoms->sync(execution_space, F_MASK | MASK_MASK);
   const auto forces = atoms->k_f.view<LMPDeviceType>();
   const auto masks = atoms->k_mask.view<LMPDeviceType>();
   const int bit = groupbit;
@@ -85,6 +90,13 @@ void FixAPUMDGuardKokkos::end_of_step() {
       Kokkos::Max<double>(local));
   double peak = 0.0;
   MPI_Allreduce(&local, &peak, 1, MPI_DOUBLE, MPI_MAX, world);
+  // Match compute reduce max for a globally empty group.
+  return peak < 0.0 ? -1.0e20 : peak;
+}
+
+void FixAPUMDGuardKokkos::end_of_step() {
+  const double temperature = checked_temperature()->compute_scalar();
+  const double peak = compute_scalar();
   if (std::isfinite(temperature) && temperature <= temperature_limit_ &&
       peak <= force_limit_) {
     return;

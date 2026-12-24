@@ -25,6 +25,7 @@ class FixAPUMDGuardKokkos : public Fix {
   int setmask() override;
   void init() override;
   void end_of_step() override;
+  double compute_scalar() override;
 
  private:
   class Compute* checked_temperature();
