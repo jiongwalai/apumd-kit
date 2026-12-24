@@ -689,8 +689,8 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   // there are no virtual atoms); virtual atoms receive no contribution. For the
   // extended multi-domain set the nodes past ``nloc_m`` are ghosts, whose
   // forces are written to the ghost slots and folded onto their owners by the
-  // reverse communication that the KOKKOS package (which forces 'newton off'
-  // with a full list) would otherwise skip.
+  // reverse communication. With Newton on, Verlet performs this exchange
+  // after pair computation. Only fold here when the integrator skips it.
   // The scatter and the fold stay device-resident: the reverse communication
   // packs and unpacks on the device (CompactCanonicalGhostFold). Only a
   // communication style other than the Kokkos brick communication calls the
@@ -699,15 +699,13 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   auto model2loc = compact_graph.d_model2loc;
   const double fscale = scale[1][1] * force_unit_cvt_factor;
   reverse_used_host = false;
-  // The KOKKOS package runs 'newton off', so the integrator's force_clear only
-  // zeros the local forces (f[0, nlocal)); the ghost slots f[nlocal, nall) are
-  // left untouched. The extended scatter writes ghost slots and folds them onto
-  // their owners by reverse communication, so those slots must be zeroed first,
-  // or their contribution accumulates across steps.
+  // With Newton off only owned atoms have been cleared. With Newton on
+  // preserve ghost contributions already accumulated by other force styles.
+  const bool fold_forces = multi_rank && !force->newton;
   atomKK->sync(execution_space, F_MASK);
   auto f = atomKK->k_f.template view<DeviceType>();
   auto out_force = d_out_force;
-  if (multi_rank) {
+  if (fold_forces) {
     Kokkos::parallel_for(
         "deepmd/kk:clear_ghost_f",
         Kokkos::RangePolicy<DeviceType>(nlocal, nall),
@@ -726,7 +724,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
         f(i, 2) += fscale * out_force(3 * m + 2);
       });
   atomKK->modified(execution_space, F_MASK);
-  if (multi_rank) {
+  if (fold_forces) {
     ghost_fold.fold(comm, world, this, 3);
     if (reverse_used_host) {
       atomKK->sync(execution_space, F_MASK);
