@@ -235,19 +235,47 @@ def test_concat_table_count() -> None:
         DescrptDPA1.deserialize(data)
 
 
+def _batched_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exercise every tail of a 32-edge warp and two complete edge tiles."""
+    atom = torch.arange(67, device=env.DEVICE)
+    lattice = torch.stack((atom % 4, atom // 4 % 4, atom // 16), dim=1)
+    xyz = 0.6 * lattice[None].to(torch.float64)
+    offset = atom[1:]
+    # Row i has exactly i neighbors. The same source can receive force
+    # and per-atom virial contributions from several destination rows.
+    rows = (atom[:, None] + offset) % atom.numel()
+    rows = rows.masked_fill(offset > atom[:, None], -1)
+    return xyz, atom[None] % 3, rows[None]
+
+
 @pytest.mark.parametrize(
-    "one_side,width",
-    [(True, 8), (False, 8), (False, 12), (False, 32), (True, 64), (False, 64)],
+    "one_side,width,batched",
+    [
+        (True, 8, False),
+        (False, 8, False),
+        (False, 12, False),
+        (False, 32, False),
+        (True, 64, False),
+        (False, 64, False),
+        (True, 64, True),
+        (False, 64, True),
+    ],
 )
 def test_canonical_concat_energy_force(
-    one_side: bool, width: int, monkeypatch: pytest.MonkeyPatch
+    one_side: bool, width: int, batched: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Check the fused operator against the original network, including padding."""
     if not canonical.op_available() or not canonical._concat_op_available():
         pytest.skip("requires the canonical concat extension")
     monkeypatch.setenv("DP_CUDA_INFER", "0")
     monkeypatch.setenv("DP_TRITON_INFER", "0")
-    desc = _descriptor(type_one_side=one_side, precision="float32", neuron=[width] * 3)
+    xyz, types, nlist = _batched_inputs() if batched else _inputs()
+    desc = _descriptor(
+        type_one_side=one_side,
+        precision="float32",
+        neuron=[width] * 3,
+        sel=nlist.shape[-1],
+    )
     fit = InvarFitting(
         "energy",
         3,
@@ -260,14 +288,13 @@ def test_canonical_concat_energy_force(
         seed=2,
     ).to(env.DEVICE)
     model = EnergyModel(desc, fit, type_map=["O", "H", "Au"]).to(env.DEVICE).eval()
-    xyz, types, nlist = _inputs()
-    if width == 64:
+    if width == 64 and not batched:
         # One odd row and one empty row exercise the half-warp tail and
         # preserve the two active neighbors of the last center.
         nlist[0, 0, 1] = -1
         nlist[0, 1] = -1
     atype = types.flatten()
-    mapping = torch.arange(3, device=env.DEVICE)[None]
+    mapping = torch.arange(atype.numel(), device=env.DEVICE)[None]
     graph = from_dense_quartet(xyz, nlist, mapping, compact=True, with_csr=True)
     assert graph.destination_row_ptr is not None
     assert torch.all(graph.edge_index[1, graph.edge_mask].diff() >= 0)
@@ -318,10 +345,11 @@ def test_canonical_concat_energy_force(
             placeholder.clone(),
             do_atomic_virial=atomic,
         )
-        for key in ("atom_energy", "energy", "force", "virial", "mask"):
-            torch.testing.assert_close(ordinary[key], actual[key], rtol=0, atol=0)
-        for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
+        for key in ("atom_energy", "energy", "force", "virial", "mask", "atom_virial"):
             if key == "atom_virial" and not atomic:
+                continue
+            torch.testing.assert_close(ordinary[key], actual[key], rtol=0, atol=0)
+            if key == "mask":
                 continue
             torch.testing.assert_close(
                 actual[key], expected[key], rtol=3e-5, atol=3e-5, check_dtype=False
