@@ -22,7 +22,6 @@
 #include "common.h"
 #include "device.h"
 #include "errors.h"
-#include "jax_config.h"
 #include "jax_frame_inputs.h"
 
 #define PADDING_FACTOR 1.05
@@ -634,8 +633,11 @@ void deepmd::DeepPotJAX::init(const std::string& model,
     sessionopts = TF_NewSessionOptions();
     int num_intra_nthreads, num_inter_nthreads;
     get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
-    const auto config =
-        jax_config::session_config(num_intra_nthreads, num_inter_nthreads);
+    // https://github.com/Neargye/hello_tf_c_api/blob/51516101cf59408a6bb456f7e5f3c6628e327b3a/src/tf_utils.cpp#L400-L401
+    // https://github.com/Neargye/hello_tf_c_api/blob/51516101cf59408a6bb456f7e5f3c6628e327b3a/src/tf_utils.cpp#L364-L379
+    // See serialize_jax_session_config for the equivalent Python config.
+    const std::vector<std::uint8_t> config = serialize_jax_session_config(
+        num_intra_nthreads, num_inter_nthreads, 0.9);
 
     TF_SetConfig(sessionopts, config.data(), config.size(), status);
     check_status(status);
@@ -856,6 +858,7 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   if (nloc_real == 0) {
     // no real atoms, fill 0 for all outputs
     // this can prevent a Xla error
+    // use assign rather than resize: callers may pass reused vectors
     ener.assign(nframes, 0.0);
     force_.assign(static_cast<size_t>(nframes) * nall * 3, 0.0);
     virial.assign(static_cast<size_t>(nframes) * 9, 0.0);
@@ -1024,6 +1027,7 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
   if (nloc_real == 0) {
     // no real atoms, fill 0 for all outputs
     // this can prevent a Xla error
+    // use assign rather than resize: callers may pass reused vectors
     ener.assign(nframes, 0.0);
     force_.assign(static_cast<size_t>(nframes) * nall * 3, 0.0);
     virial.assign(static_cast<size_t>(nframes) * 9, 0.0);
@@ -1044,10 +1048,16 @@ void deepmd::DeepPotJAX::compute(std::vector<ENERGYTYPE>& ener,
 
   int nall_model = nall_real;
   if (uses_xla_compilation_) {
-    // Recompute from the required count: integer growth can stall below 20.
-    if (padding_for_nloc != nloc_real || padding_to_nall < nall_real) {
+    if (padding_for_nloc != nloc_real) {
       padding_to_nall = nall_real * PADDING_FACTOR;
       padding_for_nloc = nloc_real;
+    }
+    while (padding_to_nall < nall_real) {
+      // Grow by at least one atom: below 20 atoms, int(n * 1.05) == n and
+      // the loop would never terminate.
+      padding_to_nall =
+          std::max(padding_to_nall + 1,
+                   static_cast<int>(padding_to_nall * PADDING_FACTOR));
     }
     nall_model = padding_to_nall;
   }

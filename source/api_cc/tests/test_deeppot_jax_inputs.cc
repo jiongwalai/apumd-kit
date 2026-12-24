@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <vector>
 
-#include "../src/jax_config.h"
 #include "../src/jax_frame_inputs.h"
 #include "DeepPot.h"
 #include "common.h"
@@ -19,10 +18,10 @@ TEST(JAXConfig, EncodesThreadCountsWithoutOverwritingGpuOptions) {
   const std::vector<std::uint8_t> expected = {
       0x10, 0x80, 0x01, 0x28, 0x80, 0x02, 0x32, 0x0b, 0x09, 0xcd, 0xcc,
       0xcc, 0xcc, 0xcc, 0xcc, 0xec, 0x3f, 0x20, 0x01, 0x38, 0x01};
-  EXPECT_EQ(deepmd::jax_config::session_config(128, 256), expected);
+  EXPECT_EQ(deepmd::serialize_jax_session_config(128, 256, 0.9), expected);
   std::vector<std::uint8_t> small = {0x10, 0x00, 0x28, 0x7f};
   small.insert(small.end(), expected.begin() + 6, expected.end());
-  EXPECT_EQ(deepmd::jax_config::session_config(0, 127), small);
+  EXPECT_EQ(deepmd::serialize_jax_session_config(0, 127, 0.9), small);
 }
 
 TEST(JAXFrameInputs, SharedParametersPrecedeAtomSelection) {
