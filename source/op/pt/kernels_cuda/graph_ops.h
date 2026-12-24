@@ -170,6 +170,9 @@ void fitting_fused_transpose(cudaStream_t stream,
 // full-width pointer is already indexed from the run's first node, so the same
 // code serves the whole node axis and a single tile of it. ``saved`` and
 // ``activation`` are sized for the run rather than for the system.
+// Only a paired forward/backward with private scratch may opt into
+// save_tanh_slope. Both calls must use the same setting. The public
+// graph_fitting operator always saves pre-activations.
 void fitting_forward_range(cudaStream_t stream,
                            const FittingLayerPlan& plan,
                            const float* x,
@@ -185,9 +188,12 @@ void fitting_forward_range(cudaStream_t stream,
                            long run_nodes,
                            float* saved,
                            float* const activation[2],
-                           double* e);
+                           double* e,
+                           bool save_tanh_slope = false);
 
 // Propagate the head cotangent of one run of nodes back to the input.
+// A consumer of just the leading input_columns may skip whole trailing
+// column tiles. The d_x row stride remains the full input width.
 void fitting_backward_range(cudaStream_t stream,
                             const FittingLayerPlan& plan,
                             const double* d_e,
@@ -200,7 +206,9 @@ void fitting_backward_range(cudaStream_t stream,
                             long run_nodes,
                             float* dh,
                             float* dh_next,
-                            float* d_x);
+                            float* d_x,
+                            int input_columns = -1,
+                            bool save_tanh_slope = false);
 
 // Energy, and the input cotangent written over the input in place, of one run
 // of nodes through the fused network kernel (P2.1). ``route`` comes from

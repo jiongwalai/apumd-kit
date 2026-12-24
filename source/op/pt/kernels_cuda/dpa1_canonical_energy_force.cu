@@ -1039,6 +1039,15 @@ canonical_energy_force_impl(
         slots > 1 ? scratch[1].data_ptr<float>() : scratch[0].data_ptr<float>();
   }
 
+  // Only the paired calls below consume this private scratch. The Volta
+  // path takes 256 descriptor inputs plus eight type channels and three
+  // hidden widths of 256 (their sum attains three times the maximum).
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  const bool save_tanh_slope =
+      !fused_fitting && props->major == 7 && props->minor == 0 && act == 0 &&
+      run >= 8192 && width * axis == 256 && output_dim == 264 &&
+      plan.n_layer == 3 && plan.width_max == 256 && plan.saved_width() == 768;
+
   // Folded / slotted scan selection (P2b.2): one bitmap per call -- the
   // whole graph's types, so every tile's scans agree on the slot bracket --
   // computed on the device before the first tile and carried by the tile
@@ -1089,13 +1098,16 @@ canonical_energy_force_impl(
           stream, plan, descriptor.data_ptr<float>(), output_dim,
           atype.data_ptr<long>() + begin, ws, bs, resnets, w_head, b_head,
           bias_atom_e, act, count, saved.data_ptr<float>(), slot,
-          energy_raw.data_ptr<double>() + begin);
-      // The cotangent replaces the descriptor, which the run no longer needs.
+          energy_raw.data_ptr<double>() + begin, save_tanh_slope);
+      // The fold consumes only the descriptor prefix. The appended type
+      // embedding is independent of coordinates, so its cotangent need
+      // not be computed. Keep the full descriptor stride in both kernels.
       fitting_backward_range(
           stream, plan, seed_c.data_ptr<double>() + begin,
-          saved.data_ptr<float>(), ws, bs, resnets, w_head, act, count,
-          slot[0], plan.n_layer > 1 ? slot[1] : nullptr,
-          descriptor.data_ptr<float>());
+          saved.data_ptr<float>(), ws, bs, resnets, w_head, act, count, slot[0],
+          plan.n_layer > 1 ? slot[1] : nullptr, descriptor.data_ptr<float>(),
+          save_tanh_slope ? width * static_cast<int>(axis) : output_dim,
+          save_tanh_slope);
     }
     launch_fold_backward(tile_arguments, width, stream);
   }
