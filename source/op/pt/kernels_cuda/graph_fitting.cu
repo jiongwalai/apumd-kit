@@ -193,6 +193,22 @@ using LargeTile = GemmTile<64, 128, 8, 8, 8, 2, 2, 3>;
 /// three CTAs resident per SM on sm_120.
 using SmallTile = GemmTile<32, 64, 4, 4, 32, 2, 2, 3>;
 
+// Keep the same accumulation and head reduction order for the private
+// inference pass. The forward already computes tanh for the activation.
+// Save 1 - tanh^2 from that value once instead of repeating the bias load
+// and tanh for every column tile of the backward.
+struct SlopeTile : LargeTile {};
+
+template <class Tile, int ACT>
+__device__ __forceinline__ float4 saved_slope(float4 saved, float4 bias) {
+  if constexpr (std::is_same_v<Tile, SlopeTile>) {
+    static_assert(ACT == 0);
+    return saved;
+  } else {
+    return act_derivative4<ACT>(add4(saved, bias));
+  }
+}
+
 /// Where a backward layer takes its A operand dpre = dh * act'(pre + b) from.
 enum class Cotangent {
   kHead,    //!< Seed layer: dh = d_e[n] * w_head, dpre formed while staging.
@@ -264,7 +280,7 @@ struct CotangentStager {
 #pragma unroll
     for (int s = 0; s < Map::count; ++s) {
       const float4 dh = kSeed ? scale4(de[s], g[s]) : g[s];
-      const float4 slope = act_derivative4<ACT>(add4(pre[s], bias[s]));
+      const float4 slope = saved_slope<Tile, ACT>(pre[s], bias[s]);
       d[s] = make_float4(dh.x * slope.x, dh.y * slope.y, dh.z * slope.z,
                          dh.w * slope.w);
     }
@@ -289,7 +305,7 @@ struct LayerForward {
   const float* x;             //!< (nodes, din) layer input.
   const float* w;             //!< (din, dout) weight.
   const float* b;             //!< (dout,) bias or nullptr.
-  float* pre;                 //!< (nodes, dout) saved pre-activation.
+  float* pre;                 //!< Saved pre-activations or private tanh slopes.
   float* y;                   //!< (nodes, dout) activation, null for the last.
   const float* w_head;        //!< (dout,) head weight.
   const float* b_head;        //!< (1,) head bias or nullptr.
@@ -345,8 +361,14 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
       }
       const long t = m * p.dout + n;
       const float4 z = accumulator_quad<Tile>(acc, i, g);
-      store4(p.pre + t, z);
       float4 v = act_value4<ACT>(add4(z, p.b ? load4(p.b + n) : zero4()));
+      if constexpr (std::is_same_v<Tile, SlopeTile>) {
+        static_assert(ACT == 0);
+        store4(p.pre + t, make_float4(1.f - v.x * v.x, 1.f - v.y * v.y,
+                                      1.f - v.z * v.z, 1.f - v.w * v.w));
+      } else {
+        store4(p.pre + t, z);
+      }
       if (p.residual) {
         // A square layer reads its input row as aligned quads unless the
         // input itself is misaligned.
@@ -441,7 +463,7 @@ struct LayerBackward {
                            //!< layer's dpre (kFormed); unused by the seed.
   const double* d_e;       //!< (nodes,) energy cotangent.
   const float* w_head;     //!< (dout,) head weight.
-  const float* pre;        //!< (nodes, dout) saved pre-activation.
+  const float* pre;        //!< Saved pre-activations or private tanh slopes.
   const float* b;          //!< (dout,) bias or nullptr.
   const float* w;          //!< (din, dout) weight.
   float* out;              //!< (nodes, din) cotangent of the layer input, or
@@ -453,6 +475,7 @@ struct LayerBackward {
   int din;
   int dout;
   int residual;
+  int columns;  //!< Prefix consumed by the caller. Row stride is still din.
 };
 
 template <class Tile, int ACT, Cotangent kSource>
@@ -461,7 +484,7 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
   constexpr bool kSeed = kSource == Cotangent::kHead;
   __shared__ __align__(16) GemmStorage<Tile> smem;
   const LaneOrigin o = lane_origin<Tile>();
-  const TileIndex tile = tile_index<Tile>(p.din);
+  const TileIndex tile = tile_index<Tile>(p.columns);
   Accumulators<Tile> acc;
   {
     using StagerA = std::conditional_t<kSource == Cotangent::kFormed,
@@ -512,7 +535,7 @@ __global__ void __launch_bounds__(Tile::threads, Tile::min_blocks)
       if (p.below_pre) {
         const float4 bias = p.below_b ? load4(p.below_b + n) : zero4();
         const float4 slope =
-            act_derivative4<ACT>(add4(load4(p.below_pre + t), bias));
+            saved_slope<Tile, ACT>(load4(p.below_pre + t), bias);
         v = make_float4(v.x * slope.x, v.y * slope.y, v.z * slope.z,
                         v.w * slope.w);
       }
@@ -1700,7 +1723,14 @@ long column_tiles(long nodes, int width) {
 /// a tile.
 bool launch_layer_forward(cudaStream_t stream,
                           const LayerForward& p,
-                          long act) {
+                          long act,
+                          bool save_tanh_slope) {
+  if (save_tanh_slope) {
+    const unsigned grid = grid_size<SlopeTile>(p.nodes, p.dout);
+    layer_forward_kernel<SlopeTile, 0, true>
+        <<<grid, SlopeTile::threads, 0, stream>>>(p);
+    return p.y == nullptr && p.dout > SlopeTile::cols;
+  }
   bool finalize = false;
   dispatch_tile(p.nodes, p.dout, [&](auto tile) {
     using Tile = decltype(tile);
@@ -1722,33 +1752,44 @@ bool launch_layer_forward(cudaStream_t stream,
   return finalize;
 }
 
+template <class Tile, int ACT>
+void launch_backward_tile(cudaStream_t stream,
+                          const LayerBackward& p,
+                          Cotangent source) {
+  const unsigned grid = grid_size<Tile>(p.nodes, p.columns);
+  switch (source) {
+    case Cotangent::kHead:
+      layer_backward_kernel<Tile, ACT, Cotangent::kHead>
+          <<<grid, Tile::threads, 0, stream>>>(p);
+      break;
+    case Cotangent::kChain:
+      layer_backward_kernel<Tile, ACT, Cotangent::kChain>
+          <<<grid, Tile::threads, 0, stream>>>(p);
+      break;
+    case Cotangent::kFormed:
+      layer_backward_kernel<Tile, ACT, Cotangent::kFormed>
+          <<<grid, Tile::threads, 0, stream>>>(p);
+      break;
+  }
+}
+
 void launch_layer_backward(cudaStream_t stream,
                            const LayerBackward& p,
                            Cotangent source,
-                           long act) {
+                           long act,
+                           bool save_tanh_slope) {
   // An input of zero width has no cotangent to compute.
   if (p.din == 0) {
     return;
   }
+  if (save_tanh_slope) {
+    launch_backward_tile<SlopeTile, 0>(stream, p, source);
+    return;
+  }
   dispatch_tile(p.nodes, p.din, [&](auto tile) {
-    using Tile = decltype(tile);
-    const unsigned grid = grid_size<Tile>(p.nodes, p.din);
     dispatch_activation(act, [&](auto tag) {
-      constexpr int kAct = decltype(tag)::value;
-      switch (source) {
-        case Cotangent::kHead:
-          layer_backward_kernel<Tile, kAct, Cotangent::kHead>
-              <<<grid, Tile::threads, 0, stream>>>(p);
-          break;
-        case Cotangent::kChain:
-          layer_backward_kernel<Tile, kAct, Cotangent::kChain>
-              <<<grid, Tile::threads, 0, stream>>>(p);
-          break;
-        case Cotangent::kFormed:
-          layer_backward_kernel<Tile, kAct, Cotangent::kFormed>
-              <<<grid, Tile::threads, 0, stream>>>(p);
-          break;
-      }
+      launch_backward_tile<decltype(tile), decltype(tag)::value>(stream, p,
+                                                                 source);
     });
   });
 }
@@ -1906,7 +1947,8 @@ void fitting_forward_range(cudaStream_t stream,
                            long run_nodes,
                            float* saved,
                            float* const activation[2],
-                           double* e) {
+                           double* e,
+                           bool save_tanh_slope) {
   check_energy_parameters(ws, bs, resnets, w_head, b_head, bias_atom_e);
   const float* cur = x;
   int din = (int)input_width;
@@ -1932,7 +1974,7 @@ void fitting_forward_range(cudaStream_t stream,
     p.din = din;
     p.dout = dout;
     p.residual = resnets[l] && dout == din ? 1 : 0;
-    finalize = launch_layer_forward(stream, p, act);
+    finalize = launch_layer_forward(stream, p, act, save_tanh_slope);
     FITTING_CHECK_LAUNCH("graph_fitting layer");
     cur = p.y;
     din = dout;
@@ -1962,7 +2004,9 @@ void fitting_backward_range(cudaStream_t stream,
                             long run_nodes,
                             float* dh,
                             float* dh_next,
-                            float* d_x) {
+                            float* d_x,
+                            int input_columns,
+                            bool save_tanh_slope) {
   check_parameters(ws, bs, resnets, w_head);
   // Layer l writes its input cotangent to the slot its successor did not
   // write, or to d_x for the first layer. Above a layer without identity
@@ -1992,7 +2036,10 @@ void fitting_backward_range(cudaStream_t stream,
     p.din = (int)ws[l].size(0);
     p.dout = (int)ws[l].size(1);
     p.residual = residual(l) ? 1 : 0;
-    launch_layer_backward(stream, p, source, act);
+    p.columns = l == 0 && input_columns > 0 && input_columns < p.din
+                    ? input_columns
+                    : p.din;
+    launch_layer_backward(stream, p, source, act, save_tanh_slope);
     FITTING_CHECK_LAUNCH("graph_fitting backward layer");
     p.dh = p.out;
     source = emit ? Cotangent::kFormed : Cotangent::kChain;

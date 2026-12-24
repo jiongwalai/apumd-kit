@@ -356,5 +356,80 @@ def test_canonical_concat_energy_force(
             )
 
 
+@pytest.mark.parametrize("mode", ["concat", "strip"])
+@pytest.mark.parametrize("one_side", [True, False])
+def test_canonical_fitting_tiles(
+    mode: str, one_side: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check the paired tanh path against small tiles with a one-atom tail."""
+    if not torch.cuda.is_available() or not canonical._concat_op_available():
+        pytest.skip("requires the canonical concat CUDA extension")
+    desc = _descriptor(
+        type_one_side=one_side,
+        precision="float32",
+        neuron=[64] * 3,
+        axis_neuron=4,
+        tebd_dim=8,
+        tebd_input_mode=mode,
+    )
+    assert desc.get_dim_out() == 264
+    fit = InvarFitting(
+        "energy",
+        3,
+        desc.get_dim_out(),
+        1,
+        mixed_types=True,
+        neuron=[256] * 3,
+        activation_function="tanh",
+        precision="float32",
+        resnet_dt=False,
+        seed=2,
+    ).to(env.DEVICE)
+    model = EnergyModel(desc, fit, type_map=["O", "H", "Au"]).to(env.DEVICE).eval()
+    desc.enable_compression(0.8)
+    assert canonical.canonical_model_eligible(model)
+
+    # Repeat the three-node system with varied edge lengths. This places
+    # the last node in its own tile, with both its neighbors in another.
+    copies = 2731
+    xyz, types, nlist = _inputs()
+    xyz = xyz.repeat(1, copies, 1)
+    xyz[0, 1::3, 0] += torch.linspace(0, 0.3, copies, device=env.DEVICE)
+    atype = types.flatten().repeat(copies)
+    mapping = torch.arange(3 * copies, device=env.DEVICE)[None]
+    offsets = (mapping - mapping % 3).unsqueeze(-1)
+    nlist = nlist.repeat(1, copies, 1)
+    nlist = torch.where(nlist >= 0, nlist + offsets, nlist)
+    graph = from_dense_quartet(xyz, nlist, mapping, compact=True, with_csr=True)
+    graph = dataclasses.replace(graph, n_local=graph.n_node, destination_sorted=True)
+    compact = canonical_graph_from_neighbor_graph(graph)
+    source = canonical_index_bytes(compact.source)
+    # Force per-layer GEMMs regardless of the device's default route.
+    fingerprint = torch.ops.deepmd.graph_fitting_energy_gradient_route_fingerprint(
+        atype.get_device()
+    )
+    monkeypatch.setattr(canonical, "_ROUTE_TABLE", [0x52545431, *fingerprint, 1, -1])
+
+    def evaluate(tile: int) -> dict[str, torch.Tensor]:
+        monkeypatch.setenv("DP_NODE_TILE", str(tile))
+        return model.forward_lower_canonical_graph(
+            atype,
+            compact.n_node,
+            compact.n_local,
+            source,
+            compact.edge_vec,
+            compact.destination_row_ptr,
+            compact.source_row_ptr,
+            compact.source_order,
+            do_atomic_virial=True,
+        )
+
+    expected = evaluate(4096)
+    actual = evaluate(8192)
+    assert torch.count_nonzero(expected["force"])
+    for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
+        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main(["-q", __file__]))
