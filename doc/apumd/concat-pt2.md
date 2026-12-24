@@ -202,6 +202,28 @@ energy from the full input. It skips only type-feature derivatives that
 do not contribute to coordinate forces. The fitting optimization can
 also serve a strip model with that shape.
 
+### Choose the lookup workspace on V100
+
+For a 64-channel FP32 concat table, the SM70 implementation can read
+four channels of the same lane in one vector load. It interleaves them
+once per operator call. Forward and backward reuse that layout for all
+node tiles with one warp per row. The export format and polynomial
+coefficients stay unchanged. The extra tensor is the size of the
+original table, up to 64 MiB per call. The allocator may reserve more.
+This option defaults to enabled on SM 7.0 with at least 8192 nodes
+in the operator input. Larger tables, other devices and strip retain
+their existing layout. Extra allocator pressure can still cause an
+out-of-memory error. Disable packing before the run if space is tight.
+
+Set the variable before launching LAMMPS on every rank. Start a new
+process when changing it, since replay reuses the captured work.
+
+```bash
+export DP_DPA1_CONCAT_PACK=1  # use interleaved coefficients when eligible
+# For a memory-constrained run, choose this setting instead.
+# export DP_DPA1_CONCAT_PACK=0
+```
+
 ## Check temperature and peak force on the device
 
 For dynamics with the built-in Kokkos package, define the monitored

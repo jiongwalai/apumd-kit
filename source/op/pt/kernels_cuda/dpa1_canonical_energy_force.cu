@@ -1055,6 +1055,20 @@ canonical_energy_force_impl(
   const torch::Tensor type_present =
       maybe_fold_type_present(arguments, edge_vec.options(), stream);
   Arguments tile_arguments = arguments;
+  // Adjacent channels in the exported table belong to adjacent lanes.
+  // Interleave the four channels owned by each lane for vector loads.
+  // Pack once per call on the current stream, outside the node-tile loop.
+  // Bound the extra storage and avoid a large copy for small systems.
+  torch::Tensor concat_pack;
+  if (arguments.concat.intervals && width == 64 && props->major == 7 &&
+      props->minor == 0 && node_count >= 8192 && table.numel() <= (1 << 24) &&
+      deepmd_dpa1_compress::compress_env_flag("DP_DPA1_CONCAT_PACK",
+                                             /*default_value=*/true)) {
+    concat_pack = table.view({-1, 4, 16}).transpose(1, 2).contiguous();
+    // Concat has no separate type gate. Use the vacant gate slot for
+    // this optional table, keeping the existing launch ABI.
+    tile_arguments.gate_table = concat_pack.data_ptr<float>();
+  }
   tile_arguments.concatenate_type_embedding = concatenate_type_embedding != 0;
   tile_arguments.type_embedding_dim = type_embedding_dim;
   tile_arguments.type_embedding = type_embedding.data_ptr<float>();
