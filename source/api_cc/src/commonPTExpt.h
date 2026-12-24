@@ -351,8 +351,10 @@ inline void copy_results(const std::vector<torch::Tensor>& targets,
  * graph on the second consecutive call with the same key -- every buffer
  * address, extent and host value that shapes its launches -- and relaunched
  * as a whole while the device and key stay the same. A new layout first
- * evaluates eagerly. Its next capture can reuse the old graph's private
- * pool on the same device after the old replay has finished.
+ * retires the previous graph and its private pool before evaluating eagerly.
+ * Even a domain with stable extents can change layouts when per-atom virials
+ * are requested. Sharing a pool across captures on different streams can
+ * retain another set of working buffers on each such change.
  *
  * The evaluation must be free of host synchronization, and every device
  * tensor it uses beyond the caller's buffers must either be allocated inside
@@ -396,7 +398,7 @@ class GraphReplay {
       // capture always follows an eager evaluation under the same key, which
       // has run every one-time step of the program (such as the folding of
       // its constants) outside the graph.
-      release(device == device_);
+      release();
       key_.clear();
       failed_key_ = false;
       try {
@@ -429,7 +431,7 @@ class GraphReplay {
    */
   void invalidate() {
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    release(false);
+    release();
     key_.clear();
     device_ = -1;
     failed_key_ = false;
@@ -438,24 +440,16 @@ class GraphReplay {
 
  private:
 #ifdef DEEPMD_TORCH_HAS_CUDA
-  void release(bool keep_pool) {
-    if (!graph_ && !pool_anchor_) {
+  void release() {
+    if (!graph_) {
       return;
     }
     const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
     const c10::cuda::CUDAGuard device_guard(
         static_cast<c10::DeviceIndex>(device_));
-    if (graph_) {
-      // A replay must finish before its working storage is reused.
-      c10::cuda::device_synchronize();
-    }
-    if (keep_pool && graph_) {
-      pool_anchor_ = std::move(graph_);
-    } else {
-      // A second layout change without capture also retires a stale pool.
-      graph_.reset();
-      pool_anchor_.reset();
-    }
+    // A replay must finish before its working storage is released.
+    c10::cuda::device_synchronize();
+    graph_.reset();
   }
 
   /**
@@ -473,10 +467,8 @@ class GraphReplay {
   bool capture(const int device, Evaluate& evaluate) {
     const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
     c10::cuda::device_synchronize();
-    if (!pool_anchor_) {
-      // Free the eager cache before allocating the first private pool.
-      c10::cuda::CUDACachingAllocator::emptyCache();
-    }
+    // Free the retired graph's blocks and the eager cache before recapture.
+    c10::cuda::CUDACachingAllocator::emptyCache();
     auto graph = std::make_unique<at::cuda::CUDAGraph>();
     bool partial_graph_ended = false;
     try {
@@ -485,12 +477,7 @@ class GraphReplay {
       const c10::cuda::CUDAStreamGuard capture_stream(
           c10::cuda::getStreamFromPool(false,
                                        static_cast<c10::DeviceIndex>(device)));
-      if (pool_anchor_) {
-        graph->capture_begin(pool_anchor_->pool(),
-                             cudaStreamCaptureModeThreadLocal);
-      } else {
-        graph->capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
-      }
+      graph->capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
       try {
         evaluate();
       } catch (...) {
@@ -505,7 +492,6 @@ class GraphReplay {
       }
       graph->capture_end();
     } catch (const std::exception& error) {
-      pool_anchor_.reset();
       if (partial_graph_ended) {
         // No replay of this graph was enqueued. Its pool can be released
         // immediately; holding it alongside the eager buffers doubles the
@@ -527,15 +513,12 @@ class GraphReplay {
       return false;
     }
     graph_ = std::move(graph);
-    pool_anchor_.reset();
     return true;
   }
 
   Key key_;
   int device_ = -1;
   bool failed_key_ = false;
-  // The allocator's pool identifier is valid only while a graph owns it.
-  std::unique_ptr<at::cuda::CUDAGraph> pool_anchor_;
   std::unique_ptr<at::cuda::CUDAGraph> graph_;
   std::unique_ptr<at::cuda::CUDAGraph> abandoned_;
 #endif
