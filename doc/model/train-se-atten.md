@@ -187,20 +187,37 @@ The original geometric compression path uses `attn_layer=0` and
 
 ### PyTorch-Exportable
 
-For one-sided `concat` models, the exportable backend can tabulate the existing
-embedding network once per neighbor type. Each table takes the normalized
-radial coordinate, including the center type's statistics. The fitting network
-still receives the original center embedding when configured to do so.
+The exportable backend can tabulate a trained `concat` embedding network
+without changing its weights. For `T` types, `type_one_side=true` uses one
+row per neighbor type. With `type_one_side=false`, row `center * T + neighbor`
+tabulates the original input order (radial coordinate, neighbor embedding,
+center embedding). Swapping the two types generally changes the function.
+Both modes use the center type's normalization statistics and preserve
+the optional center embedding passed to the fitting network.
+
+The coefficients alone occupy `rows * intervals * 6 * channels * bytes_per_value`
+bytes. Two-sided tables have `T * T` rows. Check the memory budget before
+compressing a many-element model, particularly when the CUDA kernel rounds
+the channel count up to a supported width.
 
 The `concat` path requires an enabled graph lower, `attn_layer=0`,
-`type_one_side=true`, `lmax=1`, `set_davg_zero=true` with zero means,
+`lmax=1`, `set_davg_zero=true` with zero means,
 `resnet_dt=false` in the descriptor, a standard environment matrix, no
 excluded type pairs, and tanh or SiLU embedding activations. It supports
-float32 and float64. Set `DP_TRITON_INFER=1` **during export** to fuse the
-per-neighbor lookup and moment reduction on a Triton-enabled GPU.
-The concat table format cannot represent APUMD's wrapped moment contraction
-or forced two-sided type embeddings. Both `apumd_enable` and
-`apumd_two_side_strip` must be false when building or loading these tables.
+float32 and float64. Keep `apumd_enable` and `apumd_two_side_strip` false.
+The APUMD-specific strip overrides change the contraction or embedding
+inputs independently of the standard two-sided concat setting.
+
+For eligible FP32 energy models with a compatible mixed-type fitting net,
+automatic PT2 export selects the compact canonical CUDA operator
+`deepmd::dpa1_canonical_energy_force_concat` when the extension is available.
+It evaluates spline values and derivatives inside the moment and force
+kernels. Rebuild the CUDA library on both the export and inference hosts
+and export again from the uncompressed model to use this path.
+Existing archives keep their original execution graphs. FP64 models and
+installations without that operator retain the graph path, where
+`DP_TRITON_INFER=1` **during export** enables fused lookup and moment
+reduction on a Triton-enabled GPU.
 
 ```bash
 DP_TRITON_INFER=1 dp --pt-expt compress -i model.pt2 -o tabulated.pt2 -t input.json

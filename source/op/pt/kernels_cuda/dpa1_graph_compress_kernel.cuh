@@ -64,6 +64,18 @@ using deepmd::dpa1_compress_tuning::workload_size_class;
 constexpr int kThreads = 256;
 constexpr int kWarpSize = 32;
 
+// The batched fold and its register budget have only been tuned for SM70.
+// Keep the original scan and launch bounds on every other target.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+constexpr bool kVoltaBatch = true;
+#else
+constexpr bool kVoltaBatch = false;
+#endif
+
+template <bool Concat, int Width, bool FoldForce, int RowSplit>
+constexpr bool kVoltaBatchFold =
+    kVoltaBatch && Concat && Width == 64 && FoldForce && RowSplit == 1;
+
 // The gate value whose row marks an excluded type pair (P3.3): the
 // freeze writes exactly -1 into every channel of an excluded pair's
 // gate row, and every scan treats the pair's embedding (and each
@@ -100,6 +112,7 @@ struct TableLocation {
   int index;
   float coordinate;
   float extrapolation;
+  float inverse_step = 0.0f;  // du/ds of the normalized concat polynomial
 };
 
 __device__ __forceinline__ int high_tail_index(
@@ -268,6 +281,136 @@ __device__ __forceinline__ float2 evaluate_small_backward(
   return make_float2(value + derivative * location.extrapolation, derivative);
 }
 
+// The leader chooses the neighbor-specific interval once per edge. Unlike
+// strip, concat holds the boundary value outside the grid. Only the radial
+// derivative of the embedding vanishes there, not the basis derivative.
+template <bool Concat>
+__device__ __forceinline__ TableLocation locate_embedding(float radial,
+                                                          int neighbor,
+                                                          int types,
+                                                          int row,
+                                                          ConcatGrid grid,
+                                                          float lower,
+                                                          float upper,
+                                                          float table_max,
+                                                          float stride0,
+                                                          float stride1) {
+  if constexpr (!Concat) {
+    return locate_table(radial, lower, upper, table_max, stride0, stride1);
+  }
+  TableLocation loc{};
+  if (neighbor < 0 || neighbor >= types) {
+    loc.index = -1;
+    return loc;
+  }
+  const float s = fminf(fmaxf(radial, 0.0f), table_max);
+  const bool coarse = s >= upper && grid.fine < grid.intervals;
+  const int offset = coarse ? grid.fine : 0;
+  const float base = coarse ? upper : 0.0f;
+  const float step = coarse ? stride1 : stride0;
+  const float inv = 1.0f / step;
+  const int i = min(static_cast<int>((s - base) * inv),
+                    (coarse ? grid.intervals : grid.fine) - offset - 1);
+  loc.index = row * grid.intervals + offset + i;
+  const float u = (s - fmaf(static_cast<float>(i), step, base)) * inv;
+  loc.coordinate = fminf(fmaxf(u, 0.0f), 1.0f);
+  loc.inverse_step = radial >= 0.0f && radial <= table_max ? inv : 0.0f;
+  return loc;
+}
+
+// Native concat layout [type or pair, interval, power, channel]. Lanes read
+// adjacent channels of each coefficient. The forward specialization drops the
+// slope.
+template <bool Backward>
+__device__ __forceinline__ float2 evaluate_concat(const float* table,
+                                                  const TableLocation& loc,
+                                                  int channel,
+                                                  int width) {
+  if (loc.index < 0) {
+    return make_float2(0.0f, 0.0f);
+  }
+  const float* p = table + static_cast<long>(loc.index) * 6 * width + channel;
+  float value = __ldg(p + 5 * width);
+  float slope = 0.0f;
+#pragma unroll
+  for (int j = 4; j >= 0; --j) {
+    if constexpr (Backward) {
+      slope = fmaf(slope, loc.coordinate, value);
+    }
+    value = fmaf(value, loc.coordinate, __ldg(p + j * width));
+  }
+  return make_float2(value, slope * loc.inverse_step);
+}
+
+// The packed table contains channels lane + 16*i in the i-th
+// component. Retain the scalar Horner and gradient reduction orders.
+// The caller zero-initializes the results for excluded neighbors.
+__device__ __forceinline__ void evaluate_interleaved_concat(
+    const float* packed,
+    const TableLocation& loc,
+    int half_lane,
+    float2 (&values)[4]) {
+  if (loc.index < 0) {
+    return;
+  }
+  const float4* p = reinterpret_cast<const float4*>(packed) +
+                    static_cast<long>(loc.index) * 6 * 16 + half_lane;
+  const float4 first = __ldg(p + 5 * 16);
+  float value[4] = {first.x, first.y, first.z, first.w};
+  float deriv[4] = {};
+#pragma unroll
+  for (int j = 4; j >= 0; --j) {
+    const float4 coeff = __ldg(p + j * 16);
+    const float a[4] = {coeff.x, coeff.y, coeff.z, coeff.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      deriv[i] = fmaf(deriv[i], loc.coordinate, value[i]);
+      value[i] = fmaf(value[i], loc.coordinate, a[i]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    values[i] = make_float2(value[i], deriv[i] * loc.inverse_step);
+  }
+}
+
+// A C64 row consists of six groups of sixteen aligned float4 words.
+// For native tables lane 4*q+r owns channels 16*r+4*q+j so that
+// each group of four lanes needs just one register transpose per row.
+__device__ __forceinline__ float4 evaluate_concat64_forward(
+    const float* table, const TableLocation& loc, int word) {
+  if (loc.index < 0) {
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  const float4* p = reinterpret_cast<const float4*>(table) +
+                    static_cast<long>(loc.index) * 6 * 16 + word;
+  float4 value = __ldg(p + 5 * 16);
+#pragma unroll
+  for (int j = 4; j >= 0; --j) {
+    const float4 c = __ldg(p + j * 16);
+    value.x = fmaf(value.x, loc.coordinate, c.x);
+    value.y = fmaf(value.y, loc.coordinate, c.y);
+    value.z = fmaf(value.z, loc.coordinate, c.z);
+    value.w = fmaf(value.w, loc.coordinate, c.w);
+  }
+  return value;
+}
+
+// Exchange one bit of the register index with the matching lane bit.
+// Only the register whose bit differs from the lane needs to move.
+template <int Bit>
+__device__ __forceinline__ void transpose_concat_pair(float& low,
+                                                      float& high,
+                                                      int lane) {
+  const bool upper = (lane & Bit) != 0;
+  const float peer = __shfl_xor_sync(0xffffffffu, upper ? low : high, Bit);
+  if (upper) {
+    low = peer;
+  } else {
+    high = peer;
+  }
+}
+
 template <int BasisDim>
 struct EdgeEnvironment {
   float radial;
@@ -397,7 +540,31 @@ __device__ __forceinline__ TableLocation broadcast_location(TableLocation value,
   value.index = __shfl_sync(mask, value.index, source_lane);
   value.coordinate = __shfl_sync(mask, value.coordinate, source_lane);
   value.extrapolation = __shfl_sync(mask, value.extrapolation, source_lane);
+  value.inverse_step = __shfl_sync(mask, value.inverse_step, source_lane);
   return value;
+}
+
+// The C64 concat fold has no strip gate. Only the half-warp leader needs
+// the radial environment for the force derivative. Its virial lanes also
+// need the displacement, while all lanes read the same basis and interval.
+template <bool Backward>
+__device__ __forceinline__ void broadcast_concat_edge(
+    EdgeEnvironment<4>& environment,
+    TableLocation& location,
+    int leader,
+    unsigned mask) {
+  location.index = __shfl_sync(mask, location.index, leader);
+  location.coordinate = __shfl_sync(mask, location.coordinate, leader);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    environment.basis[k] = __shfl_sync(mask, environment.basis[k], leader);
+  }
+  if constexpr (Backward) {
+    location.inverse_step = __shfl_sync(mask, location.inverse_step, leader);
+    environment.x = __shfl_sync(mask, environment.x, leader);
+    environment.y = __shfl_sync(mask, environment.y, leader);
+    environment.z = __shfl_sync(mask, environment.z, leader);
+  }
 }
 
 // Per-graph type slots (P2b.2). The scans that fold the type-pair gate
@@ -797,7 +964,8 @@ template <int Width,
           int MinimumBlocks,
           int RowSplit = 1,
           int GateSlots = 0,
-          bool SmallTable = false>
+          bool SmallTable = false,
+          bool Concat = false>
 __global__
 __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
     long node_count,
@@ -838,7 +1006,10 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
     const unsigned int* __restrict__ type_present,
     bool prefetch_bonds,
     const float* __restrict__ pad_moment,
-    float neighbor_slots) {
+    float neighbor_slots,
+    ConcatGrid concat) {
+  static_assert(!Concat || (Canonical && !Masked && !SmallTable &&
+                            GateSlots == 0 && BasisDim == 4));
   constexpr unsigned kWarpMask = 0xffffffffu;
   constexpr int kGroups = ChannelPolicy<Width>::accumulation_groups;
   static_assert(RowSplit == 1 || ChannelPolicy<Width>::use_half_warp,
@@ -931,6 +1102,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
   }
 
   if constexpr (ChannelPolicy<Width>::use_half_warp) {
+    constexpr bool kConcat64 = Concat && Width == 64;
     const int half = lane >> 4;
     const int half_lane = lane & 15;
     const int leader = half * 16;
@@ -956,8 +1128,71 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         }
       }
     }
-    for (long position = begin + 2 * split + half; position < end;
-         position += 2 * RowSplit) {
+    // Read four adjacent channels per lane. Input views with a nonzero
+    // storage offset can be contiguous yet not float4-aligned.
+    // When a concat table has a second layout, the otherwise unused
+    // gate pointer carries that layout on both passes.
+    const bool interleaved = kConcat64 && gate_table != nullptr;
+    const bool packed =
+        kVoltaBatch && kConcat64 && RowSplit == 1 &&
+        (interleaved ||
+         reinterpret_cast<std::uintptr_t>(table) % alignof(float4) == 0);
+    if constexpr (kVoltaBatch && kConcat64 && RowSplit == 1) {
+      if (packed) {
+        const float* coefficients = interleaved ? gate_table : table;
+        const int word =
+            interleaved ? half_lane : (half_lane & 3) * 4 + (half_lane >> 2);
+        for (long tile = begin; tile < end; tile += 32) {
+          const long edge = tile + 2 * half_lane + half;
+          EdgeEnvironment<4> local{};
+          TableLocation interval{};
+          if (edge < end) {
+            local = load_environment<4>(edge, center_type, ntypes, one_side,
+                                        false, rcut, rcut_smooth, protection,
+                                        inverse_neighbors, edge_vec, edge_index,
+                                        atype, average, inverse_stddev);
+            interval = locate_embedding<true>(
+                local.radial, local.neighbor_type, ntypes, local.pair_index,
+                concat, lower, upper, table_max, stride0, stride1);
+          }
+          // The even and odd halves keep their original edge order.
+          const long remaining = end - tile;
+          const int count = remaining >= 32
+                                ? 16
+                                : (static_cast<int>(remaining) + 1 - half) / 2;
+#pragma unroll 1
+          for (int slot = 0; slot < count; ++slot) {
+            EdgeEnvironment<4> env = local;
+            TableLocation loc = interval;
+            broadcast_concat_edge<false>(env, loc, leader + slot, half_mask);
+            const float4 v = evaluate_concat64_forward(coefficients, loc, word);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float b = env.basis[k];
+              accumulator[k][0] = fmaf(b, v.x, accumulator[k][0]);
+              accumulator[k][1] = fmaf(b, v.y, accumulator[k][1]);
+              accumulator[k][2] = fmaf(b, v.z, accumulator[k][2]);
+              accumulator[k][3] = fmaf(b, v.w, accumulator[k][3]);
+            }
+          }
+        }
+        // Interleaved words already hold all four outputs in lane order.
+        if (!interleaved) {
+          // Exchange channel bits with register bits once per row, before
+          // the common half-warp merge and Gram epilogue.
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            auto& a = accumulator[k];
+            transpose_concat_pair<1>(a[0], a[1], lane);
+            transpose_concat_pair<1>(a[2], a[3], lane);
+            transpose_concat_pair<2>(a[0], a[2], lane);
+            transpose_concat_pair<2>(a[1], a[3], lane);
+          }
+        }
+      }
+    }
+    for (long position = packed ? end : begin + 2 * split + half;
+         position < end; position += 2 * RowSplit) {
       const long edge =
           edge_at_csr_position<Canonical>(position, destination_order);
       if (!edge_is_active<Masked>(edge, edge_mask)) {
@@ -967,16 +1202,21 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
       TableLocation location{};
       if (half_lane == 0) {
         environment = load_environment<BasisDim>(
-            edge, center_type, ntypes, one_side, apumd, rcut, rcut_smooth,
-            protection,
-            inverse_neighbors, edge_vec, edge_index, atype, average,
-            inverse_stddev);
-        location = locate_table(environment.radial, lower, upper, table_max,
-                                stride0, stride1);
+            edge, center_type, ntypes, one_side, !kConcat64 && apumd, rcut,
+            rcut_smooth, protection, inverse_neighbors, edge_vec, edge_index,
+            atype, average, inverse_stddev);
+        location = locate_embedding<Concat>(
+            environment.radial, environment.neighbor_type, ntypes,
+            environment.pair_index, concat, lower, upper, table_max, stride0,
+            stride1);
       }
-      environment =
-          broadcast_environment<BasisDim>(environment, leader, half_mask);
-      location = broadcast_location(location, leader, half_mask);
+      if constexpr (kConcat64) {
+        broadcast_concat_edge<false>(environment, location, leader, half_mask);
+      } else {
+        environment =
+            broadcast_environment<BasisDim>(environment, leader, half_mask);
+        location = broadcast_location(location, leader, half_mask);
+      }
       // The edge's slot is a property of the edge, not of a channel group;
       // reading it through an unrolled select keeps the cached rows in
       // registers (a runtime-indexed array would spill them to local
@@ -993,11 +1233,15 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         // instantiation compiles exactly the production arithmetic and the
         // small instantiation pays only its own loads.
         const float table_value =
-            SmallTable
-                ? evaluate_small_forward(small_table, location, channel, Width)
-                : evaluate_table_forward(table, location, channel, Width);
+            Concat ? evaluate_concat<false>(table, location, channel, Width).x
+                   : (SmallTable ? evaluate_small_forward(small_table, location,
+                                                          channel, Width)
+                                 : evaluate_table_forward(table, location,
+                                                          channel, Width));
         float gate;
-        if constexpr (GateSlots > 0) {
+        if constexpr (Concat) {
+          gate = 0.0f;
+        } else if constexpr (GateSlots > 0) {
           gate = cached_gate<GateSlots>(gate_cache, gate_slot, group);
         } else {
           gate = __ldg(gate_table +
@@ -1010,12 +1254,11 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         // vanishes and the production (smooth = 0) scan keeps the exact
         // arithmetic of the pre-sentinel kernel.
         const float embedding =
-            smooth
+            !kConcat64 && smooth
                 ? (gate == kExcludedGate
                        ? 0.0f
                        : table_value *
-                             (1.0f +
-                              gate * environment.gate_switch_factor))
+                             (1.0f + gate * environment.gate_switch_factor))
                 : table_value * (1.0f + gate);
 #pragma unroll
         for (int k = 0; k < BasisDim; ++k) {
@@ -1094,8 +1337,10 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
             protection,
             inverse_neighbors, edge_vec, edge_index, atype, average,
             inverse_stddev);
-        location = locate_table(environment.radial, lower, upper, table_max,
-                                stride0, stride1);
+        location = locate_embedding<Concat>(
+            environment.radial, environment.neighbor_type, ntypes,
+            environment.pair_index, concat, lower, upper, table_max, stride0,
+            stride1);
       }
       environment = broadcast_environment<BasisDim>(environment, 0, kWarpMask);
       location = broadcast_location(location, 0, kWarpMask);
@@ -1112,12 +1357,15 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_forward_kernel(
         const int channel = group * 32 + lane;
         if (channel < Width) {
           const float table_value =
-              SmallTable
-                  ? evaluate_small_forward(small_table, location, channel,
-                                           Width)
-                  : evaluate_table_forward(table, location, channel, Width);
+              Concat ? evaluate_concat<false>(table, location, channel, Width).x
+                     : (SmallTable ? evaluate_small_forward(
+                                         small_table, location, channel, Width)
+                                   : evaluate_table_forward(table, location,
+                                                            channel, Width));
           float gate;
-          if constexpr (GateSlots > 0) {
+          if constexpr (Concat) {
+            gate = 0.0f;
+          } else if constexpr (GateSlots > 0) {
             gate = cached_gate<GateSlots>(gate_cache, gate_slot, group);
           } else {
             gate = __ldg(
@@ -1353,9 +1601,13 @@ template <int Width,
           bool FoldForce = false,
           int RowSplit = 1,
           int GateSlots = 0,
-          bool SmallTable = false>
+          bool SmallTable = false,
+          bool Concat = false>
+// The batched C64 contraction keeps an environment per lane. Its
+// occupancy variant targets three blocks so the table reads can stay
+// in registers on Volta. The other launch families keep their policy.
 __global__
-__launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
+__launch_bounds__(kThreads, (kVoltaBatchFold<Concat, Width, FoldForce, RowSplit> && MinimumBlocks == 4 ? 3 : MinimumBlocks)) void compressed_backward_kernel(
     long node_count,
     long edge_count,
     int ntypes,
@@ -1393,7 +1645,10 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
     long long* __restrict__ force_fixed,
     long long* __restrict__ node_virial_fixed,
     const unsigned int* __restrict__ type_present,
-    bool prefetch_bonds) {
+    bool prefetch_bonds,
+    ConcatGrid concat) {
+  static_assert(!Concat || (Canonical && !Masked && !SmallTable &&
+                            GateSlots == 0 && BasisDim == 4));
   constexpr unsigned kWarpMask = 0xffffffffu;
   constexpr int kGradientGroups = ChannelPolicy<Width>::gradient_groups;
   constexpr int kEdgeGroups = ChannelPolicy<Width>::accumulation_groups;
@@ -1560,6 +1815,7 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
   const long end = destination_row_ptr[row + 1];
 
   if constexpr (ChannelPolicy<Width>::use_half_warp) {
+    constexpr bool kConcat64 = Concat && Width == 64;
     const int half = lane >> 4;
     const int half_lane = lane & 15;
     const int leader = half * 16;
@@ -1592,6 +1848,149 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
     // keep the block's barriers whole; its edge work must not run, or the
     // fold's source atomics would count that row's edges a second time.
     const long scan_end = row_active ? end : begin;
+    if constexpr (kVoltaBatchFold<Concat, Width, FoldForce, RowSplit>) {
+      // Stage 32 edges entirely in the warp. Each lane prepares one edge
+      // and folds its force and virial once the half-warp has contracted
+      // that edge's 64 channels. Only the channel contraction runs in the
+      // inner loop. The halves visit alternating edges to balance a tail.
+      for (long tile = begin; tile < scan_end; tile += 32) {
+        const long edge = tile + 2 * half_lane + half;
+        EdgeEnvironment<4> local{};
+        TableLocation interval{};
+        if (edge < scan_end) {
+          local = load_environment<4>(edge, center_type, ntypes, one_side,
+                                      false, rcut, rcut_smooth, protection,
+                                      inverse_neighbors, edge_vec, edge_index,
+                                      atype, average, inverse_stddev);
+          interval = locate_embedding<true>(
+              local.radial, local.neighbor_type, ntypes, local.pair_index,
+              concat, lower, upper, table_max, stride0, stride1);
+        }
+        float basis[4] = {};
+        float radial = 0.0f;
+        // All lanes in this half participate up to its last valid owner.
+        // In particular, a padding lane must still process its channels.
+        const long remaining = scan_end - tile;
+        const int count =
+            remaining >= 32 ? 16 : (static_cast<int>(remaining) + 1 - half) / 2;
+#pragma unroll 1
+        for (int slot = 0; slot < count; ++slot) {
+          const int owner = leader + slot;
+          EdgeEnvironment<4> env = local;
+          TableLocation loc = interval;
+          broadcast_concat_edge<false>(env, loc, owner, half_mask);
+          loc.inverse_step =
+              __shfl_sync(half_mask, interval.inverse_step, owner);
+          float partial[4] = {};
+          float slope = 0.0f;
+          float2 values[4] = {};
+          if (gate_table != nullptr) {
+            evaluate_interleaved_concat(gate_table, loc, half_lane, values);
+          } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              values[i] =
+                  evaluate_concat<true>(table, loc, i * 16 + half_lane, 64);
+            }
+          }
+#pragma unroll
+          for (int group = 0; group < 4; ++group) {
+            const float2 value = values[group];
+            float product = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float adj = edge_moment_gradient[k][group];
+              product = fmaf(env.basis[k], adj, product);
+              partial[k] = fmaf(value.x, adj, partial[k]);
+            }
+            slope = fmaf(product, value.y, slope);
+          }
+          // XOR makes the original 8,4,2,1 addition tree available to
+          // every owner, without broadcasting five results from lane 0.
+#pragma unroll
+          for (int offset = 8; offset > 0; offset >>= 1) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              partial[k] += __shfl_xor_sync(half_mask, partial[k], offset, 16);
+            }
+            slope += __shfl_xor_sync(half_mask, slope, offset, 16);
+          }
+          if (half_lane == slot) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              basis[k] = partial[k];
+            }
+            radial = slope;
+          }
+        }
+        // Reduce this tile before advancing. Keeping three 64-bit sums
+        // live across the spline loop would occupy six registers per lane.
+        unsigned long long word[3] = {};
+        if (edge < scan_end) {
+          const long source = static_cast<long>(edge_index[edge]);
+          float g[3];
+          edge_gradient_components<4>(
+              local, basis, radial, 0.0f, inverse_neighbors, inverse_stddev0,
+              inverse_stddev1, inverse_stddev2, inverse_stddev3, rcut,
+              rcut_smooth, protection, g[0], g[1], g[2]);
+          // Keep the source-node attribution, range guards and fixed-point
+          // quantization of fold_edge_force. Accumulate destination words
+          // modulo 2^64, just like the unsigned source atomics.
+          bool guarded = false;
+#pragma unroll
+          for (int i = 0; i < 3; ++i) {
+            word[i] = force_fixed_word(g[i], guarded);
+          }
+          if (guarded) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(
+                          force_fixed + global_node * kForceWords + 3),
+                      1ULL);
+          } else {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+              atomicAdd(reinterpret_cast<unsigned long long*>(
+                            force_fixed + source * kForceWords + i),
+                        0ULL - word[i]);
+            }
+          }
+          const float r[3] = {local.x, local.y, local.z};
+          // Invalid terms already convert to zero. Combine the guard
+          // increments, keeping the exact counter and source allocation.
+          unsigned int failures = 0;
+#pragma unroll
+          for (int i = 0; i < 9; ++i) {
+            bool invalid = false;
+            const long long component =
+                force_fixed_word(-g[i / 3] * r[i % 3], invalid);
+            failures += invalid;
+            atomicAdd(reinterpret_cast<unsigned long long*>(node_virial_fixed +
+                                                            source * 9 + i),
+                      static_cast<unsigned long long>(component));
+          }
+          if (failures) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(
+                          force_fixed + source * kForceWords + 3),
+                      static_cast<unsigned long long>(failures));
+          }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+          for (int i = 0; i < 3; ++i) {
+            word[i] += __shfl_down_sync(kWarpMask, word[i], offset);
+          }
+        }
+        if (lane == 0) {
+#pragma unroll
+          for (int i = 0; i < 3; ++i) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(
+                          force_fixed + global_node * kForceWords + i),
+                      word[i]);
+          }
+        }
+      }
+      return;
+    }
     // Gate rows of the present types, cached once per row (P2b.2): the
     // backward reads the gate twice per edge (the embedding and the smooth
     // switch's partial), both served from the register copy.
@@ -1628,16 +2027,21 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
       TableLocation location{};
       if (half_lane == 0) {
         environment = load_environment<BasisDim>(
-            edge, center_type, ntypes, one_side, apumd, rcut, rcut_smooth,
-            protection,
-            inverse_neighbors, edge_vec, edge_index, atype, average,
-            inverse_stddev);
-        location = locate_table(environment.radial, lower, upper, table_max,
-                                stride0, stride1);
+            edge, center_type, ntypes, one_side, !kConcat64 && apumd, rcut,
+            rcut_smooth, protection, inverse_neighbors, edge_vec, edge_index,
+            atype, average, inverse_stddev);
+        location = locate_embedding<Concat>(
+            environment.radial, environment.neighbor_type, ntypes,
+            environment.pair_index, concat, lower, upper, table_max, stride0,
+            stride1);
       }
-      environment =
-          broadcast_environment<BasisDim>(environment, leader, half_mask);
-      location = broadcast_location(location, leader, half_mask);
+      if constexpr (kConcat64) {
+        broadcast_concat_edge<true>(environment, location, leader, half_mask);
+      } else {
+        environment =
+            broadcast_environment<BasisDim>(environment, leader, half_mask);
+        location = broadcast_location(location, leader, half_mask);
+      }
       // The edge's slot, hoisted out of the channel groups and read
       // through an unrolled select so the cached rows stay in registers.
       [[maybe_unused]] const int gate_slot =
@@ -1659,12 +2063,15 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
                    descriptor_product);
         }
         const float2 table_value =
-            SmallTable
-                ? evaluate_small_backward(small_table, location, channel,
-                                          Width)
-                : evaluate_table_backward(table, location, channel, Width);
+            Concat ? evaluate_concat<true>(table, location, channel, Width)
+                   : (SmallTable ? evaluate_small_backward(
+                                       small_table, location, channel, Width)
+                                 : evaluate_table_backward(table, location,
+                                                           channel, Width));
         float gate;
-        if constexpr (GateSlots > 0) {
+        if constexpr (Concat) {
+          gate = 0.0f;
+        } else if constexpr (GateSlots > 0) {
           gate = cached_gate<GateSlots>(gate_cache, gate_slot, group);
         } else {
           gate = __ldg(gate_table +
@@ -1677,12 +2084,13 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
         // Without the smooth scaling the factors are exactly zero for the
         // sentinel (1 + gate == 0), so the production (smooth = 0) scan
         // keeps the pre-sentinel arithmetic and pays no test.
+        const bool smooth_gate = !kConcat64 && smooth;
         const float effective_gate =
-            smooth ? gate * environment.gate_switch_factor : gate;
-        const bool excluded = smooth && gate == kExcludedGate;
+            smooth_gate ? gate * environment.gate_switch_factor : gate;
+        const bool excluded = smooth_gate && gate == kExcludedGate;
         const float embedding =
             excluded ? 0.0f : table_value.x * (1.0f + effective_gate);
-        if (smooth) {
+        if (smooth_gate) {
           partial_switch =
               fmaf(descriptor_product * table_value.x,
                    excluded ? 0.0f : gate, partial_switch);
@@ -1705,8 +2113,10 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
         }
         partial_radial +=
             __shfl_down_sync(half_mask, partial_radial, offset, 16);
-        partial_switch +=
-            __shfl_down_sync(half_mask, partial_switch, offset, 16);
+        if constexpr (!kConcat64) {
+          partial_switch +=
+              __shfl_down_sync(half_mask, partial_switch, offset, 16);
+        }
       }
       float output_x = 0.0f;
       float output_y = 0.0f;
@@ -1829,8 +2239,10 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
             protection,
             inverse_neighbors, edge_vec, edge_index, atype, average,
             inverse_stddev);
-        location = locate_table(environment.radial, lower, upper, table_max,
-                                stride0, stride1);
+        location = locate_embedding<Concat>(
+            environment.radial, environment.neighbor_type, ntypes,
+            environment.pair_index, concat, lower, upper, table_max, stride0,
+            stride1);
       }
       environment = broadcast_environment<BasisDim>(environment, 0, kWarpMask);
       location = broadcast_location(location, 0, kWarpMask);
@@ -1855,12 +2267,15 @@ __launch_bounds__(kThreads, MinimumBlocks) void compressed_backward_kernel(
                                       descriptor_product);
           }
           const float2 table_value =
-              SmallTable
-                  ? evaluate_small_backward(small_table, location, channel,
-                                            Width)
-                  : evaluate_table_backward(table, location, channel, Width);
+              Concat ? evaluate_concat<true>(table, location, channel, Width)
+                     : (SmallTable ? evaluate_small_backward(
+                                         small_table, location, channel, Width)
+                                   : evaluate_table_backward(table, location,
+                                                             channel, Width));
           float gate;
-          if constexpr (GateSlots > 0) {
+          if constexpr (Concat) {
+            gate = 0.0f;
+          } else if constexpr (GateSlots > 0) {
             gate = cached_gate<GateSlots>(gate_cache, gate_slot, group);
           } else {
             gate = __ldg(
@@ -1962,7 +2377,8 @@ template <int Width,
           bool Masked,
           int MinimumBlocks,
           int RowSplit = 1,
-          int GateSlots = 0>
+          int GateSlots = 0,
+          bool Concat = false>
 void launch_forward_variant(const Arguments& arguments,
                             long node_count,
                             int threads,
@@ -1987,7 +2403,7 @@ void launch_forward_variant(const Arguments& arguments,
   // S1: the table format selects the template here, once per launch, so
   // each instantiation compiles only its own table arithmetic and the
   // legacy instantiation keeps the production bits.
-  if (arguments.table_small != nullptr) {
+  if (!Concat && arguments.table_small != nullptr) {
     compressed_forward_kernel<Width, BasisDim, Canonical, Masked, index_t,
                               MinimumBlocks, RowSplit, GateSlots,
                               /*SmallTable=*/true>
@@ -1995,11 +2411,10 @@ void launch_forward_variant(const Arguments& arguments,
             node_count, arguments.type_count, arguments.one_side,
             arguments.apumd, arguments.smooth, arguments.axis,
             arguments.concatenate_type_embedding, arguments.write_rotation,
-            arguments.type_embedding_dim, arguments.rcut,
-            arguments.rcut_smooth, arguments.protection,
-            arguments.inverse_neighbors, arguments.lower, arguments.upper,
-            arguments.table_max, arguments.stride0, arguments.stride1,
-            arguments.edge_vec,
+            arguments.type_embedding_dim, arguments.rcut, arguments.rcut_smooth,
+            arguments.protection, arguments.inverse_neighbors, arguments.lower,
+            arguments.upper, arguments.table_max, arguments.stride0,
+            arguments.stride1, arguments.edge_vec,
             static_cast<const index_t*>(arguments.edge_index),
             arguments.edge_mask,
             static_cast<const index_t*>(arguments.destination_order),
@@ -2010,20 +2425,19 @@ void launch_forward_variant(const Arguments& arguments,
             arguments.gate_table, arguments.degree_gain, arguments.descriptor,
             arguments.rotation, arguments.moment_out, arguments.node_begin,
             arguments.type_present, arguments.prefetch_bonds,
-            arguments.pad_moment, arguments.neighbor_slots);
+            arguments.pad_moment, arguments.neighbor_slots, arguments.concat);
   } else {
     compressed_forward_kernel<Width, BasisDim, Canonical, Masked, index_t,
                               MinimumBlocks, RowSplit, GateSlots,
-                              /*SmallTable=*/false>
+                              /*SmallTable=*/false, Concat>
         <<<blocks, launch_threads, axis_shared, stream>>>(
             node_count, arguments.type_count, arguments.one_side,
             arguments.apumd, arguments.smooth, arguments.axis,
             arguments.concatenate_type_embedding, arguments.write_rotation,
-            arguments.type_embedding_dim, arguments.rcut,
-            arguments.rcut_smooth, arguments.protection,
-            arguments.inverse_neighbors, arguments.lower, arguments.upper,
-            arguments.table_max, arguments.stride0, arguments.stride1,
-            arguments.edge_vec,
+            arguments.type_embedding_dim, arguments.rcut, arguments.rcut_smooth,
+            arguments.protection, arguments.inverse_neighbors, arguments.lower,
+            arguments.upper, arguments.table_max, arguments.stride0,
+            arguments.stride1, arguments.edge_vec,
             static_cast<const index_t*>(arguments.edge_index),
             arguments.edge_mask,
             static_cast<const index_t*>(arguments.destination_order),
@@ -2034,7 +2448,7 @@ void launch_forward_variant(const Arguments& arguments,
             arguments.gate_table, arguments.degree_gain, arguments.descriptor,
             arguments.rotation, arguments.moment_out, arguments.node_begin,
             arguments.type_present, arguments.prefetch_bonds,
-            arguments.pad_moment, arguments.neighbor_slots);
+            arguments.pad_moment, arguments.neighbor_slots, arguments.concat);
   }
 }
 
@@ -2063,6 +2477,14 @@ void launch_forward_family(const Arguments& arguments,
                            int threads,
                            cudaStream_t stream) {
   constexpr bool kFamily = Canonical && !Masked;
+  if constexpr (kFamily && BasisDim == 4) {
+    if (arguments.concat.intervals) {
+      launch_forward_variant<Width, BasisDim, index_t, Canonical, Masked,
+                             MinimumBlocks, RowSplit, 0, true>(
+          arguments, node_count, threads, stream);
+      return;
+    }
+  }
   const bool family = kFamily && arguments.type_present != nullptr &&
                       arguments.type_count >= 1 && arguments.type_count <= 8;
   if constexpr (kFamily) {
@@ -2110,6 +2532,7 @@ cudaError_t launch_forward(const Arguments& arguments, cudaStream_t stream) {
       Canonical ? 1 : 0,
       static_cast<int>(sizeof(index_t)),
       (arguments.one_side ? 1 : 0) | (arguments.smooth ? 2 : 0) |
+          (arguments.concat.intervals ? 32 : 0) |
           (arguments.concatenate_type_embedding ? 4 : 0) |
           (arguments.write_rotation ? 8 : 0) | (Masked ? 16 : 0),
       arguments.concatenate_type_embedding ? arguments.type_embedding_dim : 0,
@@ -2206,12 +2629,13 @@ void launch_backward_variant(const Arguments& arguments,
                                /*SmallTable=*/true>
         <<<blocks, threads, axis_shared, stream>>>(
             node_count, arguments.edge_count, arguments.type_count,
-            arguments.one_side, arguments.apumd, arguments.smooth, arguments.axis,
-            arguments.descriptor_stride, arguments.rcut, arguments.rcut_smooth,
-            arguments.protection, arguments.inverse_neighbors,
-            arguments.lower, arguments.upper, arguments.table_max,
-            arguments.stride0, arguments.stride1, arguments.descriptor_gradient,
-            arguments.rotation_gradient, arguments.moment, arguments.edge_vec,
+            arguments.one_side, arguments.apumd, arguments.smooth,
+            arguments.axis, arguments.descriptor_stride, arguments.rcut,
+            arguments.rcut_smooth, arguments.protection,
+            arguments.inverse_neighbors, arguments.lower, arguments.upper,
+            arguments.table_max, arguments.stride0, arguments.stride1,
+            arguments.descriptor_gradient, arguments.rotation_gradient,
+            arguments.moment, arguments.edge_vec,
             static_cast<const index_t*>(arguments.edge_index),
             arguments.edge_mask,
             static_cast<const index_t*>(arguments.destination_order),
@@ -2221,7 +2645,7 @@ void launch_backward_variant(const Arguments& arguments,
             arguments.gate_table, arguments.degree_gain,
             arguments.edge_gradient, arguments.node_begin,
             arguments.force_fixed, arguments.node_virial_fixed,
-            /*type_present=*/nullptr, /*prefetch_bonds=*/false);
+            /*type_present=*/nullptr, /*prefetch_bonds=*/false, {});
   } else {
     compressed_backward_kernel<Width, BasisDim, Canonical, Masked, index_t,
                                MinimumBlocks, /*FoldForce=*/false,
@@ -2229,12 +2653,13 @@ void launch_backward_variant(const Arguments& arguments,
                                /*SmallTable=*/false>
         <<<blocks, threads, axis_shared, stream>>>(
             node_count, arguments.edge_count, arguments.type_count,
-            arguments.one_side, arguments.apumd, arguments.smooth, arguments.axis,
-            arguments.descriptor_stride, arguments.rcut, arguments.rcut_smooth,
-            arguments.protection, arguments.inverse_neighbors,
-            arguments.lower, arguments.upper, arguments.table_max,
-            arguments.stride0, arguments.stride1, arguments.descriptor_gradient,
-            arguments.rotation_gradient, arguments.moment, arguments.edge_vec,
+            arguments.one_side, arguments.apumd, arguments.smooth,
+            arguments.axis, arguments.descriptor_stride, arguments.rcut,
+            arguments.rcut_smooth, arguments.protection,
+            arguments.inverse_neighbors, arguments.lower, arguments.upper,
+            arguments.table_max, arguments.stride0, arguments.stride1,
+            arguments.descriptor_gradient, arguments.rotation_gradient,
+            arguments.moment, arguments.edge_vec,
             static_cast<const index_t*>(arguments.edge_index),
             arguments.edge_mask,
             static_cast<const index_t*>(arguments.destination_order),
@@ -2244,7 +2669,7 @@ void launch_backward_variant(const Arguments& arguments,
             arguments.gate_table, arguments.degree_gain,
             arguments.edge_gradient, arguments.node_begin,
             arguments.force_fixed, arguments.node_virial_fixed,
-            /*type_present=*/nullptr, /*prefetch_bonds=*/false);
+            /*type_present=*/nullptr, /*prefetch_bonds=*/false, {});
   }
 }
 
@@ -2258,7 +2683,8 @@ template <int Width,
           typename index_t,
           int MinimumBlocks,
           int RowSplit = 1,
-          int GateSlots = 0>
+          int GateSlots = 0,
+          bool Concat = false>
 void launch_backward_force_variant(const Arguments& arguments,
                                    long node_count,
                                    int threads,
@@ -2278,50 +2704,50 @@ void launch_backward_force_variant(const Arguments& arguments,
       static_cast<int>(warps_per_block * BasisDim * arguments.axis *
                        sizeof(float));
   // S1: the table format selects the template here, once per launch.
-  if (arguments.table_small != nullptr) {
+  if (!Concat && arguments.table_small != nullptr) {
     compressed_backward_kernel<Width, BasisDim, /*Canonical=*/true,
                                /*Masked=*/false, index_t, MinimumBlocks,
                                /*FoldForce=*/true, RowSplit, GateSlots,
                                /*SmallTable=*/true>
         <<<blocks, launch_threads, axis_shared, stream>>>(
             node_count, arguments.edge_count, arguments.type_count,
-            arguments.one_side, arguments.apumd, arguments.smooth, arguments.axis,
-            arguments.descriptor_stride, arguments.rcut,
+            arguments.one_side, arguments.apumd, arguments.smooth,
+            arguments.axis, arguments.descriptor_stride, arguments.rcut,
             arguments.rcut_smooth, arguments.protection,
             arguments.inverse_neighbors, arguments.lower, arguments.upper,
             arguments.table_max, arguments.stride0, arguments.stride1,
             arguments.descriptor_gradient, arguments.rotation_gradient,
             arguments.moment, arguments.edge_vec,
-            static_cast<const index_t*>(arguments.edge_index), nullptr,
-            nullptr, arguments.destination_row_ptr, arguments.atype,
-            arguments.average, arguments.inverse_stddev, arguments.table,
+            static_cast<const index_t*>(arguments.edge_index), nullptr, nullptr,
+            arguments.destination_row_ptr, arguments.atype, arguments.average,
+            arguments.inverse_stddev, arguments.table,
             static_cast<const uint4*>(arguments.table_small),
             arguments.gate_table, arguments.degree_gain,
             /*edge_gradient=*/nullptr, arguments.node_begin,
             arguments.force_fixed, arguments.node_virial_fixed,
-            arguments.type_present, arguments.prefetch_bonds);
+            arguments.type_present, arguments.prefetch_bonds, arguments.concat);
   } else {
     compressed_backward_kernel<Width, BasisDim, /*Canonical=*/true,
                                /*Masked=*/false, index_t, MinimumBlocks,
                                /*FoldForce=*/true, RowSplit, GateSlots,
-                               /*SmallTable=*/false>
+                               /*SmallTable=*/false, Concat>
         <<<blocks, launch_threads, axis_shared, stream>>>(
             node_count, arguments.edge_count, arguments.type_count,
-            arguments.one_side, arguments.apumd, arguments.smooth, arguments.axis,
-            arguments.descriptor_stride, arguments.rcut,
+            arguments.one_side, arguments.apumd, arguments.smooth,
+            arguments.axis, arguments.descriptor_stride, arguments.rcut,
             arguments.rcut_smooth, arguments.protection,
             arguments.inverse_neighbors, arguments.lower, arguments.upper,
             arguments.table_max, arguments.stride0, arguments.stride1,
             arguments.descriptor_gradient, arguments.rotation_gradient,
             arguments.moment, arguments.edge_vec,
-            static_cast<const index_t*>(arguments.edge_index), nullptr,
-            nullptr, arguments.destination_row_ptr, arguments.atype,
-            arguments.average, arguments.inverse_stddev, arguments.table,
+            static_cast<const index_t*>(arguments.edge_index), nullptr, nullptr,
+            arguments.destination_row_ptr, arguments.atype, arguments.average,
+            arguments.inverse_stddev, arguments.table,
             static_cast<const uint4*>(arguments.table_small),
             arguments.gate_table, arguments.degree_gain,
             /*edge_gradient=*/nullptr, arguments.node_begin,
             arguments.force_fixed, arguments.node_virial_fixed,
-            arguments.type_present, arguments.prefetch_bonds);
+            arguments.type_present, arguments.prefetch_bonds, arguments.concat);
   }
 }
 
@@ -2337,6 +2763,14 @@ void launch_backward_force_family(const Arguments& arguments,
                                   long node_count,
                                   int threads,
                                   cudaStream_t stream) {
+  if constexpr (BasisDim == 4) {
+    if (arguments.concat.intervals) {
+      launch_backward_force_variant<Width, BasisDim, index_t, MinimumBlocks,
+                                    RowSplit, 0, true>(arguments, node_count,
+                                                       threads, stream);
+      return;
+    }
+  }
   if (arguments.type_present != nullptr && arguments.type_count >= 1 &&
       arguments.type_count <= 8) {
     launch_backward_force_variant<Width, BasisDim, index_t, MinimumBlocks,
@@ -2433,7 +2867,8 @@ cudaError_t launch_backward_force(const Arguments& arguments,
       arguments.axis,
       1,  // canonical
       static_cast<int>(sizeof(index_t)),
-      (arguments.one_side ? 1 : 0) | (arguments.smooth ? 2 : 0),
+      (arguments.one_side ? 1 : 0) | (arguments.smooth ? 2 : 0) |
+          (arguments.concat.intervals ? 32 : 0),
       arguments.descriptor_stride,
       type_count_class(arguments.type_count),
       workload_size_class(arguments.node_count,
