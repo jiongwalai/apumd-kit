@@ -1,0 +1,163 @@
+--- a/src/compute_pressure.h
++++ b/src/compute_pressure.h
+@@ -30,6 +30,7 @@
+   ~ComputePressure() override;
+   void init() override;
+   double compute_scalar() override;
++  template<class Temp> bool combined_kinetic_pressure(Temp*);
+   void compute_vector() override;
+   void reset_extra_compute_fix(const char *) override;
+
+--- a/src/KOKKOS/compute_temp_kokkos.cpp
++++ b/src/KOKKOS/compute_temp_kokkos.cpp
+@@ -42,6 +42,12 @@
+ template<class DeviceType>
+ double ComputeTempKokkos<DeviceType>::compute_scalar()
+ {
++  return compute_with_diagonal(nullptr);
++}
++
++template<class DeviceType>
++double ComputeTempKokkos<DeviceType>::compute_with_diagonal(double* virial)
++{
+   atomKK->sync(execution_space,datamask_read);
+   atomKK->k_mass.sync<DeviceType>();
+
+@@ -68,7 +74,13 @@
+
+   t = t_kk.t0; // could make this more efficient
+
+-  MPI_Allreduce(&t,&scalar,1,MPI_DOUBLE,MPI_SUM,world);
++  if (!virial) MPI_Allreduce(&t,&scalar,1,MPI_DOUBLE,MPI_SUM,world);
++  else {
++    double local[4] = {t,virial[0],virial[1],virial[2]}, global[4];
++    MPI_Allreduce(local,global,4,MPI_DOUBLE,MPI_SUM,world);
++    scalar = global[0];
++    for (int d = 0; d < 3; ++d) virial[d] = global[d+1];
++  }
+   if (dynamic) dof_compute();
+   if (dof < 0.0 && natoms_temp > 0.0)
+     error->all(FLERR,"Temperature compute degrees of freedom < 0");
+--- a/src/KOKKOS/compute_temp_kokkos.h
++++ b/src/KOKKOS/compute_temp_kokkos.h
+@@ -65,6 +65,7 @@
+
+   ComputeTempKokkos(class LAMMPS *, int, char **);
+   double compute_scalar() override;
++  double compute_with_diagonal(double*);
+   void compute_vector() override;
+
+   template<int RMASS>
+--- a/src/KOKKOS/fix_nh_kokkos.cpp
++++ b/src/KOKKOS/fix_nh_kokkos.cpp
+@@ -22,6 +22,12 @@
+ #include "atom_kokkos.h"
+ #include "atom_masks.h"
+ #include "compute.h"
++#include "compute_pressure.h"
++#include "compute_temp_kokkos.h"
++#include "comm.h"
++#include "pair.h"
++#include <cstdlib>
++#include <typeinfo>
+ #include "domain_kokkos.h"
+ #include "error.h"
+ #include "force.h"
+@@ -62,10 +68,27 @@
+
+ /* ---------------------------------------------------------------------- */
+
++// Both ranks must use the same number of collectives. Read the flag
++// once so changes in the process environment cannot desynchronize them.
++static bool apumd_npt_enabled()
++{
++  static const bool enabled = [] {
++    const char* setting = std::getenv("DP_APUMD_NPT_REDUCE");
++    return setting && std::strcmp(setting, "1") == 0;
++  }();
++  return enabled;
++}
++
+ template<class DeviceType>
+ void FixNHKokkos<DeviceType>::init()
+ {
+   FixNH::init();
++  if (comm->nprocs == 2) {
++    const int enabled = apumd_npt_enabled();
++    int count = 0;
++    MPI_Allreduce(&enabled, &count, 1, MPI_INT, MPI_SUM, world);
++    if (count == 1) error->all(FLERR,"Inconsistent DP_APUMD_NPT_REDUCE across ranks");
++  }
+
+   atomKK->k_mass.modify_host();
+   atomKK->k_mass.sync<DeviceType>();
+@@ -181,6 +204,36 @@
+    1st half of Verlet update
+ ------------------------------------------------------------------------- */
+
++template<class Temp>
++bool ComputePressure::combined_kinetic_pressure(Temp* t)
++{
++  // Only the default 3D temperature and isotropic pressure pair use
++  // the fused sum. Preserve every component and the scalar pressure order.
++  if (temperature != t || dimension != 3 || !keflag || kspace_virial ||
++      (pairflag && force->pair && force->pair->tail_flag) ||
++      update->vflag_global != update->ntimestep) return false;
++  invoked_scalar = update->ntimestep;
++  for (int d = 0; d < 3; ++d) {
++    virial[d] = 0.0;
++    for (int j = 0; j < nvirial; ++j) virial[d] += vptr[j][d];
++  }
++  t->compute_with_diagonal(virial);
++  inv_volume = 1.0 / (domain->xprd * domain->yprd * domain->zprd);
++  scalar = (temperature->dof * boltz * temperature->scalar +
++            virial[0] + virial[1] + virial[2]) / 3.0 * inv_volume * nktv2p;
++  return true;
++}
++
++template<class DeviceType>
++static bool joint_npt(Compute* temp, Compute* press)
++{
++  using Temp = ComputeTempKokkos<DeviceType>;
++  if (!apumd_npt_enabled() ||
++      typeid(*temp) != typeid(Temp) || typeid(*press) != typeid(ComputePressure)) return false;
++  return static_cast<ComputePressure*>(press)->combined_kinetic_pressure(
++      static_cast<Temp*>(temp));
++}
++
+ template<class DeviceType>
+ void FixNHKokkos<DeviceType>::initial_integrate(int /*vflag*/)
+ {
+@@ -203,8 +256,10 @@
+     atomKK->sync(temperature->execution_space,temperature->datamask_read);
+     atomKK->sync(pressure->execution_space,pressure->datamask_read);
+     if (pstyle == ISO) {
+-      temperature->compute_scalar();
+-      pressure->compute_scalar();
++      if (comm->nprocs != 2 || !joint_npt<DeviceType>(temperature, pressure)) {
++        temperature->compute_scalar();
++        pressure->compute_scalar();
++      }
+     } else {
+       temperature->compute_vector();
+       pressure->compute_vector();
+@@ -268,7 +323,9 @@
+   // compute appropriately coupled elements of mvv_current
+
+   atomKK->sync(temperature->execution_space,temperature->datamask_read);
+-  t_current = temperature->compute_scalar();
++  const bool joint = pstat_flag && pstyle == ISO && comm->nprocs == 2 &&
++      joint_npt<DeviceType>(temperature,pressure);
++  t_current = joint ? temperature->scalar : temperature->compute_scalar();
+   atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+   atomKK->sync(execution_space,temperature->datamask_modify);
+   tdof = temperature->dof;
+@@ -276,7 +333,7 @@
+   if (pstat_flag) {
+     if (pstyle == ISO) {
+       atomKK->sync(pressure->execution_space,pressure->datamask_read);
+-      pressure->compute_scalar();
++      if (!joint) pressure->compute_scalar();
+       atomKK->modified(pressure->execution_space,pressure->datamask_modify);
+       atomKK->sync(execution_space,pressure->datamask_modify);
+     } else {

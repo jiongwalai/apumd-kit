@@ -495,3 +495,41 @@ the other configuration, set `DP_APUMD_PEER_FOLD=0` and switch to
 Compare the total loop time because the force return is accounted in
 different LAMMPS timer sections. Verify energies, forces and pressure
 on identical frames before starting production.
+
+### Local periodic images and isotropic pressure
+
+Both options below are off by default. Use the same values on both
+ranks and start a new process after changing settings.
+
+- `DP_APUMD_LOCAL_IMAGES=1` reuses model rows for periodic Y and Z
+  images. It requires `DP_APUMD_PEER_FOLD=1`, Newton off, an independent
+  short-range canonical model and a 2 × 1 × 1 Kokkos brick with one swap
+  layer per axis. Remote X atoms and periodic edge displacements are
+  preserved.
+- `DP_APUMD_NPT_REDUCE=1` requires the optional
+  [pressure patch](../../examples/apumd/lammps-4Jul2026-npt.patch).
+  It combines kinetic energy and the three diagonal virials in a
+  four-double MPI sum at each isotropic update. This keeps the original
+  integration schedule. The tested case uses two ranks, standard Kokkos
+  temperature and 3D scalar pressure, without KSpace or tail corrections.
+
+Apply the additional patch to the same clean LF source tree as the
+forward patch before configuring LAMMPS. Use a fresh build directory.
+
+```bash
+p="$DP_SRC/examples/apumd/lammps-4Jul2026-npt.patch"
+git -C "$LMP_SRC" apply --check "$p"
+git -C "$LMP_SRC" apply "$p"
+```
+
+After rebuilding, use the preceding launch command with these additional
+exports and pass both variables to mpirun using `-x DP_APUMD_LOCAL_IMAGES`
+and `-x DP_APUMD_NPT_REDUCE` before the executable.
+
+```bash
+export DP_APUMD_LOCAL_IMAGES=1 DP_APUMD_NPT_REDUCE=1
+```
+
+For the 241,944 and 483,888 atom tests we used TCP eager and max send
+thresholds of 1048576 and 2097152 bytes. Benchmark the actual transport
+and compare against a single-rank reference before production.
