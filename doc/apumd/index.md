@@ -139,4 +139,5 @@ before using the archive for molecular dynamics.
 :maxdepth: 1
 
 concat-pt2
+benchmark
 ```
