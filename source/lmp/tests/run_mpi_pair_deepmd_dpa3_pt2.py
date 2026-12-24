@@ -188,9 +188,14 @@ parser.add_argument(
     "--kokkos",
     action="store_true",
     help="Run pair_style deepmd/kk on the Kokkos CUDA device of each rank, "
-    "with a full neighbor list, newton off and host communication, as the "
+    "with Newton off by default and host communication, as the "
     "device path of LAMMPS + Kokkos runs it without a CUDA-aware MPI. Rank r "
     "takes device r modulo the visible devices, as DeepPotPTExpt does.",
+)
+parser.add_argument(
+    "--kokkos-newton",
+    action="store_true",
+    help="Use Newton on and half lists so Verlet returns the ghost forces.",
 )
 parser.add_argument(
     "--check-halo-cadence",
@@ -213,7 +218,11 @@ if args.kokkos:
 
     devices = min(comm.Get_size(), torch.cuda.device_count())
     cmdargs = ["-k", "on", "g", str(devices), "-sf", "kk", "-pk", "kokkos"]
-    cmdargs += ["neigh", "full", "newton", "off", "comm", "host", "gpu/aware", "off"]
+    if args.kokkos_newton:
+        cmdargs += ["neigh", "half", "newton", "on"]
+    else:
+        cmdargs += ["neigh", "full", "newton", "off"]
+    cmdargs += ["comm", "host", "gpu/aware", "off"]
 lmp = lammps(cmdargs=cmdargs)
 # Fix the domain decomposition; one rank provides the complete-system reference.
 lmp.command(f"processors {args.processors}")

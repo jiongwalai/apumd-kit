@@ -29,8 +29,9 @@ from write_lmp_data import (
 @pytest.mark.parametrize(
     "fixture", ["deeppot_dpa4c_canonical_multiblock", "deeppot_dpa4_canonical"]
 )
+@pytest.mark.parametrize("newton", [False, True], ids=["newton-off", "newton-on"])
 def test_multiblock_halo_survives_neighbor_rebuild(
-    tmp_path: Path, fixture: str
+    tmp_path: Path, fixture: str, newton: bool
 ) -> None:
     """Owned and ghost rows agree with one rank across rebuild and reuse."""
     if os.environ.get("DPA4SPIN_KOKKOS_REQUIRED") != "1":
@@ -71,6 +72,7 @@ def test_multiblock_halo_survives_neighbor_rebuild(
                 "--neigh-every",
                 "2",
                 "--check-halo-cadence",
+                *(["--kokkos-newton"] if newton else []),
             ],
             timeout=600,
         )
