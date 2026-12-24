@@ -1,0 +1,102 @@
+--- a/src/KOKKOS/comm_kokkos.cpp
++++ b/src/KOKKOS/comm_kokkos.cpp
+@@ -39,6 +39,9 @@
+ #include "pair.h"
+
+ #include <Kokkos_Sort.hpp>
++#include <cstdlib>
++#include <cstring>
++#include <climits>
+
+ using namespace LAMMPS_NS;
+
+@@ -106,6 +109,17 @@
+ }
+
+ /* ---------------------------------------------------------------------- */
++
++// Make the choice once per process. A different message count on the two
++// ranks would deadlock, so validate the setting collectively at initialization.
++static bool apumd_forward_enabled()
++{
++  static const bool enabled = [] {
++    const char *s = std::getenv("DP_APUMD_FORWARD");
++    return s && std::strcmp(s, "1") == 0;
++  }();
++  return enabled;
++}
+
+ void CommKokkos::init()
+ {
+@@ -129,6 +143,11 @@
+   reverse_comm_on_host = lmp->kokkos->reverse_comm_on_host;
+
+   CommBrick::init();
++  if (nprocs == 2) {
++    int active = apumd_forward_enabled(), count = 0;
++    MPI_Allreduce(&active, &count, 1, MPI_INT, MPI_SUM, world);
++    if (count == 1) error->all(FLERR,"Inconsistent DP_APUMD_FORWARD across ranks");
++  }
+ }
+
+ /* ----------------------------------------------------------------------
+@@ -138,6 +157,59 @@
+
+ void CommKokkos::forward_comm(int dummy)
+ {
++  // X is the first exchange. With one slab on either side, both sends
++  // reference owned atoms and address the same peer. Keep full precision.
++  if (nprocs == 2 && procgrid[0] == 2 && apumd_forward_enabled() &&
++      !lmp->kokkos->gpu_aware_flag && !forward_comm_on_host &&
++      comm_x_only && !ghost_velocity && maxneed[0] == 1 &&
++      maxneed[1] == 1 && maxneed[2] == 1 && nswap == 6 &&
++      domain->xperiodic && domain->yperiodic && domain->zperiodic) {
++    const int left = sendnum[0], rleft = recvnum[0];
++    const int first = firstrecv[0], second = firstrecv[1];
++    const double dx0 = pbc_flag[0] ? pbc[0][0]*domain->xprd : 0.0;
++    const double dx1 = pbc_flag[1] ? pbc[1][0]*domain->xprd : 0.0;
++    const long long cap = 3LL * MAX(left + 0LL + sendnum[1], rleft + 0LL + recvnum[1]);
++    if (cap > INT_MAX/2) error->one(FLERR,"Two-rank coordinate buffer too large");
++    if (cap > max_buf_pair) grow_buf_pair(static_cast<int>(cap));
++    const int ns = left + sendnum[1], nr = rleft + recvnum[1];
++    k_sendlist.sync<LMPDeviceType>();
++    atomKK->sync(Device,X_MASK);
++    const auto list = k_sendlist.view<LMPDeviceType>();
++    const auto x = atomKK->k_x.view<LMPDeviceType>();
++    const auto tx = k_buf_send_pair.view<LMPDeviceType>();
++    const auto rx = k_buf_recv_pair.view<LMPDeviceType>();
++    Kokkos::parallel_for("apumd:pack_x", Kokkos::RangePolicy<LMPDeviceType>(0,ns),
++        KOKKOS_LAMBDA(const int i) {
++          const int j = i < left ? list(0,i) : list(1,i-left);
++          tx(3*i) = x(j,0) + (i < left ? dx0 : dx1);
++          tx(3*i+1) = x(j,1);
++          tx(3*i+2) = x(j,2);
++        });
++    // Use only the live slices of the existing pair scratch buffers.
++    const auto htx = k_buf_send_pair.view_host();
++    const auto hrx = k_buf_recv_pair.view_host();
++    const auto sent = Kokkos::pair<int,int>(0,3*ns);
++    const auto received = Kokkos::pair<int,int>(0,3*nr);
++    Kokkos::deep_copy(Kokkos::subview(htx,sent),Kokkos::subview(tx,sent));
++    MPI_Sendrecv(htx.data(),3*ns,MPI_DOUBLE,sendproc[0],0,
++                 hrx.data(),3*nr,MPI_DOUBLE,recvproc[0],0,world,MPI_STATUS_IGNORE);
++    Kokkos::deep_copy(Kokkos::subview(rx,received),Kokkos::subview(hrx,received));
++    Kokkos::parallel_for("apumd:unpack_x", Kokkos::RangePolicy<LMPDeviceType>(0,nr),
++        KOKKOS_LAMBDA(const int i) {
++          const int j = i < rleft ? first+i : second+i-rleft;
++          for (int d = 0; d < 3; ++d) x(j,d) = rx(3*i+d);
++        });
++    atomKK->modified(Device,X_MASK);
++    // Preserve corner dependencies. Y reads X ghosts and Z reads both.
++    for (int s = 2; s < 6; ++s) {
++      if (!sendnum[s]) continue;
++      auto indices = Kokkos::subview(k_sendlist,s,Kokkos::ALL);
++      atomKK->avecKK->pack_comm_self_kokkos(sendnum[s],indices,
++                                             firstrecv[s],pbc_flag[s],pbc[s]);
++    }
++    return;
++  }
++
+   if (!forward_comm_legacy) {
+     if (forward_comm_on_host) forward_comm_device<LMPHostType>();
+     else forward_comm_device<LMPDeviceType>();
