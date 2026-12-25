@@ -574,7 +574,8 @@ def _graph_reads_source_csr(exported: Any) -> bool:
 def _canonical_requires_source_csr(model: Any, evaluator: str | None) -> bool:
     """Return whether a compact canonical lower reads the source CSR on every call.
 
-    The force assembly of compressed DPA1 walks the source CSR, as do the
+    Keep the source CSR for DPA1 until the traced graph proves that its
+    concat fold does not need it. The dual-CSR gather reads it, as do the
     graph forward of a model and its force assembly, and the composition of
     operators that evaluates a long-range module whose charge network the
     fused long-range operator does not reproduce. The fused DPA4C operators
@@ -606,6 +607,32 @@ def _canonical_requires_source_csr(model: Any, evaluator: str | None) -> bool:
     )
 
     return not fused_long_range_eligible(learned.long_range)
+
+
+def _record_source_csr(metadata: dict, exported: torch.export.ExportedProgram) -> None:
+    """Record graph dependencies and refine the canonical DPA1 contract."""
+    metadata["graph_source_csr"] = _graph_reads_source_csr(exported)
+    if (
+        metadata["graph_source_csr"]
+        or metadata.get("canonical_evaluator") != "dpa1"
+        or metadata.get("canonical_index_storage") != "byte_words"
+    ):
+        return
+
+    # Restrict the optimization to the short-range eight-input ABI. The
+    # concat fold scans destination rows and accumulates by source atom
+    # directly. No source permutation or row offsets reach this operator.
+    # Requests for per-atom virials still build both views in the readers.
+    inputs = exported.graph_signature.user_inputs
+    if len(inputs) != 8 or inputs[-2:] != ("source_row_ptr", "source_order"):
+        return
+    operators = [
+        str(node.target)
+        for node in exported.graph_module.graph.nodes
+        if node.op == "call_function" and str(node.target).startswith("deepmd.")
+    ]
+    if operators == ["deepmd.dpa1_canonical_energy_force_concat.default"]:
+        metadata["canonical_requires_source_csr"] = False
 
 
 def _json_to_numpy(model_obj: dict) -> dict:
@@ -3220,7 +3247,7 @@ def _trace_and_export_impl(
         # a counting sort over the edge axis, which is pure overhead for the
         # models that do not read it. The probe is the exported graph itself
         # rather than a model predicate, so it cannot drift.
-        metadata["graph_source_csr"] = _graph_reads_source_csr(exported)
+        _record_source_csr(metadata, exported)
 
         if target_device.type != "cpu":
             exported = _move_graph_program(exported, target_device, canonical=canonical)

@@ -37,6 +37,7 @@ from deepmd.pt_expt.model.graph_lower import (
 from deepmd.pt_expt.utils.serialization import (
     _graph_reads_source_csr,
     _needs_with_comm_artifact,
+    _record_source_csr,
     _resolve_target_lower_kind,
     _supports_graph_export,
     deserialize_to_file,
@@ -79,6 +80,62 @@ def test_graph_reads_source_csr(
         _graph_reads_source_csr(_exported_graph(placeholder_names, used_name))
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    ("used", "evaluator", "storage", "ops", "extra", "requires"),
+    [
+        (None, "dpa1", "byte_words", ("concat",), (), False),
+        ("source_order", "dpa1", "byte_words", ("concat",), (), True),
+        ("source_row_ptr", "dpa1", "byte_words", ("concat",), (), True),
+        (None, "dpa1", "byte_words", ("concat",), ("coord",), True),
+        (None, "dpa1", None, ("concat",), (), True),
+        (None, "dpa1_zbl", "byte_words", ("concat",), (), True),
+        (None, "graph", "byte_words", ("concat",), (), True),
+        (None, "dpa1", "byte_words", (), (), True),
+        (None, "dpa1", "byte_words", ("pad",), (), True),
+        (None, "dpa1", "byte_words", ("concat", "pad"), (), True),
+    ],
+)
+def test_canonical_concat_source_csr(
+    used: str | None,
+    evaluator: str,
+    storage: str | None,
+    ops: tuple[str, ...],
+    extra: tuple[str, ...],
+    requires: bool,
+) -> None:
+    """Only an isolated short-range concat fold may drop an unused source CSR."""
+    inputs = (
+        "atype",
+        "n_node",
+        "n_local",
+        "source",
+        "edge_vec",
+        "destination_row_ptr",
+        "source_row_ptr",
+        "source_order",
+        *extra,
+    )
+    exported = _exported_graph(inputs, used)
+    nodes = list(exported.graph_module.graph.nodes)
+    nodes[-1:-1] = [
+        SimpleNamespace(
+            op="call_function",
+            target=f"deepmd.dpa1_canonical_energy_force_{op}.default",
+        )
+        for op in ops
+    ]
+    exported.graph_module.graph = SimpleNamespace(nodes=nodes)
+    exported.graph_signature = SimpleNamespace(user_inputs=inputs)
+    metadata = {
+        "canonical_evaluator": evaluator,
+        "canonical_index_storage": storage,
+        "canonical_requires_source_csr": True,
+    }
+    _record_source_csr(metadata, exported)
+    assert metadata["canonical_requires_source_csr"] is requires
+    assert metadata["graph_source_csr"] is (used is not None)
 
 
 # dpa1 with attn_layer == 0 — the energy model exercised by the graph path.

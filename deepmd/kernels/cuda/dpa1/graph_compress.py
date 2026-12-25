@@ -421,7 +421,7 @@ def _forward_fake(
 ) -> tuple[torch.Tensor, ...]:
     n_node = atype.shape[0]
     table = decode_table_for_reference(table)
-    ng = table.shape[1] // 6
+    ng = table.shape[-1] if table.ndim == 4 else table.shape[1] // 6
     _, tebd_dim = type_embedding.shape
     out_dim = ng * axis + (tebd_dim if concat_tebd else 0)
     dev = edge_vec.device
@@ -774,6 +774,15 @@ def _cpu_env_and_gg(
             lmax,
             protection,
         )
+    if table.ndim == 4:
+        # Reuse the graph reference, including constant tails and dG/ds.
+        from deepmd.pt_expt.kernels.triton.dpa1.concat_table import lookup
+
+        _, upper, _, step, coarse = info
+        row = _cpu_pair_idx(edge_index, atype, type_one_side, ntypes)
+        y = lookup(rr[:, 0], row, table, round(upper / step), step, coarse)
+        return moment_basis, moment_basis[:, :, None] * y[:, None, :]
+
     ss = rr[:, 0:1]
     pair_idx = _cpu_pair_idx(edge_index, atype, type_one_side, ntypes)
     gate = gate_table[pair_idx]
@@ -875,7 +884,7 @@ def _cpu_forward(
 ) -> tuple[torch.Tensor, ...]:
     n_node = atype.shape[0]
     table = decode_table_for_reference(table)
-    ng = table.shape[1] // 6
+    ng = table.shape[-1] if table.ndim == 4 else table.shape[1] // 6
     # P3.6: the pair stride follows the gate table's row count (T or T^2),
     # the CUDA operators' single source; the type-embedding table may pad
     # rows above T (the canonical ABI passes ntypes + 1).
@@ -959,7 +968,7 @@ def _cpu_backward(
 ) -> torch.Tensor:
     n_node = atype.shape[0]
     table = decode_table_for_reference(table)
-    ng = table.shape[1] // 6
+    ng = table.shape[-1] if table.ndim == 4 else table.shape[1] // 6
     basis_dim = gr.shape[1]
     if n_node == 0:
         return torch.zeros_like(edge_vec)
